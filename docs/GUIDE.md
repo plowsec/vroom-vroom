@@ -503,6 +503,7 @@ sudo rm -rf /Library/LaunchDaemons/org.vroom.netd.plist /usr/local/libexec/vroom
 | `[usb] group` | `admin` |
 | `[usb] enabled` | |
 | `bridge_interfaces` | `["en*"]` |
+| `bridge_any_mac` | `[]` (interfaces where a VM may clone any MAC, [NETWORKING.md](NETWORKING.md#bridged-host-only-internal)) |
 | `[[host_only]]` | `lab`, 192.168.77.1/24 ([NETWORKING.md](NETWORKING.md#host-only)) |
 
 Linux: `packaging/vroom-netd.service`, group `vroom`.

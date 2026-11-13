@@ -139,7 +139,7 @@ Left: a guest app can draw anything below the strip, including a fake Mac dialog
 
 - NAT: userspace proxy; guest never gets raw access to the host network stack.
 - Host loopback unreachable unless `allow_host_loopback`. Same for the host's own addresses (LAN, VPN, `bridgeN`): reach `*`-bound services. Checked per new flow (UDP connect probe, nothing sent; unknown = refused). `block_private`: guest off your LAN.
-- Bridged, host-only, internal: via `vroom-netd`: allow-listed interfaces, source-MAC anti-spoofing ([the root helper](#the-root-helper-vroom-netd)).
+- Bridged, host-only, internal: via `vroom-netd`: allow-listed interfaces, source-MAC anti-spoofing ([the root helper](#the-root-helper-vroom-netd)). An interface in `bridge_any_mac` drops the anti-spoofing for itself only (MAC cloning for authorized NAC-bypass): a VM there sends as any one unicast MAC, still only one. Off unless root sets it.
 - Internal: switched inside netd, no host interface at all. A guest there reaches the host only through another VM. Keyed by uid: users can't join each other's.
 
 ### Network changes while the VM runs
@@ -364,7 +364,7 @@ Does only:
 
 | | |
 |---|---|
-| network | vmnet (macOS) or tap (Linux) port for one VM adapter, returned as a datagram socket of Ethernet frames. Only `bridge_interfaces` interfaces, only listed host-only networks, internal networks of the caller's own; locally administered unicast MACs only, every frame's source MAC checked; 32 ports per user |
+| network | vmnet (macOS) or tap (Linux) port for one VM adapter, returned as a datagram socket of Ethernet frames. Only `bridge_interfaces` interfaces, only listed host-only networks, internal networks of the caller's own; locally administered unicast MACs only (except bridged onto a `bridge_any_mac` interface, where any unicast MAC is allowed — MAC cloning), every frame's source MAC checked against the port's; 32 ports per user |
 | USB | USB helper (`vroom-netd usb-host`, same code as `vroom usb-host`) started as root for one device, returned as a stream socket |
 
 Who can ask:

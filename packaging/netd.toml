@@ -8,6 +8,14 @@ group = "staff"            # Linux: "vroom"
 # Linux: an existing bridge (br0) you created with your NIC enslaved.
 bridge_interfaces = ["en*"]
 
+# Bridged interfaces (same patterns, and must also be in
+# bridge_interfaces) on which a VM may send as any unicast MAC, not only
+# a locally administered one: it can take a real device's address (NAC /
+# MAC-bypass, authorized engagements). Off by default. This drops netd's
+# source-MAC anti-spoofing for that interface, so list only one you mean
+# to impersonate on, e.g. the USB NIC you plug into a customer network.
+# bridge_any_mac = ["en7"]
+
 # Private host-only networks (VMs + host, no outside access). gateway:
 # the host's address; DHCP for the rest of the subnet. None here: `lab`
 # on 192.168.77.1/24.

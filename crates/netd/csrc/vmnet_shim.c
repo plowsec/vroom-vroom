@@ -19,13 +19,22 @@ typedef struct {
 // last DHCP addresses and mask. vmnet gives the host `start` on a bridge
 // of its own per subnet and serves DHCP from start+1 to `end`. (A network
 // identifier would isolate it instead: no DHCP, no host address.)
+//
+// `mac` (bridged only, else NULL): the MAC the guest sends as, "xx:..:xx".
+// vmnet normally allocates one and we translate; with `mac` it uses that
+// one on the wire and no translation is needed (MAC cloning).
 bw_vmnet *bw_vmnet_start(int mode, const char *bridge_if, const unsigned char *iface_uuid,
-                         const char *start, const char *end, const char *mask, char *err, size_t errlen) {
+                         const char *mac, const char *start, const char *end, const char *mask,
+                         char *err, size_t errlen) {
     xpc_object_t desc = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_uint64(desc, vmnet_operation_mode_key, mode ? VMNET_BRIDGED_MODE : VMNET_HOST_MODE);
     if (mode && bridge_if)
         xpc_dictionary_set_string(desc, vmnet_shared_interface_name_key, bridge_if);
     xpc_dictionary_set_uuid(desc, vmnet_interface_id_key, iface_uuid);
+    if (mode && mac) {
+        xpc_dictionary_set_bool(desc, vmnet_allocate_mac_address_key, false);
+        xpc_dictionary_set_string(desc, vmnet_mac_address_key, mac);
+    }
     if (!mode && start && end && mask) {
         xpc_dictionary_set_string(desc, vmnet_start_address_key, start);
         xpc_dictionary_set_string(desc, vmnet_end_address_key, end);
@@ -55,6 +64,13 @@ bw_vmnet *bw_vmnet_start(int mode, const char *bridge_if, const unsigned char *i
         return NULL;
     }
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    // allocate_mac=false: vmnet uses the MAC we gave but doesn't echo it
+    // in the reply, so take it as the port's.
+    if (st == VMNET_SUCCESS && mode && mac) {
+        unsigned int b[6] = {0};
+        if (sscanf(mac, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6)
+            for (int i = 0; i < 6; i++) v->mac[i] = (uint8_t)b[i];
+    }
     if (st != VMNET_SUCCESS) {
         const char *why = st == VMNET_FAILURE ? " (not root?)"
                         : st == VMNET_INVALID_ARGUMENT ? " (invalid argument: the subnet?)"

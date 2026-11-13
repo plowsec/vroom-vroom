@@ -57,7 +57,29 @@ Bar's network button or settings page; both write the VM file.
 Via `vroom-netd` (root): vmnet on macOS, tap + bridge on Linux. App sets it up; by hand: [GUIDE.md](GUIDE.md#the-root-helper-vroom-netd).
 
 - Bridged tested on Mac Wi-Fi (`en0`): LAN address, internet, Mac ↔ guest.
-- netd: only locally administered unicast MACs (`x2:`, `x6:`, `xA:`, `xE:`; default `02:...` is one); other source MACs refused; 64 connections, 32 ports per user.
+- netd: locally administered unicast MACs (`x2:`, `x6:`, `xA:`, `xE:`; default `02:...` is one); other source MACs refused, unless the interface is in `bridge_any_mac` (below); 64 connections, 32 ports per user.
+
+### MAC cloning (`bridge_any_mac`)
+
+A bridged adapter normally may send only as a locally administered MAC: netd drops other source MACs so a VM can't take a real device's address. An interface listed in `netd.toml`'s `bridge_any_mac` (same glob form, and also in `bridge_interfaces`) lifts that: a VM there sends as whatever unicast MAC its `[[net]] mac` says, a customer device's included (NAC / MAC-bypass on an authorized engagement).
+
+```toml
+# /etc/vroom/netd.toml
+bridge_interfaces = ["en*"]
+bridge_any_mac = ["en7"]       # the USB NIC you plug into the customer network
+```
+```toml
+# the VM
+[[net]]
+mode = "bridged"
+interface = "en7"
+mac = "34:99:71:d5:73:ee"       # the MAC to send as
+```
+
+- The MAC is the guest's own, on the wire: macOS tells vmnet to use it (no allocation, no translation); Linux passes it through the tap. `vroom net` and the LAN see it.
+- The guest still sends as exactly that one MAC (netd's per-port check is unchanged): a VM clones one address, it doesn't get free rein.
+- Set at start. A live switch to a bridged adapter still forces a locally administered MAC; put the clone in the VM file and start it.
+- macOS: untested against a real NAC switch (needs a customer cable); vmnet accepts and uses the MAC. See [PENTEST.md](PENTEST.md).
 - Host-only: private network of host and VMs, no way out.
 - Internal: VMs only. Not the host, no DHCP, no way out but through a VM on it.
 - `vroom net`: every port, its address: DHCP lease (host-only), else the last IPv4 the guest's ARP requests gave (bridged, internal; replies ignored, so an ARP spoofer's claims don't show).

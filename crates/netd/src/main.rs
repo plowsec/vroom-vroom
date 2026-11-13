@@ -75,6 +75,14 @@ struct Config {
     /// ending in `*` stands for all that start that way (`en*`).
     #[serde(default)]
     bridge_interfaces: Vec<String>,
+    /// Bridged interfaces (same patterns) on which a VM may send as any
+    /// unicast MAC, not only a locally administered one: a VM can take a
+    /// real device's address (NAC/MAC-bypass on an authorized engagement).
+    /// Empty by default; an interface here must also be in
+    /// `bridge_interfaces`. Drops netd's source-MAC anti-spoofing for that
+    /// interface, so set it only on one you mean to impersonate on.
+    #[serde(default)]
+    bridge_any_mac: Vec<String>,
     /// None in the file: one, `lab` on 192.168.77.1/24.
     #[serde(default = "hostonly::defaults")]
     host_only: Vec<HostOnly>,
@@ -92,6 +100,22 @@ fn default_group() -> String {
 
 fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// The MAC a request may use. Unicast always; locally administered
+/// unless it is bridged onto a `bridge_any_mac` interface, where a VM may
+/// take a real device's address (MAC cloning).
+fn mac_allowed(st: &State, req: &Request) -> Result<(), &'static str> {
+    if req.mac == [0; 6] || req.mac[0] & 1 != 0 {
+        return Err("mac must be a unicast address");
+    }
+    if req.mac[0] & 0x02 != 0 {
+        return Ok(());
+    }
+    match &req.attach {
+        Attach::Bridged { interface } if iface_allowed(&st.cfg.bridge_any_mac, interface) => Ok(()),
+        _ => Err("mac must be locally administered (x2:..., x6:..., xA:..., xE:...); a real device's MAC needs the interface in netd.toml bridge_any_mac"),
+    }
 }
 
 /// `pattern` is a name, or a prefix followed by `*`.
@@ -212,14 +236,20 @@ fn open_port<'a>(st: &'a State, uid: u32, req: &Request) -> Result<(Arc<dyn Port
             if !iface_allowed(&st.cfg.bridge_interfaces, interface) {
                 return Err(format!("bridging onto {interface:?} is not allowed (netd.toml bridge_interfaces)"));
             }
+            // On an opted-in interface the guest's own MAC goes on the
+            // wire (so a cloned MAC reaches the LAN); elsewhere vmnet
+            // allocates one and the VMM translates.
+            let clone = iface_allowed(&st.cfg.bridge_any_mac, interface);
             #[cfg(target_os = "macos")]
             {
-                let _ = &req.mac;
-                port::vmnet::Vmnet::bridged(interface, id).map(|p| (Arc::new(p) as Arc<dyn Port>, None)).map_err(|e| e.to_string())
+                port::vmnet::Vmnet::bridged(interface, id, clone.then_some(req.mac))
+                    .map(|p| (Arc::new(p) as Arc<dyn Port>, None))
+                    .map_err(|e| e.to_string())
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = id;
+                // The tap always passes req.mac; `clone` only gated the check above.
+                let _ = (id, clone);
                 port::tap::Tap::open(interface, req.mac).map(|p| (Arc::new(p) as Arc<dyn Port>, None)).map_err(|e| e.to_string())
             }
         }
@@ -454,10 +484,11 @@ fn net(st: &State, mut s: UnixStream, uid: u32, req: Request, slot: Slot) {
     if req.version != VERSION || !valid_name(&req.vm) || req.nic >= 16 {
         return refuse(&mut s, "invalid request");
     }
-    // Unicast and locally administered only: a VM (or a compromised VMM)
-    // can't take the MAC of a real device on the LAN, e.g. the router's.
-    if req.mac[0] & 0x03 != 0x02 {
-        return refuse(&mut s, "mac must be a locally administered unicast address (x2:..., x6:..., xA:..., xE:...)");
+    // Unicast, and locally administered unless the interface opts out: a
+    // VM (or a compromised VMM) can't take a real device's MAC, e.g. the
+    // router's, except on a `bridge_any_mac` interface (MAC cloning).
+    if let Err(e) = mac_allowed(st, &req) {
+        return refuse(&mut s, e);
     }
     {
         let mut pu = st.per_user.lock().unwrap_or_else(|e| e.into_inner());
@@ -539,7 +570,11 @@ fn main() {
         }
     };
     let pattern_ok = |p: &String| valid_name(p.strip_suffix('*').unwrap_or(p));
-    if cfg.host_only.iter().any(|n| !valid_name(&n.name)) || !cfg.bridge_interfaces.iter().all(pattern_ok) || !valid_name(&cfg.usb.group) {
+    if cfg.host_only.iter().any(|n| !valid_name(&n.name))
+        || !cfg.bridge_interfaces.iter().all(pattern_ok)
+        || !cfg.bridge_any_mac.iter().all(pattern_ok)
+        || !valid_name(&cfg.usb.group)
+    {
         eprintln!("vroom-netd: invalid names in config");
         std::process::exit(2);
     }
@@ -690,6 +725,29 @@ name = "lab"
         let p = vec!["en*".to_string(), "br0".into()];
         assert!(iface_allowed(&p, "en0") && iface_allowed(&p, "en12") && iface_allowed(&p, "br0"));
         assert!(!iface_allowed(&p, "en") && !iface_allowed(&p, "br01") && !iface_allowed(&p, "lo0") && !iface_allowed(&p, "en0/../x"));
+    }
+
+    #[test]
+    fn mac_cloning_only_on_opted_in_bridged() {
+        let cfg: Config = toml::from_str("bridge_interfaces = [\"en*\"]\nbridge_any_mac = [\"en7\"]\n").unwrap();
+        let st = Arc::new(State::new(cfg, usb::Usb::new(false, "admin".into(), Box::new(Fake), Box::new(Vec::new), Box::new(|_, _| false))).unwrap());
+        let req = |mac: [u8; 6], attach| Request { version: VERSION, vm: "v".into(), nic: 0, attach, mac };
+        let real = [0x34, 0x99, 0x71, 0xd5, 0x73, 0xee]; // a vendor (non-LA) MAC
+        let la = [0x02, 0, 0, 0, 0, 1];
+        let bridged = |i: &str| Attach::Bridged { interface: i.into() };
+        // LA is fine anywhere; a real MAC only on the opted-in interface.
+        assert!(mac_allowed(&st, &req(la, bridged("en0"))).is_ok());
+        assert!(mac_allowed(&st, &req(real, bridged("en7"))).is_ok());
+        assert!(mac_allowed(&st, &req(real, bridged("en0"))).is_err(), "en0 isn't opted in");
+        assert!(mac_allowed(&st, &req(real, Attach::HostOnly { network: "lab".into() })).is_err());
+        assert!(mac_allowed(&st, &req(real, Attach::Internal { network: "x".into() })).is_err());
+        // Never multicast or all-zero, even on the opted-in interface.
+        assert!(mac_allowed(&st, &req([0x01, 0, 0, 0, 0, 1], bridged("en7"))).is_err());
+        assert!(mac_allowed(&st, &req([0; 6], bridged("en7"))).is_err());
+        // Default config opts no interface in.
+        let plain = state(false);
+        assert!(mac_allowed(&plain, &req(real, bridged("en0"))).is_err());
+        assert!(toml::from_str::<Config>("bridge_any_mac = [\"en7\"]\nevil = 1").is_err());
     }
 
     #[test]

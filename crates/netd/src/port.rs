@@ -45,6 +45,7 @@ pub mod vmnet {
             mode: c_int,
             bridge_if: *const c_char,
             uuid: *const u8,
+            mac: *const c_char,
             start: *const c_char,
             end: *const c_char,
             mask: *const c_char,
@@ -71,9 +72,16 @@ pub mod vmnet {
 
     impl Vmnet {
         /// Bridged onto `ifname`.
-        pub fn bridged(ifname: &str, iface_id: [u8; 16]) -> io::Result<Vmnet> {
+        /// Bridged onto `ifname`. `mac`: the MAC the guest sends as, so
+        /// vmnet uses it on the wire instead of allocating one (cloning);
+        /// None keeps the allocate-and-translate default.
+        pub fn bridged(ifname: &str, iface_id: [u8; 16], mac: Option<[u8; 6]>) -> io::Result<Vmnet> {
             let ifname = CString::new(ifname).map_err(|_| io::Error::other("bad interface name"))?;
-            Self::start(Some(&ifname), iface_id, None)
+            let mac = mac.map(|m| {
+                CString::new(format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5]))
+                    .expect("no NUL in a hex MAC")
+            });
+            Self::start(Some(&ifname), iface_id, mac, None)
         }
 
         /// On host-only subnet `net`: the host has its address there and
@@ -81,10 +89,10 @@ pub mod vmnet {
         /// bridge, so the VMs on it see each other.
         pub fn host_only(net: &crate::hostonly::Subnet, iface_id: [u8; 16]) -> io::Result<Vmnet> {
             let s = |a: std::net::Ipv4Addr| CString::new(a.to_string()).expect("no NUL in an address");
-            Self::start(None, iface_id, Some([s(net.host), s(net.dhcp_end()), s(net.mask())]))
+            Self::start(None, iface_id, None, Some([s(net.host), s(net.dhcp_end()), s(net.mask())]))
         }
 
-        fn start(bridge: Option<&CString>, iface_id: [u8; 16], range: Option<[CString; 3]>) -> io::Result<Vmnet> {
+        fn start(bridge: Option<&CString>, iface_id: [u8; 16], mac: Option<CString>, range: Option<[CString; 3]>) -> io::Result<Vmnet> {
             let mut err = [0 as c_char; 256];
             let addr = |i: usize| range.as_ref().map_or(std::ptr::null(), |r| r[i].as_ptr());
             // SAFETY: valid pointers for the call's duration.
@@ -93,6 +101,7 @@ pub mod vmnet {
                     bridge.is_some() as c_int,
                     bridge.map_or(std::ptr::null(), |c| c.as_ptr()),
                     iface_id.as_ptr(),
+                    mac.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
                     addr(0),
                     addr(1),
                     addr(2),
@@ -269,5 +278,18 @@ mod vmnet_tests {
         let out = std::process::Command::new("/sbin/ifconfig").output().unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).contains("inet 192.168.79.1 "), "no host address on a bridge");
         drop(p);
+    }
+
+    /// Needs root and a bridgeable interface:
+    /// `sudo BRIDGE_IF=en0 cargo test -p vroom-netd -- --ignored bridged_mac_cloning`.
+    /// vmnet uses the MAC we give instead of allocating one.
+    #[test]
+    #[ignore]
+    fn bridged_mac_cloning() {
+        let ifname = std::env::var("BRIDGE_IF").unwrap_or_else(|_| "en0".into());
+        let want = [0x34, 0x99, 0x71, 0xd5, 0x73, 0xee];
+        let p = super::vmnet::Vmnet::bridged(&ifname, super::uuid_of("clone/0"), Some(want)).unwrap();
+        use super::Port;
+        assert_eq!(p.mac(), want, "vmnet didn't use the MAC we gave");
     }
 }
