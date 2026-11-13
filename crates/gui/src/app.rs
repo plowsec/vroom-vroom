@@ -443,7 +443,7 @@ impl App {
         let f: fn() -> Result<(), String> = if install { rootd::install } else { rootd::uninstall };
         rootd::in_background(f, move |r| {
             let (text, kind) = match r {
-                Ok(()) if install => ("vroom-netd is set up: bridged and host-only networks and USB devices macOS uses work now".to_string(), 1),
+                Ok(()) if install => ("vroom-netd is set up: bridged, host-only and internal networks and USB devices macOS uses work now".to_string(), 1),
                 Ok(()) => ("vroom-netd is removed".to_string(), 1),
                 Err(e) if e == "cancelled" => return msg::send(Msg::Refresh),
                 Err(e) => (format!("vroom-netd: {e}"), 3),
@@ -616,10 +616,13 @@ impl App {
                     NetKind::Nat => 0,
                     NetKind::Bridged => 1,
                     NetKind::HostOnly => 2,
+                    NetKind::Internal => 3,
                 },
                 interface: s(n.interface.clone().unwrap_or_default()),
                 iface_index: n.interface.as_ref().and_then(|i| self.host_ifaces.iter().position(|h| h == i)).map_or(-1, |p| p as i32),
-                network: s(n.network.clone().unwrap_or_else(|| vroom_config::DEFAULT_HOST_ONLY.into())),
+                network: s(n.network.clone().unwrap_or_else(|| {
+                    if n.mode == NetKind::Internal { vroom_config::DEFAULT_INTERNAL } else { vroom_config::DEFAULT_HOST_ONLY }.into()
+                })),
                 forwards: model(
                     n.port_forwards
                         .iter()
@@ -1332,7 +1335,7 @@ impl App {
             "netd.setup" => self.netd(true),
             "netd.remove" => self.ask(
                 "Remove vroom-netd?",
-                "Bridged and host-only networks, and USB devices macOS uses, stop working until you set it up again. macOS asks for an admin password.",
+                "Bridged, host-only and internal networks, and USB devices macOS uses, stop working until you set it up again. macOS asks for an admin password.",
                 "Remove",
                 true,
                 "do.netd.remove",
@@ -1697,13 +1700,13 @@ impl App {
         let Some(cfg) = v.resolved() else {
             return self.toast("Fix the VM file first: it has an error.", 3);
         };
-        // Bridged and host-only need the root helper: offer to set it up
+        // Bridged, host-only and internal need the root helper: offer to set it up
         // rather than fail to start.
         let helper = if cfg.nets.iter().any(|n| n.mode != vroom_config::NetKind::Nat) { rootd::state_now() } else { rootd::Helper::Unknown };
         if matches!(helper, rootd::Helper::Missing | rootd::Helper::Stopped) {
             return self.ask(
                 "Set up vroom-netd?",
-                "This VM has a bridged or host-only network adapter. Those go through vroom-netd, a small helper that runs as root. It's set up once; macOS asks for an admin password. Start the VM again once it's done.",
+                "This VM has a bridged, host-only or internal network adapter. Those go through vroom-netd, a small helper that runs as root. It's set up once; macOS asks for an admin password. Start the VM again once it's done.",
                 "Set up",
                 false,
                 "netd.setup",
@@ -2410,6 +2413,7 @@ fn mode_name(k: NetKind) -> &'static str {
         NetKind::Nat => "NAT",
         NetKind::Bridged => "Bridged",
         NetKind::HostOnly => "Host-only",
+        NetKind::Internal => "Internal",
     }
 }
 
@@ -2430,6 +2434,7 @@ fn net_summary(n: &vroom_config::Net) -> String {
         }
         NetKind::Bridged => format!("Bridged · {}", n.interface.as_deref().unwrap_or("?")),
         NetKind::HostOnly => format!("Host-only · {}", n.network.as_deref().unwrap_or(vroom_config::DEFAULT_HOST_ONLY)),
+        NetKind::Internal => format!("Internal · {}", n.network.as_deref().unwrap_or(vroom_config::DEFAULT_INTERNAL)),
     }
 }
 

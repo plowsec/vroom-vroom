@@ -827,7 +827,7 @@ fn serve(stream: UnixStream, c: &Serve) {
                     }
                 }
                 Ok(Some(ToVmm::NetSet { nic, live, port_mac })) => {
-                    // Bridged and host-only bring their vroom-netd socket.
+                    // Bridged, host-only and internal bring their vroom-netd socket.
                     let sock = if live.kind == vroom_display::NetKind::Nat {
                         None
                     } else {

@@ -110,6 +110,7 @@ pub enum NetKind {
     Nat,
     Bridged,
     HostOnly,
+    Internal,
 }
 
 /// A NAT port forward: `host_addr:host_port` to the guest's `guest_port`.
@@ -124,7 +125,8 @@ pub struct Forward {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetLive {
     pub kind: NetKind,
-    /// Bridged: the Mac's interface; host-only: the network. NAT: empty.
+    /// Bridged: the Mac's interface; host-only, internal: the network.
+    /// NAT: empty.
     pub name: String,
     /// NAT: the guest may reach the host's loopback, may not reach the LAN.
     pub loopback: bool,
@@ -154,7 +156,7 @@ fn net_name_ok(kind: NetKind, s: &str) -> bool {
     match kind {
         NetKind::Nat => s.is_empty(),
         NetKind::Bridged => !s.is_empty() && s.len() <= 15 && chars,
-        NetKind::HostOnly => !s.is_empty() && s.len() <= 64 && !s.starts_with('.') && chars,
+        NetKind::HostOnly | NetKind::Internal => !s.is_empty() && s.len() <= 64 && !s.starts_with('.') && chars,
     }
 }
 
@@ -205,6 +207,7 @@ impl NetLive {
             0 => NetKind::Nat,
             1 => NetKind::Bridged,
             2 => NetKind::HostOnly,
+            3 => NetKind::Internal,
             _ => return Err(Error::Proto("network mode")),
         };
         let flags = byte(o)?;
@@ -1104,6 +1107,7 @@ mod tests {
             ToVmm::NetSet { nic: 7, live: bridged.clone(), port_mac: [0x3e, 1, 2, 3, 4, 5] },
             ToVmm::NetAdd { live: nat(vec![]), mac: [2, 1, 2, 3, 4, 7], port_mac: [0; 6] },
             ToVmm::NetAdd { live: bridged.clone(), mac: [2, 1, 2, 3, 4, 8], port_mac: [0x3e, 1, 2, 3, 4, 5] },
+            ToVmm::NetSet { nic: 2, live: NetLive { kind: NetKind::Internal, name: "acme".into(), ..bridged.clone() }, port_mac: [0x3e, 1, 2, 3, 4, 6] },
             ToVmm::NetRemove { nic: 3 },
         ];
         let mut d = Decoder::default();

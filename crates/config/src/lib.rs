@@ -17,6 +17,8 @@ pub const MAX_NICS: usize = 8;
 /// The host-only network an adapter is on when its `network` is unset
 /// (vroom-netd offers it unless told otherwise).
 pub const DEFAULT_HOST_ONLY: &str = "lab";
+/// The internal network an adapter is on when its `network` is unset.
+pub const DEFAULT_INTERNAL: &str = "internal";
 /// The host, in warnings.
 const HOST: &str = if cfg!(target_os = "macos") { "this Mac" } else { "this host" };
 pub const MAX_USB: usize = 8;
@@ -645,6 +647,9 @@ pub enum NetMode {
     Bridged { interface: String },
     /// Private network shared by VMs and the host only. No outside access.
     HostOnly { network: String },
+    /// Network of VMs alone: not the host, no DHCP. A VM on it with
+    /// another adapter can be its gateway.
+    Internal { network: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -653,6 +658,7 @@ pub enum NetKind {
     Nat,
     Bridged,
     HostOnly,
+    Internal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -688,8 +694,8 @@ pub struct Net {
     /// Bridged: host interface (e.g. "en0").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface: Option<String>,
-    /// Host-only: network name shared between VMs. Unset:
-    /// [`DEFAULT_HOST_ONLY`].
+    /// Host-only, internal: network name shared between VMs. Unset:
+    /// [`DEFAULT_HOST_ONLY`], [`DEFAULT_INTERNAL`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
     /// NAT: forwarded ports.
@@ -778,7 +784,7 @@ impl Net {
                 self.mirror_net()?;
                 Ok(NetMode::Nat { port_forwards: self.port_forwards.clone() })
             }
-            NetKind::Bridged | NetKind::HostOnly
+            NetKind::Bridged | NetKind::HostOnly | NetKind::Internal
                 if self.allow_host_loopback || self.block_private || !self.host_ports.is_empty() || self.mirror.is_some() =>
             {
                 bad("allow_host_loopback / host_ports / block_private / mirror only apply to nat")
@@ -797,6 +803,12 @@ impl Net {
                     return bad("host-only takes only network");
                 }
                 Ok(NetMode::HostOnly { network: self.network.clone().unwrap_or_else(|| DEFAULT_HOST_ONLY.into()) })
+            }
+            NetKind::Internal => {
+                if self.interface.is_some() || !self.port_forwards.is_empty() {
+                    return bad("internal takes only network");
+                }
+                Ok(NetMode::Internal { network: self.network.clone().unwrap_or_else(|| DEFAULT_INTERNAL.into()) })
             }
         }
     }
@@ -1185,8 +1197,8 @@ impl VmConfig {
                 NetMode::Bridged { interface } if !valid_ifname(interface) => {
                     return bad(format!("bad interface name {interface:?}"))
                 }
-                NetMode::HostOnly { network } if !valid_name(network) => {
-                    return bad(format!("bad host-only network name {network:?}"))
+                NetMode::HostOnly { network } | NetMode::Internal { network } if !valid_name(network) => {
+                    return bad(format!("bad network name {network:?}"))
                 }
                 NetMode::Nat { port_forwards } => {
                     for p in port_forwards {
@@ -1502,6 +1514,12 @@ guest_to_host = false
         let bare = VmConfig::from_toml(&SAMPLE.replace("network = \"lab\"\n", "")).unwrap();
         assert_eq!(bare.nets[2].mode().unwrap(), NetMode::HostOnly { network: DEFAULT_HOST_ONLY.into() });
         assert!(!bare.to_toml().unwrap().contains("network ="));
+        let int = VmConfig::from_toml(&SAMPLE.replace("mode = \"host-only\"", "mode = \"internal\"")).unwrap();
+        assert_eq!(int.nets[2].mode().unwrap(), NetMode::Internal { network: "lab".into() });
+        let int = VmConfig::from_toml(&SAMPLE.replace("mode = \"host-only\"\nnetwork = \"lab\"", "mode = \"internal\"")).unwrap();
+        assert_eq!(int.nets[2].mode().unwrap(), NetMode::Internal { network: DEFAULT_INTERNAL.into() });
+        assert!(VmConfig::from_toml(&SAMPLE.replace("mode = \"host-only\"\nnetwork = \"lab\"", "mode = \"internal\"\ninterface = \"en0\"")).is_err());
+        assert!(VmConfig::from_toml(&SAMPLE.replace("mode = \"host-only\"\nnetwork = \"lab\"", "mode = \"internal\"\nnetwork = \"../x\"")).is_err());
         let NetMode::Nat { port_forwards } = c.nets[0].mode().unwrap() else { panic!() };
         assert_eq!(port_forwards[0].host_addr, "127.0.0.1");
         assert!(c.clipboard.host_to_guest && !c.clipboard.guest_to_host);

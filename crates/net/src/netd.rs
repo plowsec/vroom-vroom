@@ -31,6 +31,10 @@ const MAX_STATUS: usize = 64 << 10;
 pub enum Attach {
     Bridged { interface: String },
     HostOnly { network: String },
+    /// A network of VMs alone: no host address, no DHCP, nothing in or
+    /// out but through a VM on it. Per user: another user's of the same
+    /// name is another network.
+    Internal { network: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +140,10 @@ pub struct PortInfo {
     pub ip: Option<std::net::Ipv4Addr>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host_name: String,
+    /// The IPv4 address the guest last claimed in its ARP (any network):
+    /// what it uses, however it got it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<std::net::Ipv4Addr>,
 }
 
 /// Any first line netd takes.
@@ -300,6 +308,8 @@ mod tests {
     fn first_lines_tell_apart() {
         let net = r#"{"version":1,"vm":"a","nic":0,"attach":{"mode":"host-only","network":"lab"},"mac":[2,0,0,0,0,1]}"#;
         assert!(matches!(serde_json::from_str::<Hello>(net).unwrap(), Hello::Net(_)));
+        let int = net.replace("host-only", "internal");
+        assert!(matches!(serde_json::from_str::<Hello>(&int).unwrap(), Hello::Net(Request { attach: Attach::Internal { .. }, .. })));
         let usb = r#"{"version":1,"vm":"a","usb":{"id":"1209:000a","serial":"X"}}"#;
         assert!(matches!(serde_json::from_str::<Hello>(usb).unwrap(), Hello::Usb(_)));
         assert!(matches!(serde_json::from_str::<Hello>(r#"{"version":1,"status":true}"#).unwrap(), Hello::Status(_)));

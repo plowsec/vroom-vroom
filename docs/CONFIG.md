@@ -78,24 +78,24 @@ cmdline = "console=ttyAMA0 root=/dev/vda1"
 
 ```toml
 [[net]]
-mode = "nat"                     # nat | bridged | host-only
+mode = "nat"                     # nat | bridged | host-only | internal
 port_forwards = [{ host_port = 2222, guest_port = 22 }]
 ```
 
 | Key | Modes | What it does |
 |---|---|---|
-| `mode` | all | `nat`: out only, in via forwards. `bridged`: on your LAN. `host-only`: private network of VMs and host. |
+| `mode` | all | `nat`: out only, in via forwards. `bridged`: on your LAN. `host-only`: private network of VMs and host. `internal`: VMs only, no host, no DHCP. |
 | `port_forwards` | nat | `{ host_port, guest_port, host_addr = "127.0.0.1", proto = "tcp" }`. `host_addr = "0.0.0.0"`: open to other machines. |
 | `allow_host_loopback` | nat | Guest reaches host 127.0.0.1 services. Off by default: those often have no auth. |
 | `host_ports` | nat | Only these host 127.0.0.1 ports, at the gateway (`10.0.2.2`). E.g. `host_ports = [8000]`: a local model server, nothing else. |
 | `block_private` | nat | Internet only, not your LAN. |
 | `mirror` | nat | `"10.99.0.0/24"`: guest traffic there comes back through its NIC, from that address: its own services seen as from a remote peer (fuzzing). |
 | `interface` | bridged | Host interface, e.g. `en0`. |
-| `network` | host-only | Name in `/etc/vroom/netd.toml`. Default `lab`: 192.168.77.0/24, Mac `.1`, DHCP for guests. VMs on one network see each other. |
+| `network` | host-only, internal | Host-only: name in `/etc/vroom/netd.toml`. Default `lab`: 192.168.77.0/24, Mac `.1`, DHCP for guests. Internal: any name, default `internal`. VMs on one network see each other. |
 | `mac` | generated | `02:12:34:56:78:9a`. Generated ones start with `identity.mac_prefix`. |
 | `connected` | `true` | `false`: cable out, no link, no frames. |
 
-- Bridged, host-only: need `vroom-netd` ([GUIDE](GUIDE.md#the-root-helper-vroom-netd)).
+- Bridged, host-only, internal: need `vroom-netd` ([GUIDE](GUIDE.md#the-root-helper-vroom-netd)).
 - Host-only minimum: `mode = "host-only"`; `vroom net` shows the guest's address.
 - Live in the app: `connected`, `mode`, `interface`, `network`, `block_private`.
 - Next start: port forwards, `allow_host_loopback`, `host_ports`, `mirror`, `mac`.

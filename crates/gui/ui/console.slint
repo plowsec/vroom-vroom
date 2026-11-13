@@ -40,7 +40,7 @@ export struct NetMenuRow {
     on: bool,
     // Being switched.
     busy: bool,
-    // 0 NAT, 1 bridged, 2 host-only.
+    // 0 NAT, 1 bridged, 2 host-only, 3 internal.
     mode: int,
     // NAT can be picked (the VM started with a NAT adapter).
     nat-ok: bool,
@@ -1207,7 +1207,7 @@ export component ConsoleWindow inherits Window {
                     padding-right: 10px;
                     spacing: 4px;
                     alignment: start;
-                    for m[j] in ["NAT", "Bridged", "Host-only"]: Rectangle {
+                    for m[j] in ["NAT", "Bridged", "Host-only", "Internal"]: Rectangle {
                         width: mt.preferred-width + 16px;
                         height: 22px;
                         y: (parent.height - self.height) / 2;
@@ -1228,7 +1228,8 @@ export component ConsoleWindow inherits Window {
                             text: j == 0 && !it.nat-ok ? "NAT needs a VM started with a NAT adapter"
                                 : j == 0 ? "Through this Mac: the internet, nothing reaches the guest"
                                 : j == 1 ? "On your network, like a real machine"
-                                : "A private network for VMs and this Mac";
+                                : j == 2 ? "A private network for VMs and this Mac"
+                                : "VMs only: not this Mac";
                         }
                     }
                 }

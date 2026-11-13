@@ -139,7 +139,8 @@ Left: a guest app can draw anything below the strip, including a fake Mac dialog
 
 - NAT: userspace proxy; guest never gets raw access to the host network stack.
 - Host loopback unreachable unless `allow_host_loopback`. Same for the host's own addresses (LAN, VPN, `bridgeN`): reach `*`-bound services. Checked per new flow (UDP connect probe, nothing sent; unknown = refused). `block_private`: guest off your LAN.
-- Bridged, host-only: via `vroom-netd`: allow-listed interfaces, source-MAC anti-spoofing ([the root helper](#the-root-helper-vroom-netd)).
+- Bridged, host-only, internal: via `vroom-netd`: allow-listed interfaces, source-MAC anti-spoofing ([the root helper](#the-root-helper-vroom-netd)).
+- Internal: switched inside netd, no host interface at all. A guest there reaches the host only through another VM. Keyed by uid: users can't join each other's.
 
 ### Network changes while the VM runs
 
@@ -154,7 +155,7 @@ Cable and network change live ([NETWORKING.md](NETWORKING.md#changing-adapters-w
   - MAC in the request: the one the VMM reports for the adapter, made locally administered. netd refuses other MACs from anyone; macOS vmnet picks its own anyway.
 - **NAT**: the VMM's own, only if its sandbox already allows outbound connections (a NAT adapter at start). VM started with only bridged/host-only: no network in its sandbox, none later; NAT waits for next start. `allow_host_loopback` turned on later works only if an adapter had it at start (sandbox refuses loopback otherwise; NAT code doesn't try).
 - **Port forwards** need listening sockets, never allowed by the sandbox: new ones wait for next start. Start-time NAT kept (forwards included) while the adapter is on another network: listeners stay open, a forwarded connection waits until the adapter is back on NAT.
-- **MAC translation**: vmnet port passing another MAC than the guest's (adapter started on NAT): VMM rewrites in frames: Ethernet, ARP, DHCP client address, IPv6 ND options (`vroom-net/src/mac.rs`). Every offset checked; unparseable frames pass unchanged. netd still drops frames whose source isn't the port's MAC: no sending as another machine.
+- **MAC translation**: vmnet port passing another MAC than the guest's (macOS bridged and host-only, at start and after a switch): VMM rewrites in frames: Ethernet, ARP, DHCP client address, IPv6 ND options (`vroom-net/src/mac.rs`). Every offset checked; unparseable frames pass unchanged. netd still drops frames whose source isn't the port's MAC: no sending as another machine.
 - Cable out: VMM drops frames both ways on that adapter.
 
 ### PCI hot plug slots
@@ -351,7 +352,7 @@ xHCI always has 8 USB 2 + USB 3 pairs for these (fixed: guest and saved VMs see 
 
 ## The root helper (vroom-netd)
 
-Root needed for bridged/host-only networking and for taking USB devices from macOS drivers. One process: `vroom-netd`, a launchd daemon.
+Root needed for bridged/host-only/internal networking and for taking USB devices from macOS drivers. One process: `vroom-netd`, a launchd daemon.
 
 Setup (app, on request; macOS password prompt via `osascript ... with administrator privileges`):
 
@@ -363,7 +364,7 @@ Does only:
 
 | | |
 |---|---|
-| network | vmnet (macOS) or tap (Linux) port for one VM adapter, returned as a datagram socket of Ethernet frames. Only `bridge_interfaces` interfaces, only listed host-only networks; locally administered unicast MACs only, every frame's source MAC checked; 32 ports per user |
+| network | vmnet (macOS) or tap (Linux) port for one VM adapter, returned as a datagram socket of Ethernet frames. Only `bridge_interfaces` interfaces, only listed host-only networks, internal networks of the caller's own; locally administered unicast MACs only, every frame's source MAC checked; 32 ports per user |
 | USB | USB helper (`vroom-netd usb-host`, same code as `vroom usb-host`) started as root for one device, returned as a stream socket |
 
 Who can ask:

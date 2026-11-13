@@ -16,6 +16,7 @@
 mod dhcp;
 mod hostonly;
 mod port;
+mod switch;
 mod usb;
 
 use std::collections::HashMap;
@@ -24,7 +25,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -109,15 +111,21 @@ struct State {
     pools: Vec<Mutex<dhcp::Pool>>,
     /// uid -> open ports
     per_user: Mutex<HashMap<u32, usize>>,
-    /// Open ports by id, with their user: what `status` lists.
-    ports: Mutex<HashMap<u64, (u32, PortInfo)>>,
+    /// Open ports by id: what `status` lists.
+    ports: Mutex<HashMap<u64, OpenPortInfo>>,
+    /// Internal networks.
+    switches: switch::Switches,
     next_port: AtomicU64,
     usb: usb::Usb,
     /// `open_port`; tests put a fake in.
     open: OpenPort,
 }
 
-type OpenPort = for<'a> fn(&'a State, &Request) -> Result<(Arc<dyn Port>, Option<Dhcp<'a>>), String>;
+/// An open port: its user, what `status` says of it, and the address
+/// its guest last claimed (0: none yet).
+type OpenPortInfo = (u32, PortInfo, Arc<AtomicU32>);
+
+type OpenPort = for<'a> fn(&'a State, u32, &Request) -> Result<(Arc<dyn Port>, Option<Dhcp<'a>>), String>;
 
 /// One of the MAX_CONNS request slots, given back when dropped.
 struct Slot(Option<Arc<std::sync::atomic::AtomicUsize>>);
@@ -134,7 +142,17 @@ impl State {
     fn new(cfg: Config, usb: usb::Usb) -> Result<State, String> {
         let subnets = hostonly::check(&cfg.host_only)?;
         let pools = subnets.iter().map(|s| Mutex::new(dhcp::Pool::new(*s))).collect();
-        Ok(State { cfg, subnets, pools, per_user: Mutex::new(HashMap::new()), ports: Mutex::new(HashMap::new()), next_port: AtomicU64::new(0), usb, open: open_port })
+        Ok(State {
+            cfg,
+            subnets,
+            pools,
+            per_user: Mutex::new(HashMap::new()),
+            ports: Mutex::new(HashMap::new()),
+            switches: switch::Switches::default(),
+            next_port: AtomicU64::new(0),
+            usb,
+            open: open_port,
+        })
     }
 
     /// The leased address and host name of `mac` on host-only `network`,
@@ -187,7 +205,7 @@ struct Dhcp<'a> {
     server: [u8; 6],
 }
 
-fn open_port<'a>(st: &'a State, req: &Request) -> Result<(Arc<dyn Port>, Option<Dhcp<'a>>), String> {
+fn open_port<'a>(st: &'a State, uid: u32, req: &Request) -> Result<(Arc<dyn Port>, Option<Dhcp<'a>>), String> {
     let id = port::uuid_of(&format!("{}/{}", req.vm, req.nic));
     match &req.attach {
         Attach::Bridged { interface } => {
@@ -227,7 +245,34 @@ fn open_port<'a>(st: &'a State, req: &Request) -> Result<(Arc<dyn Port>, Option<
                 Ok((Arc::new(tap) as Arc<dyn Port>, Some(Dhcp { pool: &st.pools[i], server })))
             }
         }
+        Attach::Internal { network } => {
+            if !valid_name(network) {
+                return Err("bad internal network name".into());
+            }
+            let _ = id;
+            st.switches.join(uid, network, req.mac).map(|p| (Arc::new(p) as Arc<dyn Port>, None))
+        }
     }
+}
+/// The IPv4 address an ARP request's sender has (not 0.0.0.0: a probe).
+/// Requests only: what a guest asks with is its own address; replies are
+/// what an ARP spoofer sends.
+fn arp_sender(f: &[u8]) -> Option<Ipv4Addr> {
+    if f.len() < 42 || f[12..14] != [0x08, 0x06] || f[14..16] != [0, 1] || f[16..18] != [0x08, 0x00] || f[18..20] != [6, 4] || f[20..22] != [0, 1] {
+        return None;
+    }
+    let ip = Ipv4Addr::new(f[28], f[29], f[30], f[31]);
+    (!ip.is_unspecified()).then_some(ip)
+}
+
+/// Remember `ip` as the guest's. A link-local fallback doesn't hide the
+/// address it had.
+fn note_seen(seen: &AtomicU32, ip: Ipv4Addr) {
+    let old = Ipv4Addr::from(seen.load(Ordering::Relaxed));
+    if ip.is_link_local() && !old.is_unspecified() && !old.is_link_local() {
+        return;
+    }
+    seen.store(u32::from(ip), Ordering::Relaxed);
 }
 
 /// A send that failed for room, not because the VMM is gone (macOS:
@@ -256,8 +301,9 @@ fn frame_pair() -> std::io::Result<(UnixDatagram, UnixDatagram)> {
 }
 
 /// Shuttle frames until the VMM goes away. With `dhcp`, the guest's DHCP
-/// requests are answered here and go no further.
-fn pump(guest: UnixDatagram, port: Arc<dyn Port>, dhcp: Option<Dhcp<'_>>) {
+/// requests are answered here and go no further. `seen`: the address the
+/// guest's ARP requests give.
+fn pump(guest: UnixDatagram, port: Arc<dyn Port>, dhcp: Option<Dhcp<'_>>, seen: &AtomicU32) {
     let mac = port.mac();
     let stop = Arc::new(AtomicBool::new(false));
     let g2 = match guest.try_clone() {
@@ -299,6 +345,9 @@ fn pump(guest: UnixDatagram, port: Arc<dyn Port>, dhcp: Option<Dhcp<'_>>) {
                 // Anti-spoofing: a VM may only send as itself.
                 if buf[6..12] != mac {
                     continue;
+                }
+                if let Some(ip) = arp_sender(&buf[..n]) {
+                    note_seen(seen, ip);
                 }
                 if let Some(d) = &dhcp {
                     if dhcp::request(&buf[..n]).is_some() {
@@ -351,7 +400,11 @@ fn status(st: &State, mut s: UnixStream, uid: u32) {
         host_only_dhcp: true,
         ports: {
             let ports = st.ports.lock().unwrap_or_else(|e| e.into_inner());
-            let mut mine: Vec<PortInfo> = ports.values().filter(|(u, _)| *u == uid).map(|(_, p)| p.clone()).collect();
+            let mut mine: Vec<PortInfo> = ports
+                .values()
+                .filter(|(u, _, _)| *u == uid)
+                .map(|(_, p, seen)| PortInfo { seen: Some(Ipv4Addr::from(seen.load(Ordering::Relaxed))).filter(|a| !a.is_unspecified()), ..p.clone() })
+                .collect();
             for p in &mut mine {
                 if let Attach::HostOnly { network } = &p.attach {
                     if let Some((ip, name)) = st.lease(network, &p.mac) {
@@ -420,7 +473,7 @@ fn net(st: &State, mut s: UnixStream, uid: u32, req: Request, slot: Slot) {
             *n = n.saturating_sub(1);
         }
     };
-    let (port, dhcp) = match (st.open)(st, &req) {
+    let (port, dhcp) = match (st.open)(st, uid, &req) {
         Ok(p) => p,
         Err(e) => {
             release(st);
@@ -448,11 +501,12 @@ fn net(st: &State, mut s: UnixStream, uid: u32, req: Request, slot: Slot) {
     drop(vmm_end);
     drop(s);
     let pid = st.next_port.fetch_add(1, Ordering::Relaxed);
-    let info = PortInfo { vm: req.vm.clone(), nic: req.nic, attach: req.attach.clone(), mac: port.mac(), ip: None, host_name: String::new() };
-    st.ports.lock().unwrap_or_else(|e| e.into_inner()).insert(pid, (uid, info));
+    let info = PortInfo { vm: req.vm.clone(), nic: req.nic, attach: req.attach.clone(), mac: port.mac(), ip: None, host_name: String::new(), seen: None };
+    let seen = Arc::new(AtomicU32::new(0));
+    st.ports.lock().unwrap_or_else(|e| e.into_inner()).insert(pid, (uid, info, seen.clone()));
     // The request is done: the port's life doesn't hold a request slot.
     drop(slot);
-    pump(our_end, port, dhcp);
+    pump(our_end, port, dhcp, &seen);
     st.ports.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
     log::info!("uid {uid}: {} nic{} detached", req.vm, req.nic);
     release(st);
@@ -648,22 +702,71 @@ name = "lab"
         // The user's open ports, not others'.
         // SAFETY: getuid has no preconditions.
         let me = unsafe { libc::getuid() };
-        let port = |vm: &str| PortInfo { vm: vm.into(), nic: 0, attach: Attach::HostOnly { network: "lab".into() }, mac: [2, 0, 0, 0, 0, 1], ip: None, host_name: String::new() };
-        st.ports.lock().unwrap().extend([(1, (me, port("mine"))), (2, (me.wrapping_add(1), port("theirs")))]);
+        let port = |vm: &str| PortInfo { vm: vm.into(), nic: 0, attach: Attach::HostOnly { network: "lab".into() }, mac: [2, 0, 0, 0, 0, 1], ip: None, host_name: String::new(), seen: None };
+        let none = || Arc::new(AtomicU32::new(0));
+        st.ports.lock().unwrap().extend([(1, (me, port("mine"), none())), (2, (me.wrapping_add(1), port("theirs"), none()))]);
         assert_eq!(vroom_net::netd::status_on(&connect(&st)).unwrap().ports, vec![port("mine")]);
         // A lease netd gave it shows.
         st.pools[0].lock().unwrap().answer(&discover([2, 0, 0, 0, 0, 1], Some("deb")), [2, 0, 0, 0, 0, 0xee], Instant::now()).unwrap();
         let p = vroom_net::netd::status_on(&connect(&st)).unwrap().ports.remove(0);
         assert!(p.ip.is_some_and(|ip| st.subnets[0].contains(ip)), "{p:?}");
         st.ports.lock().unwrap().clear();
-        st.ports.lock().unwrap().insert(1, (me, port("mine")));
+        st.ports.lock().unwrap().insert(1, (me, port("mine"), Arc::new(AtomicU32::new(u32::from(Ipv4Addr::new(10, 7, 0, 5))))));
+        assert_eq!(vroom_net::netd::status_on(&connect(&st)).unwrap().ports[0].seen, Some(Ipv4Addr::new(10, 7, 0, 5)));
         // A user's every port, with the longest names, still fits.
         let long = "v".repeat(64);
-        st.ports.lock().unwrap().extend((10..10 + MAX_PORTS_PER_USER as u64).map(|i| (i, (me, port(&long)))));
+        st.ports.lock().unwrap().extend((10..10 + MAX_PORTS_PER_USER as u64).map(|i| (i, (me, port(&long), none()))));
         assert_eq!(vroom_net::netd::status_on(&connect(&st)).unwrap().ports.len(), MAX_PORTS_PER_USER + 1);
         let st = state(false);
         let s = vroom_net::netd::status_on(&connect(&st)).unwrap();
         assert!(!s.usb && s.usb_why.contains("turned off"));
+    }
+
+    /// An ARP frame from `mac`: `op` 1 request, 2 reply.
+    fn arp(mac: [u8; 6], op: u8, sender: [u8; 4]) -> Vec<u8> {
+        let mut f = vec![0xff; 6];
+        f.extend_from_slice(&mac);
+        f.extend_from_slice(&[0x08, 0x06, 0, 1, 0x08, 0x00, 6, 4, 0, op]);
+        f.extend_from_slice(&mac);
+        f.extend_from_slice(&sender);
+        f.extend_from_slice(&[0; 6]);
+        f.extend_from_slice(&[10, 7, 0, 1]);
+        f
+    }
+
+    #[test]
+    fn arp_requests_give_the_guest_address() {
+        let m = [2, 0, 0, 0, 0, 1];
+        assert_eq!(arp_sender(&arp(m, 1, [10, 7, 0, 5])), Some(Ipv4Addr::new(10, 7, 0, 5)));
+        // A probe has none; a reply may be a spoofer's.
+        assert_eq!(arp_sender(&arp(m, 1, [0; 4])), None);
+        assert_eq!(arp_sender(&arp(m, 2, [10, 7, 0, 1])), None);
+        assert_eq!(arp_sender(&arp(m, 1, [10, 7, 0, 5])[..41]), None);
+        let seen = AtomicU32::new(0);
+        note_seen(&seen, Ipv4Addr::new(169, 254, 3, 4));
+        assert_eq!(Ipv4Addr::from(seen.load(Ordering::Relaxed)), Ipv4Addr::new(169, 254, 3, 4));
+        note_seen(&seen, Ipv4Addr::new(10, 7, 0, 5));
+        note_seen(&seen, Ipv4Addr::new(169, 254, 3, 4));
+        assert_eq!(Ipv4Addr::from(seen.load(Ordering::Relaxed)), Ipv4Addr::new(10, 7, 0, 5), "link-local doesn't hide it");
+    }
+
+    #[test]
+    fn pump_notes_the_guest_address() {
+        let st = state(false);
+        let (theirs, ours) = frame_pair().unwrap();
+        let mac = [2, 0, 0, 0, 0, 1];
+        let req = Request { version: VERSION, vm: "v".into(), nic: 0, attach: Attach::Internal { network: "acme".into() }, mac };
+        let (p, _) = fake_port(&st, 0, &req).unwrap();
+        let seen = AtomicU32::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| pump(ours, p, None, &seen));
+            theirs.send(&arp(mac, 1, [10, 7, 0, 5])).unwrap();
+            // Another MAC's: dropped before it counts.
+            theirs.send(&arp([2, 0, 0, 0, 0, 9], 1, [10, 7, 0, 9])).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            drop(theirs);
+        });
+        assert_eq!(Ipv4Addr::from(seen.load(Ordering::Relaxed)), Ipv4Addr::new(10, 7, 0, 5));
     }
 
     /// A guest's DHCPDISCOVER frame, with a host name option if given.
@@ -700,7 +803,7 @@ name = "lab"
         }
     }
 
-    fn fake_port<'a>(_: &'a State, req: &Request) -> Result<(Arc<dyn Port>, Option<Dhcp<'a>>), String> {
+    fn fake_port<'a>(_: &'a State, _: u32, req: &Request) -> Result<(Arc<dyn Port>, Option<Dhcp<'a>>), String> {
         Ok((Arc::new(Sink(req.mac, Mutex::new(Vec::new()))), None))
     }
 
@@ -756,7 +859,7 @@ name = "lab"
         std::thread::scope(|s| {
             let p = port.clone() as Arc<dyn Port>;
             let st = &st;
-            s.spawn(move || pump(ours, p, Some(Dhcp { pool: &st.pools[0], server: [2, 0, 0, 0, 0, 0xee] })));
+            s.spawn(move || pump(ours, p, Some(Dhcp { pool: &st.pools[0], server: [2, 0, 0, 0, 0, 0xee] }), &AtomicU32::new(0)));
             vmm.send(&discover(mac, None)).unwrap();
             let mut buf = [0u8; 2048];
             let n = vmm.recv(&mut buf).unwrap();

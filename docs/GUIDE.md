@@ -473,7 +473,7 @@ VROOM_USB_TEST_DISKS=disk6 vroom-gui
 
 ## The root helper (vroom-netd)
 
-Root needed for bridged/host-only networking and for taking USB devices from macOS drivers. Only vroom-netd runs as root ([SECURITY.md](SECURITY.md#the-root-helper-vroom-netd)).
+Root needed for bridged/host-only/internal networking and for taking USB devices from macOS drivers. Only vroom-netd runs as root ([SECURITY.md](SECURITY.md#the-root-helper-vroom-netd)).
 
 - App: "Set up (asks for your password)" where needed, or `⌘K` → "Set up vroom-netd" / "Remove vroom-netd".
 - Log: `/var/log/vroom-netd.log`.

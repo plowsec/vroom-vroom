@@ -62,14 +62,14 @@ component Value inherits Text {
     min-width: 54px;
 }
 
-// vroom-netd, the root helper bridged and host-only networks need: a
+// vroom-netd, the root helper bridged, host-only and internal networks need: a
 // line that says whether it runs, and the button that sets it up.
 component NetdLine inherits Rectangle {
     in property <HostInfo> host;
     property <bool> ready: host.netd == "ready";
     height: max(30px, l.preferred-height);
     Tip {
-        text: root.ready ? "vroom-netd, vroom's helper that runs as root, is running. Bridged and host-only networks go through it."
+        text: root.ready ? "vroom-netd, vroom's helper that runs as root, is running. Bridged, host-only and internal networks go through it."
             : root.host.netd == "stopped" ? "vroom-netd, the helper this needs (it runs as root), is installed but doesn't answer. Setting it up again starts it."
             : root.host.netd == "old" ? "vroom-netd, the helper this needs (it runs as root), is from an older vroom. Set it up again."
             : "This needs vroom-netd, a small helper that runs as root. It's set up once; macOS asks for an admin password.";
@@ -154,11 +154,12 @@ component NetCard inherits SubCard {
         }
     }
     Segmented {
-        options: ["NAT", "Bridged", "Host-only"];
+        options: ["NAT", "Bridged", "Host-only", "Internal"];
         tips: [
             "The guest reaches the internet through this Mac. Nothing reaches the guest unless you forward a port.",
             "The guest sits on your network like a real machine.",
             "A private network for VMs and this Mac. No internet.",
+            "VMs only: not this Mac, no DHCP.",
         ];
         selected: root.net.mode;
         enabled: !root.locked;
@@ -167,7 +168,7 @@ component NetCard inherits SubCard {
     if root.net.note != "": Note {
         text: root.net.note;
     }
-    // Bridged and host-only go through vroom-netd, which runs as root.
+    // Bridged, host-only and internal go through vroom-netd, which runs as root.
     if root.net.mode != 0 && root.host.netd != "": NetdLine {
         host: root.host;
     }
@@ -284,14 +285,14 @@ component NetCard inherits SubCard {
             selected(i) => { Bus.set(root.k + ".iface", root.host.interfaces[i]); }
         }
     }
-    if root.net.mode == 2: Row {
+    if root.net.mode >= 2: Row {
         label: "Network name";
         tip: "VMs with the same name see each other.";
         key: "network";
         Field {
             width: 150px;
             text: root.net.network;
-            placeholder: "lab";
+            placeholder: root.net.mode == 2 ? "lab" : "internal";
             enabled: !root.locked;
             committed(t) => { Bus.set(root.k + ".network", t); }
         }

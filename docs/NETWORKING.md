@@ -45,20 +45,22 @@ Bar's network button or settings page; both write the VM file.
 | remove start-time adapter | unplugged now, gone next start |
 | new MAC, new port forwards | next start |
 
-- vmnet passes only the MAC it picked: the VMM rewrites MACs both ways (Ethernet, ARP, DHCP, IPv6 ND). Guest keeps its MAC.
+- vmnet passes only the MAC it picked: the VMM rewrites MACs both ways (Ethernet, ARP, DHCP, IPv6 ND). Guest keeps the VM file's MAC, at start too.
 - NAT live: only if the VM started with a NAT adapter (sandbox allows outbound sockets only then).
 - Port forwards need listening sockets the sandbox can't open: an adapter keeps its start-time NAT and forwards while on another network, gets them back on return.
 - Next start: all adapters plain root-bus devices again.
 - Resume: saved adapters in their slots, set up as the file says now. Adapters added while suspended: next start.
 - Sandboxed VMM can't reach vroom-netd: the app gets the port from netd, hands the socket over the viewer connection ([SECURITY.md](SECURITY.md#network-changes-while-the-vm-runs)).
 
-## Bridged and host-only
+## Bridged, host-only, internal
 
 Via `vroom-netd` (root): vmnet on macOS, tap + bridge on Linux. App sets it up; by hand: [GUIDE.md](GUIDE.md#the-root-helper-vroom-netd).
 
 - Bridged tested on Mac Wi-Fi (`en0`): LAN address, internet, Mac ↔ guest.
 - netd: only locally administered unicast MACs (`x2:`, `x6:`, `xA:`, `xE:`; default `02:...` is one); other source MACs refused; 64 connections, 32 ports per user.
 - Host-only: private network of host and VMs, no way out.
+- Internal: VMs only. Not the host, no DHCP, no way out but through a VM on it.
+- `vroom net`: every port, its address: DHCP lease (host-only), else the last IPv4 the guest's ARP requests gave (bridged, internal; replies ignored, so an ARP spoofer's claims don't show).
 
 ## Host-only
 
@@ -95,6 +97,22 @@ ssh user@192.168.77.2
 - Windows: unidentified public network, firewall drops ping and most inbound. `Set-NetConnectionProfile -NetworkCategory Private`, or allow the rule (OpenSSH Server adds its own for 22).
 - macOS firewall with "Automatically allow built-in software" off: unblock `/usr/libexec/bootpd`, or no DHCP.
 - Old netd (`vroom net` says so): no DHCP on host-only (macOS: isolated vmnet network, host not on it). Set it up again (app asks at VM start; Linux: reinstall).
+
+## Internal
+
+```toml
+[[net]]
+mode = "internal"
+network = "acme"       # default "internal"
+```
+
+- Any name, no `netd.toml` entry. Made at the first port, gone with the last.
+- Per user: another user's `acme` is another network.
+- A switch inside netd, macOS and Linux alike: no host interface, so no host address (IPv4 or IPv6) to reach. (vmnet's isolated networks and a Linux bridge both give the host one.)
+- No DHCP, no DNS: a VM on it serves those ([PENTEST.md](PENTEST.md)).
+- Frames go to the port with that MAC; broadcast and multicast to all; unknown unicast dropped. One MAC per port: a VM can route between networks, not bridge them.
+- 512 frames queued per port; a guest further behind loses frames.
+- Gateway VM: one adapter on it, one out (bridged, NAT). Scripts: `scripts/guest/gateway/vroom-gw.sh` (Linux), `vroom-gw.ps1` (Windows ICS).
 
 ## Limits
 

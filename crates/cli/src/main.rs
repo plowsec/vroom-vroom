@@ -99,7 +99,7 @@ enum Cmd {
     /// Host USB devices a VM can be given.
     #[command(subcommand)]
     Usb(usb::UsbCmd),
-    /// Host-only networks and the addresses your running VMs got on them.
+    /// vroom-netd's networks and the addresses your running VMs have on them.
     Net,
     /// Create a VM: write <name>.toml and its disk.
     New(new::NewArgs),

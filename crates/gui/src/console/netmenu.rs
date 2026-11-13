@@ -7,7 +7,7 @@
 //! adapter (`ToVmm::NetAdd`, a VM on PCI: it goes in a hot plug slot) or
 //! one taken out (`ToVmm::NetRemove` for one added so; the ones the VM
 //! started with are unplugged until the next start). The VMM is
-//! sandboxed and can't reach vroom-netd: for bridged and host-only we ask
+//! sandboxed and can't reach vroom-netd: for the netd networks we ask
 //! netd for the port and hand the VMM its socket, as for USB helpers. The
 //! VMM says what each adapter is now (`ToViewer::Net`); the menu and the
 //! settings page show that, and what waits for the next start.
@@ -80,7 +80,7 @@ thread_local! {
 }
 
 /// Put adapter `i` of VM `key` on mode `m` (0 NAT, 1 bridged, 2
-/// host-only) in `c`, keeping its NAT port forwards aside meanwhile.
+/// host-only, 3 internal) in `c`, keeping its NAT port forwards aside meanwhile.
 pub fn set_mode(key: &str, c: &mut VmConfig, i: usize, m: usize, iface: Option<&str>) -> Result<(), String> {
     let before = c.nets.get(i).ok_or("no such adapter")?.clone();
     crate::edit::set(c, &format!("net.{i}.mode"), &m.to_string(), iface)?;
@@ -115,16 +115,20 @@ pub fn live_of(n: &vroom_config::Net) -> Option<NetLive> {
         NetMode::HostOnly { network } => {
             NetLive { kind: NetKind::HostOnly, name: network, loopback: false, block_private: false, forwards: Vec::new() }
         }
+        NetMode::Internal { network } => {
+            NetLive { kind: NetKind::Internal, name: network, loopback: false, block_private: false, forwards: Vec::new() }
+        }
     };
     l.valid().then_some(l)
 }
 
-/// "NAT", "Bridged (en0)", "Host-only (lab)".
+/// "NAT", "Bridged (en0)", "Host-only (lab)", "Internal (acme)".
 pub fn mode_text(l: &NetLive) -> String {
     match l.kind {
         NetKind::Nat => "NAT".into(),
         NetKind::Bridged => format!("Bridged ({})", l.name),
         NetKind::HostOnly => format!("Host-only ({})", l.name),
+        NetKind::Internal => format!("Internal ({})", l.name),
     }
 }
 
@@ -256,7 +260,7 @@ impl Console {
             }
         } else if let Some((i, m)) = cmd.strip_prefix("net.mode.").and_then(|r| r.split_once('.')) {
             let (Ok(i), Ok(m)) = (i.parse::<usize>(), m.parse::<usize>()) else { return true };
-            if let (Some(p), true) = (ports.get(i), m < 3) {
+            if let (Some(p), true) = (ports.get(i), m < 4) {
                 self.net_mode(p.nic, m);
             }
         } else {
@@ -357,6 +361,7 @@ impl Console {
         let vm: String = self.name.chars().filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).take(64).collect();
         let attach = match want.kind {
             NetKind::Bridged => netd::Attach::Bridged { interface: want.name.clone() },
+            NetKind::Internal => netd::Attach::Internal { network: want.name.clone() },
             _ => netd::Attach::HostOnly { network: want.name.clone() },
         };
         // netd takes locally administered unicast MACs only; the VMM
@@ -481,6 +486,8 @@ mod tests {
         set_mode("k", &mut c, 0, 1, Some("en0")).unwrap();
         assert_eq!((c.nets[0].mode, c.nets[0].port_forwards.len()), (Kind::Bridged, 0));
         set_mode("k", &mut c, 0, 2, None).unwrap();
+        set_mode("k", &mut c, 0, 3, None).unwrap();
+        assert_eq!(c.nets[0].mode().unwrap(), NetMode::Internal { network: vroom_config::DEFAULT_INTERNAL.into() });
         set_mode("k", &mut c, 0, 0, None).unwrap();
         assert_eq!(c.nets[0].port_forwards.len(), 1, "back");
         c.validate().unwrap();

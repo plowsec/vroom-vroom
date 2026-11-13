@@ -86,16 +86,20 @@ pub(crate) fn live_of(n: &vroom_config::Net) -> Result<NetLive> {
         NetMode::HostOnly { network } => {
             NetLive { kind: NetKind::HostOnly, name: network, loopback: false, block_private: false, forwards: Vec::new() }
         }
+        NetMode::Internal { network } => {
+            NetLive { kind: NetKind::Internal, name: network, loopback: false, block_private: false, forwards: Vec::new() }
+        }
     })
 }
 
-/// "nat", "bridged:en0", "host-only:lab": what the device keeps in a
+/// "nat", "bridged:en0", "host-only:lab", "internal:acme": what the device keeps in a
 /// snapshot, to see a change at resume.
 pub(crate) fn label(l: &NetLive) -> String {
     match l.kind {
         NetKind::Nat => "nat".into(),
         NetKind::Bridged => format!("bridged:{}", l.name),
         NetKind::HostOnly => format!("host-only:{}", l.name),
+        NetKind::Internal => format!("internal:{}", l.name),
     }
 }
 
@@ -114,7 +118,7 @@ fn nat_config(ident: &Identity, idx: usize, mac: [u8; 6], policy: NatPolicy, dns
     Ok(cfg)
 }
 
-/// The backend adapter `idx` starts with, and the MAC the guest must use
+/// The backend adapter `idx` starts with, and the MAC it passes
 /// (vroom-netd's on macOS: vmnet picks it).
 pub(crate) fn boot_backend(
     vm: &str,
@@ -148,6 +152,7 @@ pub(crate) fn boot_backend(
         }
         NetMode::Bridged { interface } => via_netd(netd::Attach::Bridged { interface }),
         NetMode::HostOnly { network } => via_netd(netd::Attach::HostOnly { network }),
+        NetMode::Internal { network } => via_netd(netd::Attach::Internal { network }),
     }
 }
 
@@ -176,6 +181,7 @@ fn net_of(l: &NetLive, mac: [u8; 6]) -> vroom_config::Net {
         NetKind::Nat => (ConfigKind::Nat, None, None),
         NetKind::Bridged => (ConfigKind::Bridged, Some(l.name.clone()), None),
         NetKind::HostOnly => (ConfigKind::HostOnly, None, Some(l.name.clone())),
+        NetKind::Internal => (ConfigKind::Internal, None, Some(l.name.clone())),
     };
     vroom_config::Net {
         mode: kind,
@@ -291,7 +297,7 @@ impl NetPorts {
                 let live = NetLive { forwards: Vec::new(), loopback: policy.allow_host_loopback, ..want };
                 (Box::new(nat), mac, live)
             }
-            NetKind::Bridged | NetKind::HostOnly => {
+            NetKind::Bridged | NetKind::HostOnly | NetKind::Internal => {
                 let fd = sock.ok_or("no vroom-netd socket came with it")?;
                 let fs = FrameSocket::new(UnixDatagram::from(fd)).map_err(|e| e.to_string())?;
                 (Box::new(fs), port_mac, want)
@@ -387,7 +393,7 @@ impl NetPorts {
                 n.live.loopback = policy.allow_host_loopback;
                 n.live.block_private = policy.block_private;
             }
-            NetKind::Bridged | NetKind::HostOnly => {
+            NetKind::Bridged | NetKind::HostOnly | NetKind::Internal => {
                 let fd = sock.ok_or("no vroom-netd socket came with it")?;
                 let fs = FrameSocket::new(UnixDatagram::from(fd)).map_err(|e| e.to_string())?;
                 let old = n.ctl.set_backend(Box::new(fs), port_mac, &label).map_err(|e| e.to_string())?;
@@ -437,6 +443,9 @@ mod tests {
         assert!(l.valid());
         assert_eq!((l.kind, l.block_private, l.forwards.len()), (NetKind::Nat, true, 1));
         assert_eq!(label(&l), "nat");
+        let c = cfg("[[net]]\nmode = \"internal\"\nnetwork = \"acme\"\n");
+        assert_eq!(label(&live_of(&c.nets[0]).unwrap()), "internal:acme");
+        assert!(!Reach::of(c.nets.iter(), true).nat);
         let c = cfg("[[net]]\nmode = \"host-only\"\nnetwork = \"lab\"\n");
         assert_eq!(label(&live_of(&c.nets[0]).unwrap()), "host-only:lab");
         // A VM with only host-only can't make a NAT later.

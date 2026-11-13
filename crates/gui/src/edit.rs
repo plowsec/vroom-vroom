@@ -134,13 +134,14 @@ pub fn set(c: &mut VmConfig, key: &str, v: &str, default_iface: Option<&str>) ->
             let n = &mut c.nets[i];
             match *f {
                 "mode" => {
-                    let mode = [NetKind::Nat, NetKind::Bridged, NetKind::HostOnly][choice(v, 3, "network mode")?];
+                    let mode = [NetKind::Nat, NetKind::Bridged, NetKind::HostOnly, NetKind::Internal][choice(v, 4, "network mode")?];
                     if mode != n.mode {
                         // Keep only what the new mode takes.
                         *n = Net { mode, mac: n.mac.take(), connected: n.connected, ..empty_net() };
                         match mode {
                             NetKind::Bridged => n.interface = Some(default_iface.unwrap_or("en0").to_string()),
                             NetKind::HostOnly => n.network = Some(vroom_config::DEFAULT_HOST_ONLY.into()),
+                            NetKind::Internal => n.network = Some(vroom_config::DEFAULT_INTERNAL.into()),
                             NetKind::Nat => {}
                         }
                     }
