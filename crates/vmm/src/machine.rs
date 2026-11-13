@@ -914,13 +914,17 @@ pub(crate) fn build(
     let mut nics = Vec::new();
     let mut nets = Vec::new();
     for (i, p) in planned.into_iter().enumerate() {
-        let (backend, mac) = if p.removed {
-            (Box::new(Unplugged) as Box<dyn vroom_net::NetBackend>, p.mac)
+        let backend = if p.removed {
+            Box::new(Unplugged) as Box<dyn vroom_net::NetBackend>
         } else {
-            crate::net::boot_backend(&config.name, ident, i, &p.net, p.mac, reach.dns)?
+            // The guest keeps the VM file's MAC whatever the port passes
+            // (vmnet picks its own): a guest set up by MAC (cloud-init's
+            // netplan) finds its NIC on any network.
+            let (b, port_mac) = crate::net::boot_backend(&config.name, ident, i, &p.net, p.mac, reach.dns)?;
+            vroom_net::mac::MacXlate::wrap(b, p.mac, port_mac)
         };
         let live = crate::net::live_of(&p.net)?;
-        let mut dev = Net::with_link(&format!("eth{i}"), mac, backend, &crate::net::label(&live), p.net.connected && !p.removed);
+        let mut dev = Net::with_link(&format!("eth{i}"), p.mac, backend, &crate::net::label(&live), p.net.connected && !p.removed);
         if !env.net_ctrl {
             dev = dev.without_ctrl();
         }
