@@ -134,11 +134,12 @@ network = "acme"       # default "internal"
 - No DHCP, no DNS: a VM on it serves those ([PENTEST.md](PENTEST.md)).
 - Frames go to the port with that MAC; broadcast and multicast to all; unknown unicast dropped. One MAC per port: a VM can route between networks, not bridge them.
 - 512 frames queued per port; a guest further behind loses frames.
-- Gateway VM: one adapter on it, one out (bridged, NAT). Scripts: `scripts/guest/gateway/vroom-gw.sh` (Linux), `vroom-gw.ps1` (Windows ICS).
+- Gateway VM: one adapter on it, one out (bridged, NAT). Scripts: `scripts/guest/gateway/vroom-gw.sh` (Linux, IPv4 + IPv6), `vroom-gw.ps1` (Windows ICS, IPv4; IPv6 per TCP port).
+- IPv6 passes like any frame (RA, ND, DHCPv6 multicast to all ports).
 
 ## Limits
 
-- No IPv6, RA, DHCPv6, NAT64.
+- NAT: IPv4 only. No IPv6, RA, DHCPv6, NAT64. Bridged, host-only and internal carry IPv6 (the LAN's, or a gateway VM's).
 - Port forwards: TCP only.
 - ICMP: echo relay only. No remote ICMP errors, traceroute, guest path MTU discovery.
 - DNS doesn't follow macOS scoped/split resolvers or host network changes.
