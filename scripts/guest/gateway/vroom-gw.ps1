@@ -10,8 +10,8 @@
 #   vroom-gw.ps1 status
 #   vroom-gw.ps1 down
 #
-# WAN, LAN: adapter names (Get-NetAdapter). WAN: the customer VPN's
-# adapter, or the NIC itself. Administrator. ICS is IPv4 only: LAN gets
+# WAN, LAN: adapter names (Get-NetAdapter) or MACs. WAN: the customer
+# VPN's adapter, or the NIC itself. Administrator. ICS is IPv4 only: LAN gets
 # no IPv6; to6 reaches IPv6 targets per TCP port (netsh portproxy).
 param([Parameter(Position = 0)][string]$Cmd, [Parameter(Position = 1, ValueFromRemainingArguments = $true)][string[]]$Rest)
 $ErrorActionPreference = 'Stop'
@@ -27,6 +27,11 @@ function Conns {
 }
 
 function Find($name) {
+    if ($name -match '^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$') {
+        $a = Get-NetAdapter | Where-Object MacAddress -eq ($name -replace ':', '-').ToUpper() | Select-Object -First 1
+        if (-not $a) { throw "no adapter with MAC $name" }
+        $name = $a.Name
+    }
     $c = Conns | Where-Object Name -eq $name
     if (-not $c) { throw "no adapter '$name': $((Conns).Name -join ', ')" }
     $c
@@ -121,6 +126,12 @@ function Status {
         if ($p.Name -like 'vroom-gw *') { "fwd: $($p.Name.Substring(9)) -> $($p.TargetIPAddress):$($p.InternalPort)" }
     }
     foreach ($p in Proxies) { "to6: tcp $($p.Port) -> $($p.To)" }
+    # ICS keeps no lease list: the LAN guests the gateway has talked to.
+    foreach ($c in $on | Where-Object { $_.Cfg.SharingConnectionType -eq 1 }) {
+        Get-NetNeighbor -InterfaceAlias $c.Name -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { ($_.State -in @('Reachable', 'Stale', 'Delay', 'Probe')) -and ($_.IPAddress -ne $lan4) } |
+            ForEach-Object { "lease: $($_.IPAddress) $(($_.LinkLayerAddress -replace '-', ':').ToLower())" }
+    }
 }
 
 switch ($Cmd) {

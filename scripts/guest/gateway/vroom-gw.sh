@@ -9,7 +9,7 @@
 #   vroom-gw down
 #
 # WAN: the way out (bridged NIC, NAT NIC, a VPN's tun0/ppp0). LAN: the
-# internal NIC. ADDR/LEN: this gateway on LAN, default 10.77.0.1/24.
+# internal NIC. Either can be given as its MAC. ADDR/LEN: this gateway on LAN, default 10.77.0.1/24.
 # ADDR6: its IPv6 address, default fd77::1/64; LAN's IPv6 leaves NATed to
 # WAN's address (WAN needs one: customer RA/DHCPv6, the VPN's). off: none.
 # LAN traffic goes out WAN only: with WAN down (VPN dropped) it goes
@@ -41,6 +41,19 @@ range() {
 $addr
 EOF
   echo "$a.$b.$c.$((d < 100 ? 100 : d + 1)),$a.$b.$c.$((d < 100 ? 199 : 254))"
+}
+
+# A MAC (the VM file's) stands for the interface that has it.
+ifname() {
+  case $1 in
+    [0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:*:*:*:*)
+      m=$(echo "$1" | tr A-F a-f)
+      for d in /sys/class/net/*; do
+        [ "$(cat "$d/address" 2>/dev/null)" = "$m" ] && { echo "${d##*/}"; return; }
+      done
+      die "no interface with MAC $1" ;;
+    *) echo "$1" ;;
+  esac
 }
 
 # fd77::1/64 -> fd77::100,fd77::1ff
@@ -79,7 +92,7 @@ down() {
 
 up() {
   [ $# -ge 2 ] || die "up WAN LAN [ADDR/LEN] [ADDR6/64|off]"
-  WAN=$1 LAN=$2 ADDR=${3:-10.77.0.1/24} ADDR6=${4:-fd77::1/64}
+  WAN=$(ifname "$1") LAN=$(ifname "$2") ADDR=${3:-10.77.0.1/24} ADDR6=${4:-fd77::1/64}
   [ -e "/sys/class/net/$LAN" ] || die "no interface $LAN"
   case $WAN in *+) ;; *) [ -e "/sys/class/net/$WAN" ] || echo "vroom-gw: $WAN isn't there yet: LAN goes nowhere until it is" >&2 ;; esac
   [ "$WAN" != "$LAN" ] || die "WAN and LAN are the same interface"

@@ -98,6 +98,10 @@ fn default_group() -> String {
     if cfg!(target_os = "macos") { "staff" } else { "vroom" }.into()
 }
 
+fn pattern_ok(p: &str) -> bool {
+    valid_name(p.strip_suffix('*').unwrap_or(p))
+}
+
 fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
@@ -113,7 +117,7 @@ fn mac_allowed(st: &State, req: &Request) -> Result<(), &'static str> {
         return Ok(());
     }
     match &req.attach {
-        Attach::Bridged { interface } if iface_allowed(&st.cfg.bridge_any_mac, interface) => Ok(()),
+        Attach::Bridged { interface } if iface_allowed(&st.bridges().1, interface) => Ok(()),
         _ => Err("mac must be locally administered (x2:..., x6:..., xA:..., xE:...); a real device's MAC needs the interface in netd.toml bridge_any_mac"),
     }
 }
@@ -143,6 +147,9 @@ struct State {
     usb: usb::Usb,
     /// `open_port`; tests put a fake in.
     open: OpenPort,
+    /// The config file: its bridge lists are read again at each request
+    /// (the app changes `bridge_any_mac` without cutting running VMs off).
+    conf: Option<PathBuf>,
 }
 
 /// An open port: its user, what `status` says of it, and the address
@@ -176,7 +183,27 @@ impl State {
             next_port: AtomicU64::new(0),
             usb,
             open: open_port,
+            conf: None,
         })
+    }
+
+    /// `bridge_interfaces` and `bridge_any_mac` as the file says now; as
+    /// at start if it no longer reads or holds a bad name.
+    fn bridges(&self) -> (Vec<String>, Vec<String>) {
+        let start = || (self.cfg.bridge_interfaces.clone(), self.cfg.bridge_any_mac.clone());
+        let Some(path) = &self.conf else { return start() };
+        let now = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|s| toml::from_str::<Config>(&s).map_err(|e| e.to_string()));
+        match now {
+            Ok(c) if c.bridge_interfaces.iter().chain(&c.bridge_any_mac).all(|p| pattern_ok(p)) => (c.bridge_interfaces, c.bridge_any_mac),
+            Ok(_) => {
+                log::warn!("{}: invalid bridge names: keeping the ones from the start", path.display());
+                start()
+            }
+            Err(e) => {
+                log::warn!("{}: {e}: keeping the bridge lists from the start", path.display());
+                start()
+            }
+        }
     }
 
     /// The leased address and host name of `mac` on host-only `network`,
@@ -233,13 +260,14 @@ fn open_port<'a>(st: &'a State, uid: u32, req: &Request) -> Result<(Arc<dyn Port
     let id = port::uuid_of(&format!("{}/{}", req.vm, req.nic));
     match &req.attach {
         Attach::Bridged { interface } => {
-            if !iface_allowed(&st.cfg.bridge_interfaces, interface) {
+            let (bridge, any_mac) = st.bridges();
+            if !iface_allowed(&bridge, interface) {
                 return Err(format!("bridging onto {interface:?} is not allowed (netd.toml bridge_interfaces)"));
             }
             // On an opted-in interface the guest's own MAC goes on the
             // wire (so a cloned MAC reaches the LAN); elsewhere vmnet
             // allocates one and the VMM translates.
-            let clone = iface_allowed(&st.cfg.bridge_any_mac, interface);
+            let clone = iface_allowed(&any_mac, interface);
             #[cfg(target_os = "macos")]
             {
                 port::vmnet::Vmnet::bridged(interface, id, clone.then_some(req.mac))
@@ -421,10 +449,12 @@ fn handle(st: Arc<State>, mut s: UnixStream, slot: Slot) {
 
 fn status(st: &State, mut s: UnixStream, uid: u32) {
     let why = st.usb.may(uid).err();
+    let (bridge_interfaces, bridge_any_mac) = st.bridges();
     let r = Status {
         ok: true,
         version: VERSION,
-        bridge_interfaces: st.cfg.bridge_interfaces.clone(),
+        bridge_interfaces,
+        bridge_any_mac,
         host_only: st.cfg.host_only.iter().map(|h| h.name.clone()).collect(),
         networks: st.cfg.host_only.iter().map(|h| HostOnlyNet { name: h.name.clone(), gateway: h.gateway.clone() }).collect(),
         host_only_dhcp: true,
@@ -569,10 +599,9 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let pattern_ok = |p: &String| valid_name(p.strip_suffix('*').unwrap_or(p));
     if cfg.host_only.iter().any(|n| !valid_name(&n.name))
-        || !cfg.bridge_interfaces.iter().all(pattern_ok)
-        || !cfg.bridge_any_mac.iter().all(pattern_ok)
+        || !cfg.bridge_interfaces.iter().all(|p| pattern_ok(p))
+        || !cfg.bridge_any_mac.iter().all(|p| pattern_ok(p))
         || !valid_name(&cfg.usb.group)
     {
         eprintln!("vroom-netd: invalid names in config");
@@ -605,7 +634,7 @@ fn main() {
     let spawner = usb::Exec { libusb: (cfg!(target_os = "macos") && lib.exists()).then_some(lib), exe };
     let usb = usb::Usb::new(cfg.usb.enabled, cfg.usb.group.clone(), Box::new(spawner), Box::new(vroom_usb::list::list), Box::new(usb::in_group));
     let st = match State::new(cfg, usb) {
-        Ok(st) => Arc::new(st),
+        Ok(st) => Arc::new(State { conf: Some(PathBuf::from(&path)), ..st }),
         Err(e) => {
             eprintln!("vroom-netd: {path}: {e}");
             std::process::exit(2);
@@ -748,6 +777,26 @@ name = "lab"
         let plain = state(false);
         assert!(mac_allowed(&plain, &req(real, bridged("en0"))).is_err());
         assert!(toml::from_str::<Config>("bridge_any_mac = [\"en7\"]\nevil = 1").is_err());
+    }
+
+    #[test]
+    fn mac_cloning_follows_the_file_without_a_restart() {
+        let td = tempfile::tempdir().unwrap();
+        let conf = td.path().join("netd.toml");
+        let write = |t: &str| std::fs::write(&conf, t).unwrap();
+        write("bridge_interfaces = [\"en*\"]\n");
+        let cfg: Config = toml::from_str(&std::fs::read_to_string(&conf).unwrap()).unwrap();
+        let st = State { conf: Some(conf.clone()), ..State::new(cfg, usb::Usb::new(false, "admin".into(), Box::new(Fake), Box::new(Vec::new), Box::new(|_, _| false))).unwrap() };
+        let req = Request { version: VERSION, vm: "v".into(), nic: 0, attach: Attach::Bridged { interface: "en7".into() }, mac: [0x34, 0x99, 0x71, 0xd5, 0x73, 0xee] };
+        assert!(mac_allowed(&st, &req).is_err());
+        write("bridge_interfaces = [\"en*\"]\nbridge_any_mac = [\"en7\"]\n");
+        assert!(mac_allowed(&st, &req).is_ok());
+        assert_eq!(st.bridges().1, vec!["en7".to_string()]);
+        // A broken file: what it said at the start.
+        write("bridge_any_mac = [\"en7\"\n");
+        assert!(mac_allowed(&st, &req).is_err());
+        write("bridge_interfaces = [\"en*\"]\nbridge_any_mac = [\"en 7\"]\n");
+        assert_eq!(st.bridges(), (vec!["en*".to_string()], vec![]));
     }
 
     #[test]

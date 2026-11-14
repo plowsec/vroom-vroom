@@ -98,6 +98,9 @@ pub struct Status {
     /// Interfaces VMs may bridge onto (`en*` patterns as configured).
     #[serde(default)]
     pub bridge_interfaces: Vec<String>,
+    /// Of those, the ones where a VM may send as any MAC (MAC cloning).
+    #[serde(default)]
+    pub bridge_any_mac: Vec<String>,
     /// Host-only network names.
     #[serde(default)]
     pub host_only: Vec<String>,
