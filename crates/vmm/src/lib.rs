@@ -328,6 +328,8 @@ fn restore_hardware(now: VmConfig, saved: &VmConfig) -> Result<(VmConfig, GoneSh
         boot: now.boot,
         disks: now.disks,
         nets: now.nets,
+        lock_network: now.lock_network,
+        gateway: now.gateway,
         display,
         clipboard: now.clipboard,
         serial: now.serial,

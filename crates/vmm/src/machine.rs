@@ -959,7 +959,7 @@ pub(crate) fn build(
         }
         crate::usb::test_seam(u);
     }
-    let net_ports = crate::net::NetPorts::new(nics, viewer.clone(), reach, ident.clone(), env.net_ctrl);
+    let net_ports = crate::net::NetPorts::new(nics, viewer.clone(), reach, ident.clone(), env.net_ctrl, config.lock_network);
     let mut display = None;
     if let Some(ds) = ui {
         if screen.is_none() {

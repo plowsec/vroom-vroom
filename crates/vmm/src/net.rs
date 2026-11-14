@@ -234,11 +234,15 @@ pub(crate) struct NetPorts {
     ctrl: bool,
     /// Where added adapters go (a VM on PCI).
     hot: OnceLock<Arc<Hotplug>>,
+    /// `lock_network`: no change while it runs.
+    locked: bool,
 }
 
+const LOCKED: &str = "this VM's network is locked (lock_network): change it while the VM is off";
+
 impl NetPorts {
-    pub fn new(nics: Vec<Nic>, viewer: Option<ViewerTx>, reach: Reach, ident: Identity, ctrl: bool) -> Arc<NetPorts> {
-        let me = Arc::new(NetPorts { nics: Mutex::new(nics), viewer, reach, ident, ctrl, hot: OnceLock::new() });
+    pub fn new(nics: Vec<Nic>, viewer: Option<ViewerTx>, reach: Reach, ident: Identity, ctrl: bool, locked: bool) -> Arc<NetPorts> {
+        let me = Arc::new(NetPorts { nics: Mutex::new(nics), viewer, reach, ident, ctrl, hot: OnceLock::new(), locked });
         me.tell();
         me
     }
@@ -276,6 +280,9 @@ impl NetPorts {
     /// NAT port forwards wait for the next start (they need listening
     /// sockets the sandbox can't open).
     pub fn add(&self, want: NetLive, mac: [u8; 6], port_mac: [u8; 6], sock: Option<OwnedFd>) -> std::result::Result<(), String> {
+        if self.locked {
+            return Err(LOCKED.into());
+        }
         let hot = self.hot.get().ok_or("adding an adapter while the VM runs needs a VM on PCI (UEFI boot)")?;
         if !want.valid() {
             return Err("not a network setting".into());
@@ -326,6 +333,9 @@ impl NetPorts {
     /// Take adapter `nic` out: the guest is asked to let go of it. Only
     /// one added while the VM runs; the ones after it move up.
     pub fn remove(&self, nic: u8) -> std::result::Result<(), String> {
+        if self.locked {
+            return Err(LOCKED.into());
+        }
         let hot = self.hot.get().ok_or("no hot plug slots")?;
         let mut nics = self.lock();
         let n = nics.get(nic as usize).ok_or("no such network adapter")?;
@@ -342,6 +352,9 @@ impl NetPorts {
 
     /// Cable in or out.
     pub fn connect(&self, nic: u8, on: bool) -> std::result::Result<(), String> {
+        if self.locked {
+            return Err(LOCKED.into());
+        }
         {
             let nics = self.lock();
             let n = nics.get(nic as usize).ok_or("no such network adapter")?;
@@ -355,6 +368,9 @@ impl NetPorts {
     /// Put adapter `nic` on `want`. Bridged and host-only: `sock` is the
     /// vroom-netd port the app asked for, passing `port_mac`.
     pub fn set(&self, nic: u8, want: NetLive, port_mac: [u8; 6], sock: Option<OwnedFd>) -> std::result::Result<(), String> {
+        if self.locked {
+            return Err(LOCKED.into());
+        }
         if !want.valid() {
             return Err("not a network setting".into());
         }
@@ -434,6 +450,17 @@ mod tests {
         assert_eq!((p[1].net.mode, p[1].removed), (ConfigKind::HostOnly, true));
         // Resumed with one added: not yet.
         assert_eq!(plan(&two, Some(&one)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_locked_network_takes_no_change() {
+        let ports = NetPorts::new(Vec::new(), None, Reach::default(), Identity::default(), false, true);
+        let nat = NetLive { kind: NetKind::Nat, name: String::new(), loopback: false, block_private: false, forwards: Vec::new() };
+        for r in [ports.connect(0, false), ports.set(0, nat.clone(), [0; 6], None), ports.remove(0), ports.add(nat, [2, 0, 0, 0, 0, 1], [0; 6], None)] {
+            assert_eq!(r.unwrap_err(), LOCKED);
+        }
+        let open = NetPorts::new(Vec::new(), None, Reach::default(), Identity::default(), false, false);
+        assert_eq!(open.connect(0, false).unwrap_err(), "no such network adapter");
     }
 
     #[test]

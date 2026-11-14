@@ -50,6 +50,16 @@ pub struct VmConfig {
     pub disks: Vec<Disk>,
     #[serde(default, rename = "net")]
     pub nets: Vec<Net>,
+    /// No network change while the VM runs (another network, cable, an
+    /// adapter added or taken out): an attack VM stays on its internal
+    /// network. Changes wait for the VM to be off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lock_network: bool,
+    /// The guest routes another adapter's network out one of its own
+    /// (scripts/guest/gateway): the app sets it up whenever the guest's
+    /// agent comes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<Gateway>,
     #[serde(default)]
     pub display: Display,
     #[serde(default)]
@@ -726,6 +736,111 @@ pub struct Net {
     pub connected: bool,
 }
 
+/// `[gateway]`: this guest routes adapter `lan`'s network out `wan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gateway {
+    pub wan: GatewayWan,
+    /// Adapter number (1 = the first `[[net]]`).
+    pub lan: u32,
+    /// Linux: IPv6 on LAN too (NAT66). Windows (ICS): IPv4 only.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub ipv6: bool,
+    /// WAN ports that lead to a LAN guest.
+    #[serde(default, rename = "forward", skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<GatewayForward>,
+    /// Windows: LAN guests reach an IPv6 target at the gateway's
+    /// `192.168.137.1:port` (TCP).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to6: Vec<GatewayTo6>,
+}
+
+/// The way out: an adapter number, or an interface the guest makes
+/// itself (a VPN's `tun0`; Windows: its adapter name).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GatewayWan {
+    Adapter(u32),
+    Interface(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayForward {
+    #[serde(default = "default_proto")]
+    pub proto: String,
+    pub port: u16,
+    /// `10.77.0.120`, `10.77.0.120:8443`, `fd77::120`, `[fd77::120]:8443`.
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayTo6 {
+    pub port: u16,
+    /// `2001:db8::10` or `[2001:db8::10]:445`.
+    pub to: String,
+}
+
+/// A forward's target: an address of that family and maybe a port.
+pub fn gateway_target_ok(to: &str) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    let port_ok = |p: &str| p.parse::<u16>().is_ok_and(|p| p > 0);
+    to.parse::<Ipv4Addr>().is_ok()
+        || to.parse::<Ipv6Addr>().is_ok()
+        || to.parse::<SocketAddr>().is_ok_and(|a| a.port() > 0)
+        || to.rsplit_once(':').is_some_and(|(a, p)| a.parse::<Ipv4Addr>().is_ok() && port_ok(p))
+}
+
+/// An IPv6 target (`to6`), with or without a port.
+pub fn gateway_target6_ok(to: &str) -> bool {
+    to.parse::<std::net::Ipv6Addr>().is_ok() || to.parse::<std::net::SocketAddrV6>().is_ok_and(|a| a.port() > 0)
+}
+
+/// A guest interface or Windows adapter name: no quotes, no controls.
+fn gateway_iface_ok(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 64 && s.chars().all(|c| !c.is_control() && !"'\"`$\\;&|<>".contains(c))
+}
+
+impl Gateway {
+    fn validate(&self, nets: &[Net]) -> Result<()> {
+        let bad = |m: String| Err(Error::Invalid(format!("gateway.{m}")));
+        let adapter = |n: u32| n >= 1 && (n as usize) <= nets.len();
+        if !adapter(self.lan) {
+            return bad(format!("lan: adapter 1 to {}", nets.len()));
+        }
+        match &self.wan {
+            GatewayWan::Adapter(n) if !adapter(*n) => return bad(format!("wan: adapter 1 to {}, or an interface name", nets.len())),
+            GatewayWan::Adapter(n) if *n == self.lan => return bad("wan and lan are the same adapter".into()),
+            GatewayWan::Interface(i) if !gateway_iface_ok(i) => return bad(format!("wan {i:?}: an interface name")),
+            _ => {}
+        }
+        if self.forwards.len() > 64 || self.to6.len() > 64 {
+            return bad("at most 64 forwards".into());
+        }
+        for (i, f) in self.forwards.iter().enumerate() {
+            if f.proto != "tcp" && f.proto != "udp" {
+                return bad(format!("forward proto {:?}: tcp or udp", f.proto));
+            }
+            if f.port == 0 || !gateway_target_ok(&f.to) {
+                return bad(format!("forward {} -> {:?}: a port, and an address (and port)", f.port, f.to));
+            }
+            if self.forwards[..i].iter().any(|o| o.proto == f.proto && o.port == f.port) {
+                return bad(format!("forward {} {} twice", f.proto, f.port));
+            }
+        }
+        for (i, t) in self.to6.iter().enumerate() {
+            if t.port == 0 || !gateway_target6_ok(&t.to) {
+                return bad(format!("to6 {} -> {:?}: a port, and an IPv6 address (and port)", t.port, t.to));
+            }
+            if self.to6[..i].iter().any(|o| o.port == t.port) {
+                return bad(format!("to6 {} twice", t.port));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `target` relative to the directory `from` (`..` as needed), when both
 /// are inside `root` (a VM's folder): a record there that names the file
 /// so keeps working when the folder moves. None otherwise.
@@ -1142,6 +1257,9 @@ impl VmConfig {
         if self.nets.len() > MAX_NICS {
             return bad(format!("at most {MAX_NICS} network adapters"));
         }
+        if let Some(g) = &self.gateway {
+            g.validate(&self.nets)?;
+        }
         if self.usb.len() > MAX_USB {
             return bad(format!("at most {MAX_USB} USB devices"));
         }
@@ -1291,6 +1409,37 @@ pub fn format_mac(m: &[u8; 6]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_gateway() {
+        use super::*;
+        let vm = |g: &str| VmConfig::from_toml(&format!("name = \"g\"\nlock_network = true\n[boot]\ntype = \"uefi\"\nvars = \"v.fd\"\n[[net]]\nmode = \"bridged\"\ninterface = \"en7\"\n[[net]]\nmode = \"internal\"\nnetwork = \"acme\"\n[gateway]\n{g}"));
+        let c = vm("wan = 1\nlan = 2\nforward = [{ port = 4444, to = \"10.77.0.120\" }, { proto = \"udp\", port = 53, to = \"[fd77::120]:5353\" }]\n").unwrap();
+        assert!(c.lock_network);
+        let g = c.gateway.as_ref().unwrap();
+        assert_eq!((&g.wan, g.lan, g.ipv6), (&GatewayWan::Adapter(1), 2, true));
+        assert_eq!((g.forwards[0].proto.as_str(), g.forwards[1].proto.as_str()), ("tcp", "udp"));
+        // Written back as it came.
+        let again = VmConfig::from_toml(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(again.gateway, c.gateway);
+        assert!(vm("wan = \"tun0\"\nlan = 2\nipv6 = false\nto6 = [{ port = 8445, to = \"[2001:db8::10]:445\" }]\n").is_ok());
+        assert!(vm("wan = \"CustomerVPN 2\"\nlan = 2\n").is_ok(), "a Windows adapter name");
+        for bad in [
+            "wan = 2\nlan = 2\n",
+            "wan = 1\nlan = 3\n",
+            "wan = 0\nlan = 2\n",
+            "wan = \"tun0'; reboot\"\nlan = 2\n",
+            "wan = 1\nlan = 2\nforward = [{ port = 1, to = \"10.0.0.1; id\" }]\n",
+            "wan = 1\nlan = 2\nforward = [{ port = 1, to = \"host.example\" }]\n",
+            "wan = 1\nlan = 2\nforward = [{ proto = \"sctp\", port = 1, to = \"10.0.0.1\" }]\n",
+            "wan = 1\nlan = 2\nforward = [{ port = 1, to = \"10.0.0.1\" }, { port = 1, to = \"10.0.0.2\" }]\n",
+            "wan = 1\nlan = 2\nto6 = [{ port = 1, to = \"10.0.0.1\" }]\n",
+        ] {
+            assert!(vm(bad).is_err(), "{bad}");
+        }
+        assert!(gateway_target_ok("10.77.0.120:8443") && gateway_target_ok("fd77::1") && gateway_target_ok("[fd77::1]:22"));
+        assert!(!gateway_target_ok("[fd77::1]") && !gateway_target_ok("10.77.0.120:0") && !gateway_target_ok(""));
+    }
+
     #[test]
     fn records_name_files_relative_inside_the_vm_folder() {
         let td = tempfile::tempdir().unwrap();

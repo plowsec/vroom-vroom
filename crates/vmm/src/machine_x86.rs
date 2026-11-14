@@ -157,7 +157,7 @@ pub(crate) fn build(config: &VmConfig, hv: &dyn Hypervisor, output: Box<dyn Writ
         return Err(error.into());
     }
     let _ = shared.peers.set(vec![vcpu.peer.clone()]);
-    let net_ports = crate::net::NetPorts::new(Vec::new(), None, Default::default(), config.identity.clone(), false);
+    let net_ports = crate::net::NetPorts::new(Vec::new(), None, Default::default(), config.identity.clone(), false, config.lock_network);
     Ok(Machine {
         vm, mem, shared, vcpus: vec![vcpu], devices: Vec::new(),
         serial_input: SerialInput::Unavailable(NO_INPUT), agent: Agent::unavailable(NO_AGENT),
