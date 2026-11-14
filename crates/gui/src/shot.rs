@@ -1,7 +1,8 @@
 //! `VROOM_SHOT=out.png vroom-gui`: render the library window to a PNG and
 //! quit. `VROOM_SHOT_DO="act;act"` runs UI actions first ("newvm",
 //! "palette", "search:net", "select:1", "set:cpus=2", "wait:30" seconds,
-//! "console:suspend" to a VM window, "monshot:2:out.png" a picture of a
+//! "console:suspend" to a VM window, "wheel:1200,600,-800" the mouse
+//! wheel at a point, "monshot:2:out.png" a picture of a
 //! VM's second monitor window, "vmkey:57" a key to the guest (evdev
 //! code; "vmkey:125+19" a combination), "vmtype:notepad" text,
 //! "cohclick:X,Y[,title]" a click on a Coherence window, "tip:Text" the
@@ -32,6 +33,20 @@ pub fn schedule(out: PathBuf) {
     let delay = std::env::var("VROOM_SHOT_DELAY").ok().and_then(|d| d.parse::<f64>().ok()).unwrap_or(1.4);
     let acts: Vec<String> = acts.split(';').map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect();
     slint::Timer::single_shot(Duration::from_millis(600), move || run(acts, 0, out, delay));
+}
+
+/// "X,Y,DY": the mouse wheel at the library window's point (logical
+/// pixels); DY < 0 scrolls down.
+fn wheel(w: &str) {
+    let v: Vec<f32> = w.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    let [x, y, dy] = v[..] else { return };
+    TARGET.with(|t| {
+        if let Some(ui) = t.borrow().as_ref() {
+            let position = slint::LogicalPosition::new(x, y);
+            ui.window().dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+            ui.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: dy });
+        }
+    });
 }
 
 fn picture(out: &std::path::Path) {
@@ -115,6 +130,10 @@ fn run(acts: Vec<String>, i: usize, out: PathBuf, delay: f64) {
             msg::send(Msg::Drop(PathBuf::from(p)));
         } else if let Some(q) = a.strip_prefix("type:") {
             msg::send(Msg::Search(format!("palette:{q}")));
+        } else if let Some(q) = a.strip_prefix("search:") {
+            msg::send(Msg::Search(q.to_string()));
+        } else if let Some(w) = a.strip_prefix("wheel:") {
+            wheel(w);
         } else {
             msg::send(Msg::Act(a.to_string()));
         }

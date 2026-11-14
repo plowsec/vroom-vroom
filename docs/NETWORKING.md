@@ -47,6 +47,7 @@ Bar's network button or settings page; both write the VM file.
 
 - vmnet passes only the MAC it picked: the VMM rewrites MACs both ways (Ethernet, ARP, DHCP, IPv6 ND). Guest keeps the VM file's MAC, at start too.
 - NAT live: only if the VM started with a NAT adapter (sandbox allows outbound sockets only then).
+- `lock_network = true`: none of this while it runs (menu greyed, control socket refuses).
 - Port forwards need listening sockets the sandbox can't open: an adapter keeps its start-time NAT and forwards while on another network, gets them back on return.
 - Next start: all adapters plain root-bus devices again.
 - Resume: saved adapters in their slots, set up as the file says now. Adapters added while suspended: next start.
@@ -79,6 +80,7 @@ mac = "34:99:71:d5:73:ee"       # the MAC to send as
 - The MAC is the guest's own, on the wire: macOS tells vmnet to use it (no allocation, no translation); Linux passes it through the tap. `vroom net` and the LAN see it.
 - The guest still sends as exactly that one MAC (netd's per-port check is unchanged): a VM clones one address, it doesn't get free rein.
 - Set at start. A live switch to a bridged adapter still forces a locally administered MAC; put the clone in the VM file and start it.
+- App: bridged adapter → Any MAC on <iface> (admin password) edits `netd.toml`. netd re-reads both lists per request: no restart.
 - macOS: untested against a real NAC switch (needs a customer cable); vmnet accepts and uses the MAC. See [PENTEST.md](PENTEST.md).
 - Host-only: private network of host and VMs, no way out.
 - Internal: VMs only. Not the host, no DHCP, no way out but through a VM on it.
@@ -134,7 +136,7 @@ network = "acme"       # default "internal"
 - No DHCP, no DNS: a VM on it serves those ([PENTEST.md](PENTEST.md)).
 - Frames go to the port with that MAC; broadcast and multicast to all; unknown unicast dropped. One MAC per port: a VM can route between networks, not bridge them.
 - 512 frames queued per port; a guest further behind loses frames.
-- Gateway VM: one adapter on it, one out (bridged, NAT). Scripts: `scripts/guest/gateway/vroom-gw.sh` (Linux, IPv4 + IPv6), `vroom-gw.ps1` (Windows ICS, IPv4; IPv6 per TCP port).
+- Gateway VM: one adapter on it, one out (bridged, NAT). `[gateway]` in its file: the app sets it up ([CONFIG.md](CONFIG.md#gateway-this-vm-routes-an-internal-network-out)). Scripts: `scripts/guest/gateway/vroom-gw.sh` (Linux, IPv4 + IPv6), `vroom-gw.ps1` (Windows ICS, IPv4; IPv6 per TCP port).
 - IPv6 passes like any frame (RA, ND, DHCPv6 multicast to all ports).
 
 ## Limits

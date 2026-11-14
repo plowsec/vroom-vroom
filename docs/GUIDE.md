@@ -54,7 +54,9 @@ Clone:
 Settings:
 
 - Saved to the VM file at once, comments kept. Hand edits show within seconds.
-- Running or suspended: hardware locked (hover the lock). Network, USB, clipboard rules change live.
+- Running or suspended: hardware locked (hover the lock). Network, USB, clipboard rules change live (network: not with Lock network).
+- Network → Gateway: this VM routes an internal network out ([PENTEST.md](PENTEST.md#gateway-in-the-app)). Bridged adapter → Any MAC: MAC cloning on that interface (admin password).
+- Library list: running VMs' addresses on netd networks (as `vroom net`).
 - Hover anything: what it does, its key in the file. All options: [CONFIG.md](CONFIG.md).
 
 ### The VM window

@@ -445,8 +445,20 @@ fn merge(text: &str, before: &VmConfig, after: &VmConfig) -> Option<String> {
     Some(doc.to_string())
 }
 
+/// A table as text, with the tables under it (`[[gateway.forward]]`):
+/// its own text leaves those out.
+fn whole(t: &Table) -> String {
+    let mut d = DocumentMut::new();
+    *d.as_table_mut() = t.clone();
+    d.to_string()
+}
+
 fn render(i: Option<&Item>) -> Option<String> {
-    i.map(|i| i.to_string())
+    i.map(|i| match i {
+        Item::Table(t) => whole(t),
+        Item::ArrayOfTables(a) => a.iter().map(whole).collect::<Vec<_>>().join("\n"),
+        _ => i.to_string(),
+    })
 }
 
 /// The last place in the file a table (or one under it) sits.
@@ -525,8 +537,8 @@ fn merge_table(dst: &mut Table, old: &Table, new: &Table, depth: usize, end: usi
 /// removing one leaves the others (and their comments) alone. The app adds
 /// at the end and removes one at a time.
 fn merge_entries(dst: &mut ArrayOfTables, old: &ArrayOfTables, new: &ArrayOfTables, depth: usize, end: usize) {
-    let o: Vec<String> = old.iter().map(Table::to_string).collect();
-    let n: Vec<String> = new.iter().map(Table::to_string).collect();
+    let o: Vec<String> = old.iter().map(whole).collect();
+    let n: Vec<String> = new.iter().map(whole).collect();
     // Old entries that are gone: skip the ones that don't match the next
     // new one, as long as there are more old ones left than new ones.
     let mut gone = Vec::new();
@@ -639,6 +651,21 @@ port_forwards = [{ host_port = 2222, guest_port = 22 }]
         // Off again: gone from the file.
         let (t, _) = edit_file(&t, |c| set(c, "gateway.on", "false", None).unwrap());
         assert!(!t.contains("gateway") && !t.contains("forward"), "{t}");
+    }
+
+    /// The app saves after every click: a gateway, then its forwards.
+    #[test]
+    fn a_gateway_one_save_at_a_time() {
+        let (t, _) = edit_file(GW, |c| set(c, "gateway.on", "true", None).unwrap());
+        let (t, _) = edit_file(&t, |c| act(c, "gateway.fwd.add").unwrap());
+        let (t, _) = edit_file(&t, |c| act(c, "gateway.fwd.add").unwrap());
+        let (t, _) = edit_file(&t, |c| set(c, "gateway.fwd.1.proto", "1", None).unwrap());
+        let (t, _) = edit_file(&t, |c| act(c, "gateway.fwd.0.remove").unwrap());
+        let (t, c) = edit_file(&t, |c| set(c, "gateway.ipv6", "false", None).unwrap());
+        let g = c.gateway.as_ref().unwrap();
+        assert_eq!((g.forwards.len(), g.forwards[0].port, g.ipv6), (1, 4445, false), "{t}");
+        let (t, _) = edit_file(&t, |c| set(c, "gateway.on", "false", None).unwrap());
+        assert!(!t.contains("gateway"), "{t}");
     }
 
     fn has_all(text: &str, want: &[&str]) {

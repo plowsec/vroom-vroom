@@ -17,6 +17,7 @@
 | `tpm` | false | TPM 2.0 (needs `swtpm`). Windows 11 wants it. |
 | `nested` | false | Guest runs its own VMs. M3+, macOS 15+. Change needs a full shutdown; resume keeps the saved CPU config. No snapshots. Not Windows Hyper-V (no WSL 2, Docker Desktop): macOS gives guests EL2 without VHE, Hyper-V needs VHE; Windows boots without it. |
 | `camera` | false | Mac camera as a USB webcam. Live only while the window is open and a guest app uses it. [GUIDE](GUIDE.md#camera). |
+| `lock_network` | false | Adapters can't change while the VM runs (app, network menu, control socket). For attack VMs that must stay on their internal network. |
 | `virtio_transport` | `auto` | `auto` (MMIO for kernel boot, PCI for UEFI), `mmio`, `pci`. PCI adds four hot plug slots. |
 
 ## `[boot]`
@@ -100,6 +101,27 @@ port_forwards = [{ host_port = 2222, guest_port = 22 }]
 - Live in the app: `connected`, `mode`, `interface`, `network`, `block_private`.
 - Next start: port forwards, `allow_host_loopback`, `host_ports`, `mirror`, `mac`.
 - Adapters: [NETWORKING.md](NETWORKING.md#changing-adapters-while-the-vm-runs).
+
+## `[gateway]` (this VM routes an internal network out)
+
+```toml
+[gateway]
+wan = 1                          # adapter number, or an interface the guest makes: "tun0", "CustomerVPN"
+lan = 2                          # the internal adapter it serves
+forward = [{ port = 4444, to = "10.77.0.120" }, { proto = "udp", port = 53, to = "[fd77::120]:5353" }]
+```
+
+| Key | Default | What it does |
+|---|---|---|
+| `wan` | required | Way out: adapter number (1 = first `[[net]]`) or guest interface name. |
+| `lan` | required | Adapter number of the network it serves. |
+| `ipv6` | true | Linux: IPv6 on LAN too (`fd77::1/64`, NAT66). Windows: ignored (ICS is IPv4). |
+| `forward` | `[]` | `{ proto = "tcp", port, to }`: WAN port → LAN guest. `to`: `IP`, `IP:port`, `IP6`, `[IP6]:port`. Windows: IPv4 only. |
+| `to6` | `[]` | Windows: `{ port, to = "[2001:db8::10]:445" }`: LAN guests reach that IPv6 target at `192.168.137.1:port` (TCP). |
+
+- The app runs `vroom-gw` in the guest when its agent connects, and again on every change. LAN `10.77.0.1/24` (Windows: `192.168.137.1/24`).
+- Linux guest: installs `dnsmasq-base` if missing (needs WAN up).
+- `vroom run` alone doesn't apply it: [PENTEST.md](PENTEST.md#by-hand).
 
 ## `[display]`
 

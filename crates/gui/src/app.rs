@@ -492,7 +492,7 @@ impl App {
     }
 
     fn push_vms(&mut self) {
-        let addrs = vm_addresses(&self.vms);
+        let addrs = vm_addresses();
         let items: Vec<VmItem> = self.vms.iter().enumerate().map(|(i, v)| self.item(i, v, &addrs)).collect();
         if items.len() != self.vm_model.row_count() {
             self.vm_model.set_vec(items);
@@ -2507,9 +2507,9 @@ fn is_qcow2(p: &Path) -> bool {
     std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut m)).is_ok() && &m == b"QFI\xfb"
 }
 
-/// Each running VM's addresses (by VM name): vroom-netd's ports (its
-/// lease, else what the guest's ARP said), and NAT adapters' leases.
-fn vm_addresses(vms: &[Vm]) -> HashMap<String, Vec<String>> {
+/// Each running VM's addresses on vroom-netd's networks, by VM name: the
+/// port's lease, else what the guest's ARP said. (NAT: always 10.0.n.15.)
+fn vm_addresses() -> HashMap<String, Vec<String>> {
     use vroom_net::leases;
     let leases = leases::parse(&std::fs::read_to_string(leases::PATH).unwrap_or_default());
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
@@ -2523,13 +2523,6 @@ fn vm_addresses(vms: &[Vm]) -> HashMap<String, Vec<String>> {
         for p in &st.ports {
             if let Some(ip) = p.ip.or_else(|| leases::of(&leases, p.mac).map(|l| l.ip)).or(p.seen) {
                 add(&p.vm, ip.to_string());
-            }
-        }
-    }
-    for c in vms.iter().filter_map(|v| v.raw.as_ref()) {
-        for (i, n) in c.nets.iter().enumerate().filter(|(_, n)| n.mode == NetKind::Nat && n.connected) {
-            if let Some(l) = n.mac_of(&c.identity, &c.name, i).ok().and_then(|m| leases::of(&leases, m)) {
-                add(&c.name, l.ip.to_string());
             }
         }
     }
