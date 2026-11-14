@@ -196,15 +196,28 @@ fn receive(s: &mut UnixStream, to: &Path) -> Result<String, String> {
     r
 }
 
+/// The `Exec` for these arguments, or what is wrong with them. The VMM
+/// drops a request out of the protocol's bounds unanswered ("the VM hung
+/// up"), so they are checked here.
+fn exec_request(powershell: bool, timeout: u32, max_out: u32, command: &[String]) -> Result<Message, String> {
+    use vroom_proto::{EXEC_CMD_MAX, EXEC_OUT_MAX, EXEC_TIMEOUT_MAX_MS};
+    let command = command.join(" ");
+    let timeout_ms = timeout.saturating_mul(1000);
+    if max_out > EXEC_OUT_MAX {
+        return Err(format!("--max-out: at most {EXEC_OUT_MAX} bytes"));
+    }
+    if !(1..=EXEC_TIMEOUT_MAX_MS).contains(&timeout_ms) {
+        return Err(format!("--timeout: 1 to {} seconds", EXEC_TIMEOUT_MAX_MS / 1000));
+    }
+    if !vroom_proto::exec_ok(&command, timeout_ms, max_out) {
+        return Err(format!("a command the guest can't take: empty, longer than {EXEC_CMD_MAX} bytes or with a NUL"));
+    }
+    Ok(Message::Exec { id: 0, shell: if powershell { Shell::PowerShell } else { Shell::Default }, timeout_ms, max_out, command })
+}
+
 fn exec(a: ExecArgs, load: Load, state_dir: StateDir) -> Result<(), String> {
+    let req = exec_request(a.powershell, a.timeout, a.max_out, &a.command)?;
     let (mut s, _) = connect(&a.vm, load, state_dir)?;
-    let req = Message::Exec {
-        id: 0,
-        shell: if a.powershell { Shell::PowerShell } else { Shell::Default },
-        timeout_ms: a.timeout.saturating_mul(1000),
-        max_out: a.max_out,
-        command: a.command.join(" "),
-    };
     s.write_all(&req.encode()).map_err(|e| e.to_string())?;
     let Message::ExecDone { end, truncated, stdout, stderr, .. } = reply(&mut s, Duration::from_secs(a.timeout as u64 + 60))? else {
         return Err("a strange answer".into());
@@ -265,6 +278,21 @@ fn find(vm: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_arguments_out_of_bounds_are_refused_before_the_vmm_sees_them() {
+        let cmd = ["ver".to_string()];
+        assert!(matches!(exec_request(false, 60, 1 << 20, &cmd), Ok(Message::Exec { timeout_ms: 60_000, max_out: 1_048_576, .. })));
+        assert!(exec_request(true, 3600, vroom_proto::EXEC_OUT_MAX, &cmd).is_ok());
+        assert_eq!(exec_request(false, 60, 8 << 20, &cmd).unwrap_err(), "--max-out: at most 4194304 bytes");
+        assert_eq!(exec_request(false, 0, 0, &cmd).unwrap_err(), "--timeout: 1 to 3600 seconds");
+        assert_eq!(exec_request(false, 3601, 0, &cmd).unwrap_err(), "--timeout: 1 to 3600 seconds");
+        assert!(exec_request(false, 60, 0, &["x".repeat(vroom_proto::EXEC_CMD_MAX + 1)]).unwrap_err().starts_with("a command the guest can't take"));
+        // What gets through is what the VMM's decoder takes.
+        let mut d = Decoder::new(MAX_PAYLOAD);
+        d.push(&exec_request(false, 3600, vroom_proto::EXEC_OUT_MAX, &cmd).unwrap().encode());
+        assert!(d.next().unwrap().is_some());
+    }
 
     #[test]
     fn pulled_files_are_owner_only_and_never_written_through_a_link() {
