@@ -50,11 +50,13 @@ pub(super) struct NetMenu {
     /// The VM file's adapter being added while the VM runs (it gets a
     /// number from the VMM's next list).
     adding: Option<usize>,
+    /// `lock_network` when the VM started: nothing changes while it runs.
+    locked: bool,
 }
 
 impl NetMenu {
-    pub(super) fn new(start: Vec<vroom_config::Net>) -> Self {
-        NetMenu { start, ..Default::default() }
+    pub(super) fn new(start: Vec<vroom_config::Net>, locked: bool) -> Self {
+        NetMenu { start, locked, ..Default::default() }
     }
 }
 
@@ -70,6 +72,8 @@ pub struct NetView {
     /// The VM file's adapters when the window opened (what a MAC change
     /// is measured against).
     pub start: Vec<vroom_config::Net>,
+    /// Started with `lock_network`.
+    pub locked: bool,
 }
 
 thread_local! {
@@ -226,7 +230,7 @@ impl Console {
 
     pub(super) fn net_view(&self) -> Option<NetView> {
         let (nat_ok, _, ports) = self.net.live.clone()?;
-        Some(NetView { nat_ok, adding: self.net.adding, ports, map: self.net.map.clone().unwrap_or_default(), start: self.net.start.clone() })
+        Some(NetView { nat_ok, adding: self.net.adding, ports, map: self.net.map.clone().unwrap_or_default(), start: self.net.start.clone(), locked: self.net.locked })
     }
 
     /// The toolbar button: there if the VM has adapters, marked if a
@@ -254,6 +258,10 @@ impl Console {
             return true;
         }
         let ports = self.net.live.as_ref().map(|(_, _, p)| p.clone()).unwrap_or_default();
+        if self.net.locked && (cmd.starts_with("net.toggle.") || cmd.starts_with("net.mode.")) {
+            self.toast("Network locked: change it with the VM off");
+            return true;
+        }
         if let Some(i) = cmd.strip_prefix("net.toggle.").and_then(|i| i.parse::<usize>().ok()) {
             if let Some(p) = ports.get(i) {
                 self.net_toggle(p);
@@ -276,8 +284,11 @@ impl Console {
             .map(|p| {
                 let fi = self.file_index(p.nic);
                 let busy = self.net.busy.contains_key(&p.nic);
+                let locked = self.net.locked && fi.is_some();
                 let (note, tip) = if busy {
                     ("Switching...", "")
+                } else if locked {
+                    (if p.connected { "Locked" } else { "Locked · cable out" }, "Network locked: change it with the VM off")
                 } else if fi.is_none() {
                     ("Removed", "Taken out of the VM file: unplugged until the VM restarts")
                 } else if p.connected {
@@ -295,6 +306,7 @@ impl Console {
                     nat_ok,
                     removed: fi.is_none(),
                     warn: fi.is_none(),
+                    locked,
                 }
             })
             .collect();
@@ -327,6 +339,9 @@ impl Console {
     /// what can change now does. The rest (port forwards, the MAC) waits
     /// for the next start; the settings page says so.
     pub(super) fn net_apply(&mut self, fi: usize) {
+        if self.net.locked {
+            return;
+        }
         let Ok(cfg) = VmConfig::load_raw(&self.path) else { return };
         let Some(n) = cfg.nets.get(fi) else { return };
         let Some(nic) = self.net.map.as_ref().and_then(|m| m.get(fi).copied().flatten()) else { return };

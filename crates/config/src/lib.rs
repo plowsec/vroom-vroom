@@ -803,7 +803,7 @@ fn gateway_iface_ok(s: &str) -> bool {
 }
 
 impl Gateway {
-    fn validate(&self, nets: &[Net]) -> Result<()> {
+    fn validate(&self, nets: &[Net], windows: bool) -> Result<()> {
         let bad = |m: String| Err(Error::Invalid(format!("gateway.{m}")));
         let adapter = |n: u32| n >= 1 && (n as usize) <= nets.len();
         if !adapter(self.lan) {
@@ -824,6 +824,9 @@ impl Gateway {
             }
             if f.port == 0 || !gateway_target_ok(&f.to) {
                 return bad(format!("forward {} -> {:?}: a port, and an address (and port)", f.port, f.to));
+            }
+            if windows && f.to.parse::<std::net::Ipv4Addr>().is_err() && f.to.rsplit_once(':').is_none_or(|(a, _)| a.parse::<std::net::Ipv4Addr>().is_err()) {
+                return bad(format!("forward {} -> {:?}: Windows (ICS) forwards to IPv4 only; IPv6 targets: to6", f.port, f.to));
             }
             if self.forwards[..i].iter().any(|o| o.proto == f.proto && o.port == f.port) {
                 return bad(format!("forward {} {} twice", f.proto, f.port));
@@ -1258,7 +1261,7 @@ impl VmConfig {
             return bad(format!("at most {MAX_NICS} network adapters"));
         }
         if let Some(g) = &self.gateway {
-            g.validate(&self.nets)?;
+            g.validate(&self.nets, self.guest_os() == GuestOs::Windows)?;
         }
         if self.usb.len() > MAX_USB {
             return bad(format!("at most {MAX_USB} USB devices"));

@@ -952,7 +952,7 @@ fn open(key: String, path: &Path, cfg: &VmConfig, ours: UnixStream, child: Optio
         drag_seq: 0,
         drag_timer: slint::Timer::default(),
         usb: usbmenu::UsbMenu::default(),
-        net: netmenu::NetMenu::new(cfg.nets.clone()),
+        net: netmenu::NetMenu::new(cfg.nets.clone(), cfg.lock_network),
         features: 0,
         windows_guest: os == GuestOs::Windows,
         coh: None,

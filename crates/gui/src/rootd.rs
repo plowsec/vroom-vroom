@@ -232,6 +232,59 @@ pub fn install() -> Result<(), String> {
     }
 }
 
+/// `pattern` (netd.toml's form: a name, or a prefix and `*`) takes `iface`.
+pub fn iface_matches(patterns: &[String], iface: &str) -> bool {
+    patterns.iter().any(|p| match p.strip_suffix('*') {
+        Some(prefix) => iface.starts_with(prefix) && iface.len() > prefix.len(),
+        None => p == iface,
+    })
+}
+
+/// netd.toml with `iface` in `bridge_any_mac` (and so in
+/// `bridge_interfaces`) or out of it; the rest as it was.
+fn any_mac_text(text: &str, iface: &str, on: bool) -> Result<String, String> {
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{CONF}: {e}"))?;
+    let list = |doc: &toml_edit::DocumentMut, k: &str| -> Vec<String> {
+        doc.get(k).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
+    };
+    let mut any = list(&doc, "bridge_any_mac");
+    any.retain(|p| p != iface);
+    if on {
+        any.push(iface.to_string());
+        let mut bridge = list(&doc, "bridge_interfaces");
+        if !iface_matches(&bridge, iface) {
+            bridge.push(iface.to_string());
+            doc["bridge_interfaces"] = toml_edit::value(bridge.iter().collect::<toml_edit::Array>());
+        }
+    }
+    doc["bridge_any_mac"] = toml_edit::value(any.iter().collect::<toml_edit::Array>());
+    Ok(doc.to_string())
+}
+
+/// VMs bridged onto `iface` may send as any MAC (a real device's: MAC
+/// cloning), or no longer. netd reads it at its next request: running
+/// VMs keep their ports. Blocks while the password prompt is up.
+pub fn set_any_mac(iface: &str, on: bool) -> Result<(), String> {
+    if iface.is_empty() || iface.len() > 15 || !iface.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        return Err(format!("{iface:?} isn't an interface name"));
+    }
+    let text = std::fs::read_to_string(CONF).map_err(|e| format!("{CONF}: {e}"))?;
+    let new = any_mac_text(&text, iface, on)?;
+    let c = sq(CONF);
+    let script = format!("set -e
+printf '%s' {} > {c}.new
+chown root:wheel {c}.new; chmod 644 {c}.new; mv {c}.new {c}
+", sq(&new));
+    let why = if on {
+        format!("vroom wants to let VMs bridged onto {iface} send as any MAC address (a real device's).")
+    } else {
+        format!("vroom wants VMs bridged onto {iface} to use their own MAC addresses only.")
+    };
+    as_admin(&script, &why)?;
+    state_now();
+    Ok(())
+}
+
 pub fn uninstall() -> Result<(), String> {
     as_admin(&uninstall_script(), "vroom wants to remove its helper (vroom-netd).")?;
     state_now();
@@ -287,6 +340,23 @@ mod tests {
         let out = std::process::Command::new("/bin/sh").arg("-n").arg("-c").arg(uninstall_script()).output().unwrap();
         assert!(out.status.success());
         assert!(install_script(&Sources { netd: PathBuf::from(std::ffi::OsString::from_vec(vec![0xff])), libusb: None }).is_err());
+    }
+
+    #[test]
+    fn any_mac_edits_only_its_lists() {
+        let text = "# mine\nbridge_interfaces = [\"en*\"]  # keep\n\n[usb]\nenabled = true\n";
+        let on = any_mac_text(text, "en7", true).unwrap();
+        assert!(on.contains("# mine") && on.contains("# keep") && on.contains("[usb]"), "{on}");
+        let t: toml::Table = toml::from_str(&on).unwrap();
+        assert_eq!(t["bridge_any_mac"].as_array().unwrap()[0].as_str(), Some("en7"));
+        assert_eq!(t["bridge_interfaces"].as_array().unwrap().len(), 1, "en* takes en7 already");
+        // Off again; an interface not yet allowed comes into both.
+        let off: toml::Table = toml::from_str(&any_mac_text(&on, "en7", false).unwrap()).unwrap();
+        assert!(off["bridge_any_mac"].as_array().unwrap().is_empty());
+        let bridge0: toml::Table = toml::from_str(&any_mac_text("bridge_interfaces = [\"en0\"]\n", "bridge100", true).unwrap()).unwrap();
+        assert_eq!(bridge0["bridge_interfaces"].as_array().unwrap().len(), 2);
+        assert!(iface_matches(&["en*".into()], "en7") && !iface_matches(&["en*".into()], "en") && !iface_matches(&["en0".into()], "en7"));
+        assert!(set_any_mac("en7; reboot", true).is_err());
     }
 
     #[test]

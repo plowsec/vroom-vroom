@@ -11,6 +11,7 @@ mod dragout;
 mod dragout_mac;
 mod edit;
 mod fmt;
+mod gateway;
 mod host;
 mod hostusb;
 mod usbdisk;

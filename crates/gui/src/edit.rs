@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 use vroom_config::{OpenglHost, 
-    Boot, Disk, DiskBus, DiskFormat, DiskSync, GuestOs, Gpu, Net, NetKind, PortForward, Serial, Share, Transport, Usb, VmConfig,
+    Boot, Disk, DiskBus, DiskFormat, DiskSync, Gateway, GatewayForward, GatewayTo6, GatewayWan, GuestOs, Gpu, Net, NetKind, PortForward, Serial, Share, Transport, Usb, VmConfig,
 };
 
 fn bool_of(v: &str) -> Result<bool, String> {
@@ -58,6 +58,49 @@ pub fn set(c: &mut VmConfig, key: &str, v: &str, default_iface: Option<&str>) ->
         ["audio", "in"] => c.audio.input = bool_of(v)?,
         ["camera"] => c.camera = bool_of(v)?,
         ["sandbox"] => c.security.sandbox = bool_of(v)?,
+        ["lock_network"] => c.lock_network = bool_of(v)?,
+        ["gateway", "on"] => c.gateway = if bool_of(v)? { Some(new_gateway(c)?) } else { None },
+        ["gateway", f] => {
+            let n = c.nets.len();
+            let windows = c.guest_os() == GuestOs::Windows;
+            let g = c.gateway.as_mut().ok_or("no gateway")?;
+            match *f {
+                // The adapters, then another interface.
+                "wan" => {
+                    let i = choice(v, n + 1, "way out")?;
+                    g.wan = match (i < n, &g.wan) {
+                        (true, _) => GatewayWan::Adapter(i as u32 + 1),
+                        (false, GatewayWan::Interface(_)) => return Ok(()),
+                        (false, _) => GatewayWan::Interface(if windows { "VPN".into() } else { "tun0".into() }),
+                    }
+                }
+                "wan_iface" => g.wan = GatewayWan::Interface(v.trim().to_string()),
+                "lan" => g.lan = choice(v, n, "network served")? as u32 + 1,
+                "ipv6" => g.ipv6 = bool_of(v)?,
+                _ => return Err(format!("unknown setting {key}")),
+            }
+        }
+        ["gateway", "fwd", j, f] => {
+            let g = c.gateway.as_mut().ok_or("no gateway")?;
+            let j = idx(&mut g.forwards, j, "forward")?;
+            let fw = &mut g.forwards[j];
+            match *f {
+                "proto" => fw.proto = ["tcp", "udp"][choice(v, 2, "protocol")?].into(),
+                "port" => fw.port = num(v, "port")?,
+                "to" => fw.to = v.trim().to_string(),
+                _ => return Err(format!("unknown setting {key}")),
+            }
+        }
+        ["gateway", "to6", j, f] => {
+            let g = c.gateway.as_mut().ok_or("no gateway")?;
+            let j = idx(&mut g.to6, j, "IPv6 target")?;
+            let t = &mut g.to6[j];
+            match *f {
+                "port" => t.port = num(v, "port")?,
+                "to" => t.to = v.trim().to_string(),
+                _ => return Err(format!("unknown setting {key}")),
+            }
+        }
         ["os"] => c.os = Some(GuestOs::ALL[choice(v, GuestOs::ALL.len(), "system")?]),
         ["gpu"] => c.display.gpu = [Gpu::None, Gpu::Virtio2d, Gpu::Virtio3d][choice(v, 3, "display")?],
         ["opengl"] => c.display.opengl = bool_of(v)?,
@@ -196,6 +239,18 @@ pub fn set(c: &mut VmConfig, key: &str, v: &str, default_iface: Option<&str>) ->
     Ok(())
 }
 
+/// A gateway out the first adapter that isn't internal (else a VPN's
+/// interface), serving the first internal one.
+fn new_gateway(c: &VmConfig) -> Result<Gateway, String> {
+    let lan = c.nets.iter().position(|n| n.mode == NetKind::Internal).ok_or("a gateway serves an internal network: add an Internal adapter")?;
+    let wan = match c.nets.iter().position(|n| n.mode != NetKind::Internal) {
+        Some(i) => GatewayWan::Adapter(i as u32 + 1),
+        None if c.guest_os() == GuestOs::Windows => GatewayWan::Interface("VPN".into()),
+        None => GatewayWan::Interface("tun0".into()),
+    };
+    Ok(Gateway { wan, lan: lan as u32 + 1, ipv6: true, forwards: Vec::new(), to6: Vec::new() })
+}
+
 fn empty_net() -> Net {
     Net {
         mode: NetKind::Nat,
@@ -220,6 +275,41 @@ pub fn act(c: &mut VmConfig, key: &str) -> Result<(), String> {
         ["net", i, "remove"] => {
             let i = idx(&mut c.nets, i, "adapter")?;
             c.nets.remove(i);
+            // The gateway's adapters move up; one that went takes it along.
+            let gone = i as u32 + 1;
+            if let Some(g) = &mut c.gateway {
+                let wan_gone = g.wan == GatewayWan::Adapter(gone);
+                if g.lan == gone || wan_gone {
+                    c.gateway = None;
+                } else {
+                    g.lan -= (g.lan > gone) as u32;
+                    if let GatewayWan::Adapter(w) = &mut g.wan {
+                        *w -= (*w > gone) as u32;
+                    }
+                }
+            }
+        }
+        ["gateway", "fwd", "add"] => {
+            let windows = c.guest_os() == GuestOs::Windows;
+            let g = c.gateway.as_mut().ok_or("no gateway")?;
+            let port = (4444..=u16::MAX).find(|p| !g.forwards.iter().any(|f| f.port == *p)).ok_or("no free port")?;
+            let to = if windows { "192.168.137.100" } else { "10.77.0.100" };
+            g.forwards.push(GatewayForward { proto: "tcp".into(), port, to: to.into() });
+        }
+        ["gateway", "fwd", j, "remove"] => {
+            let g = c.gateway.as_mut().ok_or("no gateway")?;
+            let j = idx(&mut g.forwards, j, "forward")?;
+            g.forwards.remove(j);
+        }
+        ["gateway", "to6", "add"] => {
+            let g = c.gateway.as_mut().ok_or("no gateway")?;
+            let port = (8445..=u16::MAX).find(|p| !g.to6.iter().any(|t| t.port == *p)).ok_or("no free port")?;
+            g.to6.push(GatewayTo6 { port, to: "[2001:db8::10]:445".into() });
+        }
+        ["gateway", "to6", j, "remove"] => {
+            let g = c.gateway.as_mut().ok_or("no gateway")?;
+            let j = idx(&mut g.to6, j, "IPv6 target")?;
+            g.to6.remove(j);
         }
         ["net", i, "fwd", "add"] => {
             let used: Vec<u16> = c.nets.iter().flat_map(|n| n.port_forwards.iter().map(|p| p.host_port)).collect();
@@ -504,6 +594,51 @@ port_forwards = [{ host_port = 2222, guest_port = 22 }]
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(VmConfig::from_toml(&text).unwrap(), after, "{text}");
         (text, after)
+    }
+
+    const GW: &str = "name = \"gw\"\n\n[boot]\ntype = \"uefi\"\nvars = \"gw.state/efivars.fd\"\n\n[[net]]\nmode = \"bridged\"\ninterface = \"en7\"\n\n[[net]]\nmode = \"internal\"\nnetwork = \"acme\"\n";
+
+    #[test]
+    fn a_gateway_from_the_settings() {
+        let (t, c) = edit_file(GW, |c| {
+            set(c, "lock_network", "true", None).unwrap();
+            set(c, "gateway.on", "true", None).unwrap();
+            act(c, "gateway.fwd.add").unwrap();
+            act(c, "gateway.fwd.add").unwrap();
+            set(c, "gateway.fwd.1.proto", "1", None).unwrap();
+            set(c, "gateway.fwd.1.to", " [fd77::120]:53 ", None).unwrap();
+            set(c, "gateway.ipv6", "false", None).unwrap();
+        });
+        let g = c.gateway.as_ref().unwrap();
+        assert_eq!((&g.wan, g.lan, g.ipv6), (&GatewayWan::Adapter(1), 2, false));
+        assert_eq!((g.forwards[0].port, g.forwards[1].port, g.forwards[1].proto.as_str(), g.forwards[1].to.as_str()), (4444, 4445, "udp", "[fd77::120]:53"));
+        // The lock with the top keys, the gateway after the adapters.
+        assert!(t.find("lock_network = true").unwrap() < t.find("[boot]").unwrap(), "{t}");
+        assert!(t.find("[gateway]").unwrap() > t.rfind("[[net]]").unwrap(), "{t}");
+        let mut c2 = c.clone();
+        // Another interface, then back to an adapter.
+        set(&mut c2, "gateway.wan", "2", None).unwrap();
+        assert_eq!(c2.gateway.as_ref().unwrap().wan, GatewayWan::Interface("tun0".into()));
+        set(&mut c2, "gateway.wan_iface", "wg0", None).unwrap();
+        set(&mut c2, "gateway.wan", "2", None).unwrap();
+        assert_eq!(c2.gateway.as_ref().unwrap().wan, GatewayWan::Interface("wg0".into()), "kept");
+        // Taking out the WAN adapter takes the gateway along; one before
+        // them moves them up.
+        let mut c3 = c.clone();
+        act(&mut c3, "net.0.remove").unwrap();
+        assert!(c3.gateway.is_none());
+        let mut c4 = c.clone();
+        c4.nets.insert(0, empty_net());
+        c4.gateway.as_mut().unwrap().wan = GatewayWan::Adapter(2);
+        c4.gateway.as_mut().unwrap().lan = 3;
+        act(&mut c4, "net.0.remove").unwrap();
+        assert_eq!(c4.gateway, c.gateway);
+        // No internal adapter: no gateway.
+        let mut nat = VmConfig::from_toml("name = \"n\"\n[boot]\ntype = \"uefi\"\nvars = \"v.fd\"\n[[net]]\nmode = \"nat\"\n").unwrap();
+        assert!(set(&mut nat, "gateway.on", "true", None).is_err());
+        // Off again: gone from the file.
+        let (t, _) = edit_file(&t, |c| set(c, "gateway.on", "false", None).unwrap());
+        assert!(!t.contains("gateway") && !t.contains("forward"), "{t}");
     }
 
     fn has_all(text: &str, want: &[&str]) {
