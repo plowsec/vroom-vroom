@@ -40,6 +40,8 @@ struct Job {
     live: Live,
     /// A run is wanted after this one (the settings changed meanwhile).
     again: Option<Want>,
+    /// The guest's agent connected this run.
+    agent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,17 +62,27 @@ pub fn live(key: &str) -> Live {
     jobs(|j| j.get(key).map(|j| j.live.clone()).unwrap_or_default())
 }
 
+/// The guest's agent connected since the VM started.
+pub fn agent_here(key: &str) -> bool {
+    jobs(|j| j.get(key).is_some_and(|j| j.agent))
+}
+
 /// The VM stopped: what we knew is gone with it.
 pub fn forget(key: &str) {
     jobs(|j| {
-        if j.get(key).is_some_and(|j| !j.live.busy) {
-            j.remove(key);
+        match j.get_mut(key) {
+            Some(job) if job.live.busy => job.agent = false,
+            Some(_) => {
+                j.remove(key);
+            }
+            None => {}
         }
     });
 }
 
 /// The guest's agent came: a VM with `[gateway]` gets it set up.
 pub fn agent_came(key: &str, path: &Path) {
+    jobs(|j| j.entry(key.to_string()).or_default().agent = true);
     if VmConfig::load_raw(path).is_ok_and(|c| c.gateway.is_some()) {
         run(key, path, Want::Up);
     }
@@ -295,7 +307,7 @@ impl Guest<'_> {
             let e = String::from_utf8_lossy(&stderr);
             // PowerShell's errors come as CLIXML: the message is in <S S="Error">.
             let e = e.split("<S S=\"Error\">").nth(1).map(|m| m.split("</S>").next().unwrap_or(m).replace("_x000D__x000A_", " ")).unwrap_or_else(|| e.to_string());
-            e.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| l.trim_start_matches("vroom-gw: ")).last().unwrap_or("").chars().take(300).collect::<String>()
+            e.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| l.trim_start_matches("vroom-gw: ")).next_back().unwrap_or("").chars().take(300).collect::<String>()
         };
         match end {
             ExecEnd::Exited(0) => Ok(String::from_utf8_lossy(&stdout).into_owned()),

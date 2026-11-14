@@ -47,6 +47,8 @@ export struct NetMenuRow {
     // Taken out of the VM file: it stays, unplugged, until the next start.
     removed: bool,
     warn: bool,
+    // lock_network: no change while it runs.
+    locked: bool,
 }
 
 component BarButton inherits IconButton {
@@ -1192,7 +1194,7 @@ export component ConsoleWindow inherits Window {
                         }
                     }
                     nta := TouchArea {
-                        enabled: !it.busy;
+                        enabled: !it.busy && !it.locked;
                         mouse-cursor: pointer;
                         clicked => { root.act("net.toggle." + i); }
                     }
@@ -1213,19 +1215,20 @@ export component ConsoleWindow inherits Window {
                         y: (parent.height - self.height) / 2;
                         border-radius: 11px;
                         background: it.mode == j ? Theme.accent : mta.has-hover ? #ffffff24 : #ffffff10;
-                        opacity: j == 0 && !it.nat-ok && it.mode != 0 ? 0.4 : 1;
+                        opacity: (it.locked && it.mode != j) || (j == 0 && !it.nat-ok && it.mode != 0) ? 0.4 : 1;
                         mt := Text {
                             text: m;
                             color: it.mode == j ? #ffffff : #ffffffc0;
                             font-size: Theme.fs-xs;
                         }
                         mta := TouchArea {
-                            enabled: !it.busy && it.mode != j;
+                            enabled: !it.busy && !it.locked && it.mode != j;
                             mouse-cursor: pointer;
                             clicked => { root.act("net.mode." + i + "." + j); }
                         }
                         Tip {
-                            text: j == 0 && !it.nat-ok ? "NAT needs a VM started with a NAT adapter"
+                            text: it.locked ? "Network locked"
+                                : j == 0 && !it.nat-ok ? "NAT needs a VM started with a NAT adapter"
                                 : j == 0 ? "Through this Mac: the internet, nothing reaches the guest"
                                 : j == 1 ? "On your network, like a real machine"
                                 : j == 2 ? "A private network for VMs and this Mac"

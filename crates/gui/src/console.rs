@@ -1634,6 +1634,7 @@ impl Console {
                 if first {
                     self.toast("Guest tools connected: clipboard and resizing work");
                 }
+                crate::gateway::agent_came(&self.key, &self.path);
             }
             _ if t.starts_with("guest tools update failed") => {
                 self.tools_failed();

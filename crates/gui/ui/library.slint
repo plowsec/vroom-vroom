@@ -74,7 +74,7 @@ component VmRow inherits Rectangle {
                     color: States.color(root.vm.state);
                 }
                 Text {
-                    text: "· " + root.vm.specs;
+                    text: "· " + (root.vm.addr != "" ? root.vm.addr : root.vm.specs);
                     font-size: Theme.fs-xs;
                     color: Theme.text-3;
                     overflow: elide;
@@ -551,7 +551,7 @@ export component VmPage inherits Rectangle {
                         color: States.color(root.vm.state);
                     }
                     Text {
-                        text: "·  " + OsLook.label(root.vm.os) + "  ·  " + root.vm.specs;
+                        text: "·  " + OsLook.label(root.vm.os) + "  ·  " + root.vm.specs + (root.vm.addr != "" ? "  ·  " + root.vm.addr : "");
                         font-size: Theme.fs-sm;
                         color: Theme.text-3;
                         overflow: elide;

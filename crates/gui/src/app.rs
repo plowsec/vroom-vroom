@@ -24,6 +24,8 @@ use crate::vm::{self, DiskState, Vm};
 use crate::*;
 
 const TICK: Duration = Duration::from_millis(1500);
+/// How often an up gateway's guests are listed again.
+const GATEWAY_EVERY: Duration = Duration::from_secs(30);
 const TOAST_FOR: Duration = Duration::from_secs(5);
 const ERROR_TOAST_FOR: Duration = Duration::from_secs(12);
 /// Asked this run whether to set up an old vroom-netd again.
@@ -79,6 +81,8 @@ pub struct App {
     /// whether that list is open.
     usb_host: Vec<vroom_usb::list::HostDevice>,
     usb_picking: bool,
+    /// The gateway's status was last asked.
+    gateway_at: Option<Instant>,
     _timer: slint::Timer,
 }
 
@@ -225,6 +229,7 @@ impl App {
             last_settings: None,
             usb_host: Vec::new(),
             usb_picking: false,
+            gateway_at: None,
             _timer: timer,
             lib,
         };
@@ -285,6 +290,7 @@ impl App {
                     return;
                 }
                 self.live_thumbs.remove(&key);
+                crate::gateway::forget(&key);
                 if let Some(v) = self.vms.iter_mut().find(|v| v.key == key) {
                     v.refresh_state();
                     v.refresh_thumb();
@@ -454,8 +460,12 @@ impl App {
         self.push_host();
     }
 
-    fn item(&self, i: usize, v: &Vm) -> VmItem {
+    fn item(&self, i: usize, v: &Vm, addrs: &HashMap<String, Vec<String>>) -> VmItem {
         let state = self.state_of(v);
+        let addr = match (state, v.raw.as_ref()) {
+            (VmState::Off | VmState::Suspended, _) | (_, None) => String::new(),
+            (_, Some(c)) => addrs.get(&c.name).map(|a| a.join(" · ")).unwrap_or_default(),
+        };
         let (os, specs, warnings) = match &v.raw {
             Some(c) => (
                 os_id(c.guest_os()),
@@ -477,11 +487,13 @@ impl App {
             ours: console::is_running(&v.key)
                 || (v.disk_state == DiskState::RunningElsewhere && console::viewer_socket(&v.state_dir()).is_some()),
             warnings: warnings as i32,
+            addr: s(addr),
         }
     }
 
     fn push_vms(&mut self) {
-        let items: Vec<VmItem> = self.vms.iter().enumerate().map(|(i, v)| self.item(i, v)).collect();
+        let addrs = vm_addresses(&self.vms);
+        let items: Vec<VmItem> = self.vms.iter().enumerate().map(|(i, v)| self.item(i, v, &addrs)).collect();
         if items.len() != self.vm_model.row_count() {
             self.vm_model.set_vec(items);
             return;
@@ -607,6 +619,13 @@ impl App {
                 }
             })
             .collect();
+        // vroom-netd's bridge_any_mac, if it says.
+        let any_mac = match crate::rootd::state() {
+            crate::rootd::Helper::Ready(st) => Some(st.bridge_any_mac),
+            _ => None,
+        };
+        let net_frozen = console::net_view(&v.key).is_some_and(|n| n.locked);
+        let gateway = gateway_row(c, &v.key, console::is_running(&v.key));
         let nets: Vec<NetRow> = c
             .nets
             .iter()
@@ -639,6 +658,8 @@ impl App {
                 summary: s(net_summary(n)),
                 connected: n.connected,
                 note: s(note),
+                any_mac: n.interface.as_deref().is_some_and(|i| any_mac.as_ref().is_some_and(|l| crate::rootd::iface_matches(l, i))),
+                any_mac_known: any_mac.is_some() && n.mode == NetKind::Bridged && n.interface.is_some(),
             })
             .collect();
         let shares: Vec<ShareRow> = c
@@ -783,6 +804,9 @@ impl App {
             lock_why: s(lock_why),
             live,
             net_note: s(net_note),
+            lock_network: c.lock_network,
+            net_frozen,
+            gateway,
             usb_note: s(if state == VmState::Suspended && live { "Changes apply when the VM resumes." } else { "" }),
             config_path: s(paths::tilde(&v.path)),
             state_path: s(paths::tilde(&v.state_dir())),
@@ -923,9 +947,11 @@ impl App {
         if changed {
             self.push_all();
         } else {
-            // Disk sizes grow while a VM runs.
+            // Disk sizes grow while a VM runs; guests get addresses.
             self.push_settings();
+            self.push_vms();
         }
+        self.gateway_tick();
         if !self.toasts.is_empty() {
             let n = self.toasts.len();
             let now = Instant::now();
@@ -935,6 +961,21 @@ impl App {
             debug_assert!(self.toasts.len() <= n);
         }
         self.push_host();
+    }
+
+    /// The selected VM's gateway, running here: asked how it is once, then
+    /// every so often while it is up.
+    fn gateway_tick(&mut self) {
+        let Some(v) = self.cur().filter(|v| console::is_running(&v.key) && crate::gateway::agent_here(&v.key)) else { return };
+        if !v.raw.as_ref().is_some_and(|c| c.gateway.is_some()) {
+            return;
+        }
+        let now = crate::gateway::live(&v.key);
+        let due = self.gateway_at.is_none_or(|t| t.elapsed() >= GATEWAY_EVERY);
+        if !now.busy && (now.up.is_none() && now.error.is_empty() || now.up == Some(true) && due) {
+            crate::gateway::run(&v.key, &v.path, crate::gateway::Want::Status);
+            self.gateway_at = Some(Instant::now());
+        }
     }
 
     // ---- changes ----
@@ -1125,16 +1166,24 @@ impl App {
         if key.starts_with("usbnow.") {
             return self.usb_now_act(key, Some(v));
         }
+        if let Some(i) = key.strip_prefix("net.").and_then(|r| r.strip_suffix(".anymac")) {
+            return self.any_mac(i, v == "true");
+        }
         let locked = self.cur().is_some_and(|vm| self.state_of(vm) != VmState::Off);
         // Not hardware: these apply to a running VM's window. Network
         // adapters apply to it too (or when it resumes).
         let net = key.strip_prefix("net.").and_then(|r| r.split('.').next()).and_then(|i| i.parse::<usize>().ok());
+        if net.is_some() && self.net_frozen() {
+            return self.toast("Network locked: change it with the VM off", 0);
+        }
+        // The gateway's settings apply in the guest, now or when its agent comes.
+        let gateway = key.starts_with("gateway.");
         // How a USB disk connects applies at its next connect.
         let usb = key.starts_with("usb.") && self.live_ok();
         // A folder shared this run is shared again the new way.
         let share = key.strip_prefix("share.").and_then(|r| r.split('.').next()).and_then(|i| i.parse::<usize>().ok());
         let share_ok = share.is_some() && self.live_ok();
-        if locked && !key.starts_with("clip.") && key != "hidpi" && !(net.is_some() && self.live_ok()) && !usb && !share_ok {
+        if locked && !key.starts_with("clip.") && key != "hidpi" && !(net.is_some() && self.live_ok()) && !usb && !share_ok && !gateway {
             return;
         }
         let old_share = share.and_then(|i| self.cur().and_then(|v| v.raw.as_ref()).and_then(|c| c.shares.get(i).cloned()));
@@ -1148,6 +1197,9 @@ impl App {
         if let (true, Some(i)) = (saved, net) {
             console::net_apply(&vm, i);
         }
+        if saved && gateway {
+            self.gateway_changed();
+        }
         if let (true, Some(i), Some(old)) = (saved, share, old_share) {
             self.share_changed(i, &old);
         }
@@ -1158,6 +1210,34 @@ impl App {
                 console::usb_set_mode(&vm, d, u.mode, u.readonly);
             }
         }
+    }
+
+    /// The running VM's adapters are locked (`lock_network` when it started).
+    fn net_frozen(&self) -> bool {
+        self.cur().is_some_and(|v| console::net_view(&v.key).is_some_and(|n| n.locked))
+    }
+
+    /// A running VM's gateway follows its settings.
+    fn gateway_changed(&self) {
+        if let Some(v) = self.cur().filter(|v| console::is_running(&v.key)) {
+            crate::gateway::changed(&v.key, &v.path);
+        }
+    }
+
+    /// vroom-netd lets guests on adapter `i`'s interface use any MAC (or
+    /// not); macOS asks for the password.
+    fn any_mac(&mut self, i: &str, on: bool) {
+        let iface = i.parse::<usize>().ok().and_then(|i| self.cur()?.raw.as_ref()?.nets.get(i)?.interface.clone());
+        let Some(iface) = iface else { return };
+        std::thread::spawn(move || {
+            let (text, kind) = match crate::rootd::set_any_mac(&iface, on) {
+                Ok(()) if on => (format!("Guests on {iface} can use any MAC address"), 1),
+                Ok(()) => (format!("Guests on {iface} use their own MAC address"), 1),
+                Err(e) => (e, 3),
+            };
+            msg::send(Msg::Toast { text, kind, action: String::new() });
+            msg::send(Msg::Refresh);
+        });
     }
 
     /// A device connected for this run only, by its place in that list.
@@ -1526,6 +1606,16 @@ impl App {
                     }
                 }
             }
+            "gateway.start" | "gateway.stop" | "gateway.refresh" => {
+                let want = match a {
+                    "gateway.start" => crate::gateway::Want::Up,
+                    "gateway.stop" => crate::gateway::Want::Down,
+                    _ => crate::gateway::Want::Status,
+                };
+                if let Some(v) = self.cur().filter(|v| console::is_running(&v.key)) {
+                    crate::gateway::run(&v.key, &v.path, want);
+                }
+            }
             "share.add" => {
                 if let Some(p) = rfd::FileDialog::new().set_title("Share a folder").pick_folder() {
                     let added = self.change(|c| {
@@ -1575,7 +1665,12 @@ impl App {
                 // Network adapters, USB devices and shared folders change
                 // while the VM runs (or is suspended) too.
                 let live = a.starts_with("net.") || a.starts_with("usb.") || a.starts_with("share.");
-                if if live { !self.live_ok() } else { self.hw_locked() } {
+                // The gateway's settings apply in the guest.
+                let gateway = a.starts_with("gateway.");
+                if a.starts_with("net.") && self.net_frozen() {
+                    return self.toast("Network locked: change it with the VM off", 0);
+                }
+                if !gateway && if live { !self.live_ok() } else { self.hw_locked() } {
                     return;
                 }
                 let gone_usb = a
@@ -1594,6 +1689,10 @@ impl App {
                 }
                 if let Some(tag) = gone_share {
                     self.share_gone(&tag);
+                }
+                if gateway || a.starts_with("net.") {
+                    // Removing an adapter can renumber (or end) the gateway.
+                    self.gateway_changed();
                 }
                 let Some(key) = self.cur().map(|v| v.key.clone()) else { return };
                 let parts: Vec<&str> = a.split('.').collect();
@@ -2406,6 +2505,96 @@ fn is_qcow2(p: &Path) -> bool {
     use std::io::Read;
     let mut m = [0u8; 4];
     std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut m)).is_ok() && &m == b"QFI\xfb"
+}
+
+/// Each running VM's addresses (by VM name): vroom-netd's ports (its
+/// lease, else what the guest's ARP said), and NAT adapters' leases.
+fn vm_addresses(vms: &[Vm]) -> HashMap<String, Vec<String>> {
+    use vroom_net::leases;
+    let leases = leases::parse(&std::fs::read_to_string(leases::PATH).unwrap_or_default());
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let mut add = |vm: &str, ip: String| {
+        let l = out.entry(vm.to_string()).or_default();
+        if !l.contains(&ip) {
+            l.push(ip);
+        }
+    };
+    if let crate::rootd::Helper::Ready(st) = crate::rootd::state() {
+        for p in &st.ports {
+            if let Some(ip) = p.ip.or_else(|| leases::of(&leases, p.mac).map(|l| l.ip)).or(p.seen) {
+                add(&p.vm, ip.to_string());
+            }
+        }
+    }
+    for c in vms.iter().filter_map(|v| v.raw.as_ref()) {
+        for (i, n) in c.nets.iter().enumerate().filter(|(_, n)| n.mode == NetKind::Nat && n.connected) {
+            if let Some(l) = n.mac_of(&c.identity, &c.name, i).ok().and_then(|m| leases::of(&leases, m)) {
+                add(&c.name, l.ip.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The gateway card: the file's `[gateway]`, and what the guest said.
+fn gateway_row(c: &VmConfig, key: &str, running: bool) -> GatewayRow {
+    use vroom_config::GatewayWan;
+    let windows = c.guest_os() == GuestOs::Windows;
+    let labels: Vec<SharedString> = c
+        .nets
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let on = match n.mode {
+                NetKind::Bridged => n.interface.clone().unwrap_or_default(),
+                NetKind::HostOnly | NetKind::Internal => n.network.clone().unwrap_or_default(),
+                NetKind::Nat => String::new(),
+            };
+            let on = if on.is_empty() { String::new() } else { format!(" {on}") };
+            s(format!("Adapter {} · {}{on}", i + 1, mode_name(n.mode)))
+        })
+        .collect();
+    let mut wan_options = labels.clone();
+    wan_options.push(s("Other interface"));
+    let Some(g) = &c.gateway else {
+        return GatewayRow { windows, wan_options: model(wan_options), lan_options: model(labels), live: running, ..Default::default() };
+    };
+    let (wan_index, wan_iface) = match &g.wan {
+        GatewayWan::Adapter(n) => (*n as i32 - 1, String::new()),
+        GatewayWan::Interface(i) => (c.nets.len() as i32, i.clone()),
+    };
+    let forwards: Vec<GwForwardRow> = g
+        .forwards
+        .iter()
+        .map(|f| GwForwardRow { proto: (f.proto == "udp") as i32, port: s(f.port.to_string()), to: s(&f.to) })
+        .collect();
+    let to6: Vec<GwTo6Row> = g.to6.iter().map(|t| GwTo6Row { port: s(t.port.to_string()), to: s(&t.to) }).collect();
+    let now = if running { crate::gateway::live(key) } else { Default::default() };
+    let state = match (now.up, now.summary.as_str()) {
+        (None, _) if now.busy => "Asking the guest…".to_string(),
+        (None, _) => "Not checked yet".to_string(),
+        (Some(false), _) => "Down".to_string(),
+        (Some(true), "") => "Up".to_string(),
+        (Some(true), sum) => sum.to_string(),
+    };
+    GatewayRow {
+        on: true,
+        windows,
+        wan_options: model(wan_options),
+        wan_index,
+        wan_iface: s(wan_iface),
+        lan_options: model(labels),
+        lan_index: g.lan as i32 - 1,
+        ipv6: g.ipv6,
+        forwards: model(forwards),
+        to6: model(to6),
+        live: running,
+        up: now.up == Some(true),
+        busy: now.busy,
+        state: s(state),
+        error: s(now.error),
+        guests: model(now.guests.into_iter().map(s).collect()),
+    }
 }
 
 fn mode_name(k: NetKind) -> &'static str {

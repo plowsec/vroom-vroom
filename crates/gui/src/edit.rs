@@ -870,6 +870,7 @@ gpu = "virtio2d"
         ("boot.kernel", "/k"),
         ("boot.initrd", "/i"),
         ("boot.cmdline", "console=hvc0"),
+        ("lock_network", "true"),
         // Last: only valid for bridged/host-only adapters.
         ("net.0.mode", "1"),
         ("net.0.iface", "en1"),
@@ -888,6 +889,43 @@ gpu = "virtio2d"
         "net.add",
         "net.0.remove",
     ];
+
+    /// The gateway card's, on a VM that can have one (in this order).
+    const GW_SETS: &[(&str, &str)] = &[
+        ("gateway.on", "true"),
+        ("gateway.wan", "2"),
+        ("gateway.wan_iface", "wg0"),
+        ("gateway.wan", "0"),
+        ("gateway.lan", "1"),
+        ("gateway.ipv6", "false"),
+        ("gateway.fwd.0.proto", "1"),
+        ("gateway.fwd.0.port", "8443"),
+        ("gateway.fwd.0.to", "10.77.0.5:443"),
+        ("gateway.to6.0.port", "8445"),
+        ("gateway.to6.0.to", "[fd00::5]:445"),
+    ];
+    const GW_ACTS: &[&str] = &["gateway.fwd.add", "gateway.to6.add"];
+    const GW_ACTS_AFTER: &[&str] = &["gateway.fwd.0.remove", "gateway.to6.0.remove"];
+
+    #[test]
+    fn every_gateway_key_works() {
+        let mut c = VmConfig::from_toml(GW).unwrap();
+        let (first, rest) = GW_SETS.split_at(1);
+        set(&mut c, first[0].0, first[0].1, None).unwrap();
+        for a in GW_ACTS {
+            act(&mut c, a).unwrap_or_else(|e| panic!("{a}: {e}"));
+        }
+        for (k, v) in rest {
+            set(&mut c, k, v, None).unwrap_or_else(|e| panic!("{k}={v}: {e}"));
+            c.validate().unwrap_or_else(|e| panic!("{k}={v}: {e}"));
+        }
+        for a in GW_ACTS_AFTER {
+            act(&mut c, a).unwrap_or_else(|e| panic!("{a}: {e}"));
+            c.validate().unwrap_or_else(|e| panic!("{a}: {e}"));
+        }
+        let g = c.gateway.as_ref().unwrap();
+        assert!(g.forwards.is_empty() && g.to6.is_empty() && g.lan == 2 && !g.ipv6);
+    }
 
     #[test]
     fn every_ui_key_works() {
@@ -926,9 +964,9 @@ gpu = "virtio2d"
                 continue; // "disk." + i + ...: in the lists with an index
             }
             match call {
-                "set" => assert!(UI_SETS.iter().any(|(k, _)| k == &key), "Bus.set({key:?}) not tested"),
+                "set" => assert!(UI_SETS.iter().chain(GW_SETS).any(|(k, _)| k == &key), "Bus.set({key:?}) not tested"),
                 "act" => assert!(
-                    UI_ACTS.contains(&key) || ["disk.add-new", "disk.add-existing", "disk.add-iso", "share.add", "usb.add", "edit-file", "netd.setup", "netd.remove", "tools"].contains(&key),
+                    UI_ACTS.contains(&key) || GW_ACTS.contains(&key) || ["gateway.start", "gateway.stop", "gateway.refresh", "disk.add-new", "disk.add-existing", "disk.add-iso", "share.add", "usb.add", "edit-file", "netd.setup", "netd.remove", "tools"].contains(&key),
                     "Bus.act({key:?}) not tested"
                 ),
                 _ => {}

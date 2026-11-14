@@ -16,6 +16,8 @@ export struct VmItem {
     // The window is open in this app (we can show it, send commands).
     ours: bool,
     warnings: int,
+    // Running: its addresses on vroom-netd networks.
+    addr: string,
 }
 
 export struct DiskRow {
@@ -52,6 +54,42 @@ export struct NetRow {
     connected: bool,
     // What of it waits (for the next start, a resume), or why.
     note: string,
+    // Bridged: VMs there may send as any MAC (netd.toml bridge_any_mac);
+    // known: vroom-netd said.
+    any-mac: bool,
+    any-mac-known: bool,
+}
+
+export struct GwForwardRow {
+    proto: int,      // 0 tcp, 1 udp
+    port: string,
+    to: string,
+}
+
+export struct GwTo6Row {
+    port: string,
+    to: string,
+}
+
+export struct GatewayRow {
+    on: bool,
+    windows: bool,
+    // The adapters, then "Other interface".
+    wan-options: [string],
+    wan-index: int,
+    wan-iface: string,
+    lan-options: [string],
+    lan-index: int,
+    ipv6: bool,
+    forwards: [GwForwardRow],
+    to6: [GwTo6Row],
+    // The VM runs in this app: the gateway can start, stop, say how it is.
+    live: bool,
+    up: bool,
+    busy: bool,
+    state: string,
+    error: string,
+    guests: [string],
 }
 
 export struct ShareRow {
@@ -156,6 +194,10 @@ export struct VmSettings {
     live: bool,
     // What waits in those two cards (adapters removed, the next start).
     net-note: string,
+    lock-network: bool,
+    // Runs with lock_network: its adapters can't change now.
+    net-frozen: bool,
+    gateway: GatewayRow,
     usb-note: string,
     // Guest tools of the running VM (empty action: none to show).
     tools-have: string,

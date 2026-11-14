@@ -7,8 +7,8 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Bus } from "bus.slint";
-import { VmSettings, CardVis, HostInfo, NetRow } from "types.slint";
-import { Button, IconButton, Toggle, Segmented, Slider, Field, Select, Row, SectionCard, Divider, Banner, Icon, Tip, InfoTip, StatusDot } from "controls.slint";
+import { VmSettings, CardVis, HostInfo, NetRow, GatewayRow } from "types.slint";
+import { Button, IconButton, Toggle, Segmented, Slider, Field, Select, Row, SectionCard, Divider, Banner, Icon, Tip, InfoTip, StatusDot, Spinner } from "controls.slint";
 
 component SubCard inherits Rectangle {
     border-radius: Theme.r-md;
@@ -285,6 +285,18 @@ component NetCard inherits SubCard {
             selected(i) => { Bus.set(root.k + ".iface", root.host.interfaces[i]); }
         }
     }
+    if root.net.mode == 1 && root.net.any-mac-known: Row {
+        label: "Any MAC on " + root.net.interface;
+        tip: "VMs bridged onto " + root.net.interface + " may send as any MAC address, a real device's included (MAC cloning). For every VM on this Mac. Asks for your password.";
+        key: "bridge_any_mac";
+        warn: root.net.any-mac;
+        Toggle {
+            y: (parent.height - self.height) / 2;
+            checked: root.net.any-mac;
+            danger: true;
+            toggled(v) => { Bus.set(root.k + ".anymac", v ? "true" : "false"); }
+        }
+    }
     if root.net.mode >= 2: Row {
         label: "Network name";
         tip: "VMs with the same name see each other.";
@@ -320,6 +332,216 @@ component NetCard inherits SubCard {
                 enabled: !root.locked;
                 clicked => { Bus.act(root.k + ".mac.random"); }
             }
+        }
+    }
+}
+
+component GatewayCard inherits SubCard {
+    in property <GatewayRow> gw;
+    in property <bool> editable;
+    Row {
+        label: "Out";
+        tip: "Where the served network's traffic leaves: an adapter, or an interface the guest makes (a VPN's).";
+        key: "gateway.wan";
+        Select {
+            width: 210px;
+            options: root.gw.wan-options;
+            current: root.gw.wan-index;
+            enabled: root.editable;
+            selected(i) => { Bus.set("gateway.wan", i); }
+        }
+    }
+    if root.gw.wan-index == root.gw.wan-options.length - 1: Row {
+        label: "Interface";
+        tip: root.gw.windows ? "The VPN's adapter name in Windows (Get-NetAdapter)." : "In the guest: tun0, wg0, ppp0.";
+        key: "gateway.wan";
+        Field {
+            width: 210px;
+            text: root.gw.wan-iface;
+            placeholder: root.gw.windows ? "VPN adapter" : "tun0";
+            mono: true;
+            enabled: root.editable;
+            committed(t) => { Bus.set("gateway.wan_iface", t); }
+        }
+    }
+    Row {
+        label: "Serves";
+        tip: root.gw.windows ? "Gets 192.168.137.0/24, DHCP and DNS (Windows ICS)." : "Gets 10.77.0.0/24 and fd77::/64, DHCP, DHCPv6, router advertisements and DNS.";
+        key: "gateway.lan";
+        Select {
+            width: 210px;
+            options: root.gw.lan-options;
+            current: root.gw.lan-index;
+            enabled: root.editable;
+            selected(i) => { Bus.set("gateway.lan", i); }
+        }
+    }
+    if !root.gw.windows: Row {
+        label: "IPv6";
+        tip: "IPv6 on the served network, out as NAT66. Off: IPv6 from there is dropped.";
+        key: "gateway.ipv6";
+        Toggle {
+            y: (parent.height - self.height) / 2;
+            checked: root.gw.ipv6;
+            enabled: root.editable;
+            toggled(v) => { Bus.set("gateway.ipv6", v ? "true" : "false"); }
+        }
+    }
+    Divider { text: "FORWARDS"; }
+    for f[j] in root.gw.forwards: HorizontalLayout {
+        spacing: 6px;
+        Select {
+            width: 76px;
+            options: ["TCP", "UDP"];
+            current: f.proto;
+            enabled: root.editable;
+            selected(i) => { Bus.set("gateway.fwd." + j + ".proto", i); }
+        }
+        Field {
+            width: 84px;
+            text: f.port;
+            prefix: "port";
+            mono: true;
+            input-type: number;
+            enabled: root.editable;
+            committed(t) => { Bus.set("gateway.fwd." + j + ".port", t); }
+        }
+        Icon {
+            source: Icons.arrow-right;
+            width: 14px;
+            y: (parent.height - self.height) / 2;
+            tint: Theme.text-3;
+        }
+        Field {
+            horizontal-stretch: 1;
+            text: f.to;
+            placeholder: root.gw.windows ? "192.168.137.50" : "10.77.0.120, [fd77::120]:8443";
+            mono: true;
+            enabled: root.editable;
+            committed(t) => { Bus.set("gateway.fwd." + j + ".to", t); }
+        }
+        IconButton {
+            icon: Icons.x;
+            tip: "Remove";
+            size: 28px;
+            y: (parent.height - self.height) / 2;
+            enabled: root.editable;
+            clicked => { Bus.act("gateway.fwd." + j + ".remove"); }
+        }
+    }
+    HorizontalLayout {
+        alignment: start;
+        Button {
+            small: true;
+            kind: "ghost";
+            text: "Forward";
+            tip: "A port of the gateway's way out that leads to a guest it serves (a callback, a listener)";
+            icon: Icons.plus;
+            has-icon: true;
+            enabled: root.editable;
+            clicked => { Bus.act("gateway.fwd.add"); }
+        }
+    }
+    if root.gw.windows: VerticalLayout {
+        spacing: 4px;
+        Divider { text: "IPV6 TARGETS"; }
+        for t[j] in root.gw.to6: HorizontalLayout {
+            spacing: 6px;
+            Field {
+                width: 84px;
+                text: t.port;
+                prefix: "port";
+                mono: true;
+                input-type: number;
+                enabled: root.editable;
+                committed(v) => { Bus.set("gateway.to6." + j + ".port", v); }
+            }
+            Icon {
+                source: Icons.arrow-right;
+                width: 14px;
+                y: (parent.height - self.height) / 2;
+                tint: Theme.text-3;
+            }
+            Field {
+                horizontal-stretch: 1;
+                text: t.to;
+                placeholder: "[2001:db8::10]:445";
+                mono: true;
+                enabled: root.editable;
+                committed(v) => { Bus.set("gateway.to6." + j + ".to", v); }
+            }
+            IconButton {
+                icon: Icons.x;
+                tip: "Remove";
+                size: 28px;
+                y: (parent.height - self.height) / 2;
+                enabled: root.editable;
+                clicked => { Bus.act("gateway.to6." + j + ".remove"); }
+            }
+        }
+        HorizontalLayout {
+            alignment: start;
+            Button {
+                small: true;
+                kind: "ghost";
+                text: "IPv6 target";
+                tip: "Served guests reach an IPv6 address at 192.168.137.1:port (TCP): ICS has no IPv6";
+                icon: Icons.plus;
+                has-icon: true;
+                enabled: root.editable;
+                clicked => { Bus.act("gateway.to6.add"); }
+            }
+        }
+    }
+    if root.gw.live: VerticalLayout {
+        spacing: 4px;
+        Divider { text: "NOW"; }
+        HorizontalLayout {
+            spacing: 8px;
+            min-height: 32px;
+            Rectangle {
+                width: 14px;
+                if root.gw.busy: Spinner {
+                    y: (parent.height - self.height) / 2;
+                }
+                if !root.gw.busy: StatusDot {
+                    y: (parent.height - self.height) / 2;
+                    tint: root.gw.error != "" ? Theme.amber : root.gw.up ? Theme.green : Theme.text-3;
+                }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.gw.error != "" ? root.gw.error : root.gw.state;
+                color: root.gw.error != "" ? Theme.amber : Theme.text-2;
+                font-size: Theme.fs-sm;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            IconButton {
+                icon: Icons.restart;
+                tip: "Ask the guest again";
+                size: 28px;
+                y: (parent.height - self.height) / 2;
+                enabled: !root.gw.busy;
+                clicked => { Bus.act("gateway.refresh"); }
+            }
+            Button {
+                small: true;
+                kind: root.gw.up ? "ghost" : "primary";
+                text: root.gw.up ? "Stop" : "Start";
+                icon: root.gw.up ? Icons.pause : Icons.play;
+                has-icon: true;
+                enabled: !root.gw.busy;
+                y: (parent.height - self.height) / 2;
+                clicked => { Bus.act(root.gw.up ? "gateway.stop" : "gateway.start"); }
+            }
+        }
+        for g in root.gw.guests: Text {
+            text: g;
+            font-family: Theme.mono;
+            font-size: Theme.fs-xs;
+            color: Theme.text-2;
+            x: 22px;
         }
     }
 }
@@ -711,7 +933,7 @@ export component SettingsPanel inherits Rectangle {
                         net: n;
                         index: i;
                         host: root.host;
-                        locked: !root.s.live;
+                        locked: !root.s.live || root.s.net-frozen;
                     }
                     HorizontalLayout {
                         alignment: start;
@@ -722,9 +944,35 @@ export component SettingsPanel inherits Rectangle {
                             tip: "Add a network adapter. It comes at the next start.";
                             icon: Icons.plus;
                             has-icon: true;
-                            enabled: root.s.live;
+                            enabled: root.s.live && !root.s.net-frozen;
                             clicked => { Bus.act("net.add"); }
                         }
+                    }
+                    Row {
+                        label: "Lock network";
+                        tip: "No network change while the VM runs: no other network, cable, or adapter, here or in its window. For a VM that must stay on its internal network. Changes with the VM off.";
+                        key: "lock_network";
+                        Toggle {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.s.lock-network;
+                            enabled: !root.s.locked;
+                            toggled(v) => { Bus.set("lock_network", v ? "true" : "false"); }
+                        }
+                    }
+                    Row {
+                        label: "Gateway";
+                        tip: "This VM routes an internal network out another adapter: NAT, DHCP, DNS, port forwards. The app sets it up in the guest whenever it starts.";
+                        key: "gateway";
+                        Toggle {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.s.gateway.on;
+                            enabled: root.s.live;
+                            toggled(v) => { Bus.set("gateway.on", v ? "true" : "false"); }
+                        }
+                    }
+                    if root.s.gateway.on: GatewayCard {
+                        gw: root.s.gateway;
+                        editable: root.s.live;
                     }
                 }
 
