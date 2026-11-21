@@ -4,14 +4,14 @@
 
 ```bash
 xcodebuild -downloadComponent MetalToolchain   # Xcode 26: separate download
-brew install qemu meson ninja bison pkg-config llvm llvm@15 molten-vk lld uv
+brew install qemu meson ninja bison pkg-config llvm llvm@15 molten-vk lld uv libusb
 cargo install cargo-xwin
 scripts/app.sh --install     # vroom.app, in /Applications
 scripts/build.sh [--release] # just vroom + vroom-gui, into target/debug (target/release)
 ```
 
 - Needs full Xcode (not just the command line tools) and rustup.
-- qemu: only its UEFI firmware and qemu-img. The rest builds 3D and the guest tools.
+- qemu: its UEFI firmware (used before the app's own) and qemu-img (disk repairs). libusb: copied into the app. The rest builds 3D and the guest tools.
 - Metal toolchain: ANGLE compiles Metal shaders; Xcode 26 no longer ships `metal`. Check: `xcrun metal --version`.
 - Mesa/virglrenderer code generators run on a pinned Python that uv fetches into `target/pyenv` (`scripts/pyenv.sh`), not PATH `python3`. Why: Homebrew python's `pyexpat` can be built against a newer libexpat than the `/usr/lib` one it loads; `python3 -m venv` then dies in `ensurepip`.
 - `lld` and `llvm` must be the same version: Homebrew `lld` loads Homebrew `libLLVM`. `llvm` upgraded alone → `lld-link` aborts, cargo-xwin can't link the Windows agent. Fix: `brew upgrade lld`.
@@ -21,7 +21,7 @@ scripts/build.sh [--release] # just vroom + vroom-gui, into target/debug (target
 `scripts/app.sh` → `target/dist.noindex/vroom.app`. `--install` copies it to `/Applications` (refused while VMs run from there). `--no-build`: package what `target/` has.
 
 - Spotlight skips `.noindex`: it offers only the installed app.
-- Contents: 3D (ANGLE, DXMT, virglrenderer), libusb, guest tools with Windows 3D drivers, virtio-win drivers, WinFsp, Secure Boot firmware. Another Mac needs no Homebrew (only `swtpm` for `tpm = true`). Pinned downloads: `scripts/fetch.sh` → `target/downloads/`.
+- Contents: 3D (ANGLE, DXMT, virglrenderer), libusb, guest tools with Windows 3D drivers, virtio-win drivers, WinFsp, UEFI firmware with and without Secure Boot. Another Mac needs no Homebrew (only `swtpm` for `tpm = true`). Pinned downloads: `scripts/fetch.sh` → `target/downloads/`.
 - Long builds rerun only when their inputs change.
 - Open a VM file with vroom (Open With, or drop on the Dock icon): starts it. Drop an ISO: New VM with it. Drop a `.vmwarevm`: import.
 - Logs: `~/Library/Application Support/vroom/logs/` (`vroom-gui.log`; each VM's last run: `⋯` → Show log).

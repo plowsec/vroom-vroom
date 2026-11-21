@@ -65,7 +65,7 @@ Not yet: x86_64 hosts (builds, can't run VMs).
 
 ```bash
 xcodebuild -downloadComponent MetalToolchain
-brew install qemu meson ninja bison pkg-config llvm llvm@15 molten-vk lld uv
+brew install qemu meson ninja bison pkg-config llvm llvm@15 molten-vk lld uv libusb
 cargo install cargo-xwin
 scripts/app.sh --install     # vroom.app with 3D and guest tools, in /Applications
 ```

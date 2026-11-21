@@ -28,7 +28,7 @@ UEFI (installers, Windows, most cases):
 [boot]
 type = "uefi"
 vars = "dev.state/efivars.fd"    # NVRAM, created on first boot
-# firmware = "/path/QEMU_EFI.fd"  # default: search Homebrew/distro paths
+# firmware = "/path/QEMU_EFI.fd"  # default: Homebrew/distro qemu's, else vroom.app's (Debian's AAVMF_CODE.no-secboot.fd)
 # secure_boot = true              # New VM: "Secure Boot"; vroom new --secure-boot
 ```
 
