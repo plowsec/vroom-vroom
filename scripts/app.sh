@@ -11,6 +11,7 @@
 # Usage: scripts/app.sh [--install] [--no-build] [--sign=IDENTITY]
 #   --install    also copy it to /Applications (replaces an older copy)
 #   --no-build   package what target/ has
+#   CARGO_TARGET_DIR=dir  Rust binaries built there (a VM runs from target/)
 #   --sign=ID    a keychain identity (`security find-identity -v -p codesigning`)
 #                instead of ad hoc: same signature every build, so macOS keeps
 #                camera and microphone permissions
@@ -63,7 +64,7 @@ if [ $build = 1 ]; then
   scripts/make-guest-tools.sh
   scripts/make-firmware.sh >/dev/null
 fi
-r=target/release
+r=${CARGO_TARGET_DIR:-target}/release
 for b in vroom vroom-gui; do
   [ -f "$r/$b" ] || { echo "no $r/$b: run scripts/build.sh --release" >&2; exit 1; }
 done
