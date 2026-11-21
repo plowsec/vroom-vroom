@@ -27,6 +27,7 @@ scripts/build.sh [--release] # just vroom + vroom-gui, into target/debug (target
 - Logs: `~/Library/Application Support/vroom/logs/` (`vroom-gui.log`; each VM's last run: `⋯` → Show log).
 - `Contents/MacOS/vroom`: the VMM, all commands.
 - Signed ad hoc: fine on the Mac that built it; other Macs block it until allowed in Privacy & Security. A rebuild may re-ask for camera and microphone.
+- `--sign="Apple Development: Name (TEAM)"`: your certificate instead; camera and microphone permissions survive rebuilds. Other Macs still need Developer ID + notarization.
 
 ## The app
 

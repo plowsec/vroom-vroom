@@ -8,9 +8,12 @@
 # MetalToolchain), rustup, cargo-xwin, and brew install meson ninja bison
 # pkg-config llvm llvm@15 molten-vk lld uv.
 #
-# Usage: scripts/app.sh [--install] [--no-build]
+# Usage: scripts/app.sh [--install] [--no-build] [--sign=IDENTITY]
 #   --install    also copy it to /Applications (replaces an older copy)
 #   --no-build   package what target/ has
+#   --sign=ID    a keychain identity (`security find-identity -v -p codesigning`)
+#                instead of ad hoc: same signature every build, so macOS keeps
+#                camera and microphone permissions
 #
 # Inside the bundle:
 #   Contents/MacOS/vroom-gui     the app
@@ -21,7 +24,7 @@
 #   Contents/Resources/guest-tools  the guest agent, its installers, drivers
 #   Contents/Resources/firmware     Secure Boot EDK2 (scripts/make-firmware.sh)
 #
-# Signing is ad hoc: fine on the Mac that built it. To give it to others
+# Ad hoc or Apple Development: fine on your own Macs. To give it to others
 # you need a Developer ID, the hardened runtime and notarization; see
 # docs/GUIDE.md ("The Mac app").
 set -e
@@ -31,11 +34,13 @@ cd "$(dirname "$0")/.."
 
 install=0
 build=1
+identity=-
 for a in "$@"; do
   case "$a" in
     --install) install=1 ;;
     --no-build) build=0 ;;
-    *) echo "usage: scripts/app.sh [--install] [--no-build]" >&2; exit 2 ;;
+    --sign=?*) identity=${a#--sign=} ;;
+    *) echo "usage: scripts/app.sh [--install] [--no-build] [--sign=IDENTITY]" >&2; exit 2 ;;
   esac
 done
 
@@ -95,7 +100,7 @@ cp target/firmware/copyright "$app/Contents/Resources/licenses/edk2-debian-copyr
 # Inside out: libraries, the VMM (with the hypervisor entitlement), then
 # the bundle, which signs the app's own binary and seals the rest.
 sign() {
-  out=$(codesign -f -s - "$@" 2>&1) || { echo "$out" >&2; exit 1; }
+  out=$(codesign -f -s "$identity" "$@" 2>&1) || { echo "$out" >&2; exit 1; }
 }
 sign "$app"/Contents/Frameworks/*.dylib
 sign -i org.vroom.app.vmm --entitlements scripts/entitlements.plist "$app/Contents/MacOS/vroom"
