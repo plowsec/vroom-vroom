@@ -1,7 +1,9 @@
 #!/bin/sh
-# Secure Boot firmware into target/firmware (scripts/app.sh puts it in
-# vroom.app; the VMM finds it there), from Debian's EDK2 (pinned,
-# scripts/fetch.sh aavmf):
+# UEFI firmware into target/firmware (scripts/app.sh puts it in vroom.app;
+# the VMM finds it there), from Debian's EDK2 (pinned, scripts/fetch.sh
+# aavmf):
+#   AAVMF_CODE.no-secboot.fd, AAVMF_VARS.fd  without Secure Boot, for a Mac
+#                          with no qemu (Homebrew's is used first)
 #   AAVMF_CODE.secboot.fd  ArmVirtQemu with SECURE_BOOT_ENABLE and TPM2
 #   AAVMF_VARS.ms.fd       NVRAM template: Secure Boot on, Debian's PK,
 #                          Microsoft's KEK, db (Windows PCA and UEFI CA
@@ -26,6 +28,8 @@ take() {
   mv "$out/$(basename "$1").part" "$out/$(basename "$1")"
   rm -f "$out/full.part"
 }
+take /AAVMF/AAVMF_CODE.no-secboot.fd 3145728
+take /AAVMF/AAVMF_VARS.fd 786432
 take /AAVMF/AAVMF_CODE.secboot.fd 3145728
 take /AAVMF/AAVMF_VARS.ms.fd 786432
 python3 -I scripts/enroll-keys.py "$out/AAVMF_VARS.ms.fd" \

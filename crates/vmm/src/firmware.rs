@@ -32,6 +32,9 @@ const VARS_SEARCH: &[&str] = &[
 /// Debian's names; vroom.app has them in Resources/firmware.
 const SECURE_CODE: &str = "AAVMF_CODE.secboot.fd";
 const SECURE_VARS: &str = "AAVMF_VARS.ms.fd";
+/// Without Secure Boot, when no qemu is installed (a Mac without Homebrew).
+const PLAIN_CODE: &str = "AAVMF_CODE.no-secboot.fd";
+const PLAIN_VARS: &str = "AAVMF_VARS.fd";
 
 #[derive(Debug, Clone)]
 pub(crate) struct Firmware {
@@ -46,9 +49,9 @@ fn find(list: &[&str]) -> Option<PathBuf> {
     list.iter().map(PathBuf::from).find(|p| p.is_file())
 }
 
-/// A Secure Boot file: next to the running program (vroom.app's
+/// A firmware file of ours: next to the running program (vroom.app's
 /// Resources, or a build's target/ folder), else the distro's.
-fn find_secure(name: &str) -> Option<PathBuf> {
+fn find_own(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok();
     let here = exe.as_deref().and_then(Path::parent);
     let mut dirs: Vec<PathBuf> = here
@@ -142,10 +145,10 @@ impl Firmware {
         // Code: read-only, mapped straight into the guest.
         let code_path = match &self.code {
             Some(p) => p.clone(),
-            None if self.secure_boot => find_secure(SECURE_CODE)
+            None if self.secure_boot => find_own(SECURE_CODE)
                 .ok_or_else(|| Error::Setup(format!("no Secure Boot firmware ({SECURE_CODE}): scripts/make-firmware.sh")))?,
-            None => find(CODE_SEARCH).ok_or_else(|| {
-                Error::Setup("no UEFI firmware found; install qemu (for edk2-aarch64-code.fd) or set boot.firmware".into())
+            None => find(CODE_SEARCH).or_else(|| find_own(PLAIN_CODE)).ok_or_else(|| {
+                Error::Setup(format!("no UEFI firmware ({PLAIN_CODE}): scripts/make-firmware.sh, or set boot.firmware"))
             })?,
         };
         let code = std::fs::read(&code_path).map_err(|e| Error::Setup(format!("{}: {e}", code_path.display())))?;
@@ -159,7 +162,7 @@ impl Firmware {
         // Variables: emulated CFI flash, persisted per VM. Secure Boot
         // wants Microsoft's keys: a store without them starts over.
         let template = if self.secure_boot {
-            let t = find_secure(SECURE_VARS)
+            let t = find_own(SECURE_VARS)
                 .ok_or_else(|| Error::Setup(format!("no Secure Boot NVRAM template ({SECURE_VARS}): scripts/make-firmware.sh")))?;
             if !self.resuming && std::fs::symlink_metadata(&self.vars).is_ok() && !has_platform_key(&open_vars(&self.vars)?.1) {
                 let mut bak = self.vars.clone().into_os_string();
@@ -169,7 +172,7 @@ impl Firmware {
             }
             Some(t)
         } else {
-            find(VARS_SEARCH)
+            find(VARS_SEARCH).or_else(|| find_own(PLAIN_VARS))
         };
         ensure_vars(&self.vars, template)?;
         let (file, contents) = open_vars(&self.vars)?;

@@ -23,7 +23,7 @@
 #   Contents/Frameworks/*.dylib  3D libraries, if built (see dist.sh); libusb
 #   Contents/Resources/vroom.icns
 #   Contents/Resources/guest-tools  the guest agent, its installers, drivers
-#   Contents/Resources/firmware     Secure Boot EDK2 (scripts/make-firmware.sh)
+#   Contents/Resources/firmware     EDK2, with and without Secure Boot (scripts/make-firmware.sh)
 #
 # Ad hoc or Apple Development: fine on your own Macs. To give it to others
 # you need a Developer ID, the hardened runtime and notarization; see
@@ -81,10 +81,12 @@ cp packaging/macos/vroom.icns "$app/Contents/Resources/"
 # guest's agent, puts in as a USB stick, and builds ready-made VMs with.
 [ -f target/guest-tools/vroom-tools.img ] || { echo "no guest tools: scripts/make-guest-tools.sh" >&2; exit 1; }
 cp -R target/guest-tools "$app/Contents/Resources/guest-tools"
-# Secure Boot: the VMM looks in Resources/firmware.
-[ -f target/firmware/AAVMF_CODE.secboot.fd ] || { echo "no Secure Boot firmware: scripts/make-firmware.sh" >&2; exit 1; }
+# UEFI: the VMM looks in Resources/firmware (without Secure Boot: after qemu's).
 mkdir -p "$app/Contents/Resources/firmware"
-cp target/firmware/AAVMF_CODE.secboot.fd target/firmware/AAVMF_VARS.ms.fd "$app/Contents/Resources/firmware/"
+for f in AAVMF_CODE.secboot.fd AAVMF_VARS.ms.fd AAVMF_CODE.no-secboot.fd AAVMF_VARS.fd; do
+  [ -f "target/firmware/$f" ] || { echo "no target/firmware/$f: scripts/make-firmware.sh" >&2; exit 1; }
+  cp "target/firmware/$f" "$app/Contents/Resources/firmware/"
+done
 
 # 3D: virglrenderer and what it loads from its own directory (MoltenVK,
 # DXMT, ANGLE). The GPU process looks in Contents/Frameworks.
