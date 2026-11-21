@@ -314,7 +314,7 @@ VMM checks the helper:
 
 Helper sandbox:
 
-- macOS (Seatbelt): system libraries and libusb, IOKit registry, USB device and interface user clients only. No files, network, exec, other drivers. Seatbelt can't tell USB devices apart: a compromised helper could open other USB devices a normal user may open (none held by a macOS driver: not keyboards, mice, disks).
+- macOS (Seatbelt): system libraries and libusb (vroom.app's copy, or Homebrew's), IOKit registry, USB device and interface user clients only. No files, network, exec, other drivers. Seatbelt can't tell USB devices apart: a compromised helper could open other USB devices a normal user may open (none held by a macOS driver: not keyboards, mice, disks).
 - Linux: no_new_privs + Landlock (`/dev/bus/usb`, sysfs only; not enforced on every thread = helper exits). seccomp deny-list (EPERM): exec, ptrace, modules, kexec, mount, namespaces, `bpf`, `perf_event_open`, io_uring, set*id, new sockets, keyrings, signals to other processes, plus the VMM's argument checks; x86_64: x32 syscalls killed. Can open any USB device node your user may (udev rules decide).
 
 Guest gets full control of a given device (any request, firmware updates included): pass only devices you'd plug into that machine.

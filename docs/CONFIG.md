@@ -170,7 +170,7 @@ readonly = false                 # "files" and "disk": the guest can't change it
 - `"files"`, `"disk"`: need the app (`vroom run` skips them). Share tags `vroom-usb*` reserved.
 - Taken at start, given back at stop; replug works live. Entries added while running: next start (the window's USB button connects now).
 - Devices a macOS driver holds: via vroom-netd ([GUIDE](GUIDE.md#devices-macos-uses)).
-- Needs `brew install libusb`.
+- libusb: in vroom.app; built from source, `brew install libusb`.
 
 ## `[audio]`
 

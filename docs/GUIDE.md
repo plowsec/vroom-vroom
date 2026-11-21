@@ -21,7 +21,7 @@ scripts/build.sh [--release] # just vroom + vroom-gui, into target/debug (target
 `scripts/app.sh` → `target/dist.noindex/vroom.app`. `--install` copies it to `/Applications` (refused while VMs run from there). `--no-build`: package what `target/` has.
 
 - Spotlight skips `.noindex`: it offers only the installed app.
-- Contents: 3D (ANGLE, DXMT, virglrenderer), guest tools with Windows 3D drivers, virtio-win drivers, WinFsp, Secure Boot firmware. Pinned downloads: `scripts/fetch.sh` → `target/downloads/`.
+- Contents: 3D (ANGLE, DXMT, virglrenderer), libusb, guest tools with Windows 3D drivers, virtio-win drivers, WinFsp, Secure Boot firmware. Another Mac needs no Homebrew (only `swtpm` for `tpm = true`). Pinned downloads: `scripts/fetch.sh` → `target/downloads/`.
 - Long builds rerun only when their inputs change.
 - Open a VM file with vroom (Open With, or drop on the Dock icon): starts it. Drop an ISO: New VM with it. Drop a `.vmwarevm`: import.
 - Logs: `~/Library/Application Support/vroom/logs/` (`vroom-gui.log`; each VM's last run: `⋯` → Show log).
@@ -424,7 +424,7 @@ sc stop VroomShare_host & sc start VroomShare_host
 ## USB devices
 
 ```bash
-brew install libusb
+brew install libusb      # built from source only: vroom.app ships it
 vroom usb list
 ```
 
@@ -487,7 +487,7 @@ By hand:
 sudo mkdir -p /usr/local/libexec/vroom /etc/vroom
 sudo install -o root -g wheel -m 755 target/release/vroom-netd /usr/local/libexec/vroom/
 sudo install -o root -g wheel -m 644 "$(realpath /opt/homebrew/lib/libusb-1.0.0.dylib)" \
-    /usr/local/libexec/vroom/libusb-1.0.0.dylib
+    /usr/local/libexec/vroom/libusb-1.0.0.dylib     # or vroom.app/Contents/Frameworks/libusb-1.0.0.dylib
 sudo install -o root -g wheel -m 644 packaging/netd.toml /etc/vroom/
 sudo install -o root -g wheel -m 644 packaging/org.vroom.netd.plist /Library/LaunchDaemons/
 sudo launchctl bootstrap system /Library/LaunchDaemons/org.vroom.netd.plist
