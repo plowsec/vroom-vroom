@@ -6,7 +6,7 @@
 # (.noindex: Spotlight lists only the installed copy, not every build).
 # Needs: Xcode with the Metal toolchain (xcodebuild -downloadComponent
 # MetalToolchain), rustup, cargo-xwin, and brew install meson ninja bison
-# pkg-config llvm llvm@15 molten-vk lld uv libusb.
+# pkg-config llvm llvm@15 molten-vk lld uv libusb swtpm.
 #
 # Usage: scripts/app.sh [--install] [--no-build] [--sign=IDENTITY]
 #   --install    also copy it to /Applications (replaces an older copy)
@@ -21,6 +21,7 @@
 #   Contents/MacOS/vroom         the VMM (the app starts it from here)
 #   Contents/MacOS/vroom-netd    the root helper the app installs when asked
 #   Contents/Frameworks/*.dylib  3D libraries, if built (see dist.sh); libusb
+#   Contents/Helpers/swtpm       swtpm and its libraries (scripts/bundle-swtpm.py)
 #   Contents/Resources/vroom.icns
 #   Contents/Resources/guest-tools  the guest agent, its installers, drivers
 #   Contents/Resources/firmware     EDK2, with and without Secure Boot (scripts/make-firmware.sh)
@@ -105,6 +106,10 @@ usb=$(brew --prefix libusb 2>/dev/null)
 cp "$(realpath "$usb/lib/libusb-1.0.0.dylib")" "$app/Contents/Frameworks/libusb-1.0.0.dylib"
 chmod u+w "$app/Contents/Frameworks/libusb-1.0.0.dylib"
 cp "$usb/COPYING" "$app/Contents/Resources/licenses/libusb-COPYING"
+# TPM (tpm = true): swtpm and its libraries (libtpms, OpenSSL, glib...).
+swtpm=$(brew --prefix swtpm 2>/dev/null)/bin/swtpm
+[ -x "$swtpm" ] || { echo "no swtpm: brew install swtpm" >&2; exit 1; }
+python3 -I scripts/bundle-swtpm.py "$(realpath "$swtpm")" "$app/Contents/Helpers/swtpm" "$app/Contents/Resources/licenses" >/dev/null
 cp target/firmware/copyright "$app/Contents/Resources/licenses/edk2-debian-copyright"
 
 # Some sources are read-only (virtio-win). Writable for the owner, or
@@ -119,6 +124,8 @@ sign() {
 sign "$app"/Contents/Frameworks/*.dylib
 sign -i org.vroom.app.vmm --entitlements scripts/entitlements.plist "$app/Contents/MacOS/vroom"
 sign -i org.vroom.app.netd "$app/Contents/MacOS/vroom-netd"
+sign "$app"/Contents/Helpers/swtpm/lib/*.dylib
+sign -i org.vroom.app.swtpm "$app/Contents/Helpers/swtpm/bin/swtpm"
 sign "$app"
 codesign --verify --strict "$app"
 echo "built: $app ($ver)"

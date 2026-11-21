@@ -18,7 +18,8 @@ import subprocess
 import sys
 
 SYSTEM = ("/usr/lib/", "/System/")
-LICENSE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE)", re.I)
+# LICENSE, COPYING..., or an SPDX-named text (glib: LGPL-2.1-or-later.txt).
+LICENSE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|(L?GPL|MIT|BSD|Apache)-[\w.+-]*\.txt$)", re.I)
 
 
 def refs(path):

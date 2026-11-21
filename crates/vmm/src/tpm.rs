@@ -46,11 +46,25 @@ impl std::fmt::Debug for Swtpm {
     }
 }
 
+/// `VROOM_SWTPM`, vroom.app's own (`Contents/Helpers/swtpm`, from
+/// scripts/bundle-swtpm.py), else Homebrew's or the distro's.
 fn find_swtpm() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("VROOM_SWTPM") {
         return Some(p.into());
     }
-    ["/opt/homebrew/bin/swtpm", "/usr/local/bin/swtpm", "/usr/bin/swtpm"].iter().map(PathBuf::from).find(|p| p.is_file())
+    let own = std::env::current_exe().ok().and_then(|e| bundled_swtpm(&e));
+    own.or_else(|| ["/opt/homebrew/bin/swtpm", "/usr/local/bin/swtpm", "/usr/bin/swtpm"].iter().map(PathBuf::from).find(|p| p.is_file()))
+}
+
+/// `X.app/Contents/Helpers/swtpm/bin/swtpm` for `exe` in `X.app/Contents/MacOS`.
+fn bundled_swtpm(exe: &Path) -> Option<PathBuf> {
+    let exe = exe.canonicalize().ok()?;
+    let dir = exe.parent()?;
+    let contents = dir.parent()?;
+    let app = contents.parent()?;
+    let bundle = dir.file_name()? == "MacOS" && contents.file_name()? == "Contents" && app.extension().is_some_and(|e| e == "app");
+    let swtpm = contents.join("Helpers/swtpm/bin/swtpm");
+    (bundle && swtpm.is_file()).then_some(swtpm)
 }
 
 fn err(what: &str) -> impl Fn(std::io::Error) -> Error + '_ {
@@ -152,7 +166,7 @@ impl Swtpm {
     /// resuming a suspended VM. `sandbox`: the VM's setting (Linux: off,
     /// swtpm runs unconfined, so a kernel without Landlock still works).
     pub fn start(dir: &Path, fresh: bool, sandbox: bool) -> Result<Swtpm> {
-        let exe = find_swtpm().ok_or_else(|| Error::Setup("tpm = true needs swtpm (brew install swtpm)".into()))?;
+        let exe = find_swtpm().ok_or_else(|| Error::Setup("tpm = true needs swtpm (in vroom.app; built from source: brew install swtpm)".into()))?;
         clean_dir(dir)?;
         // swtpm < 0.8 has no "terminate" (exit when the control channel
         // closes); then only our kill on drop stops it.
@@ -360,6 +374,21 @@ impl Drop for Swtpm {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn swtpm_from_our_own_bundle() {
+        let t = tempfile::tempdir().unwrap();
+        let c = t.path().join("vroom.app/Contents");
+        std::fs::create_dir_all(c.join("MacOS")).unwrap();
+        std::fs::write(c.join("MacOS/vroom"), b"").unwrap();
+        assert_eq!(bundled_swtpm(&c.join("MacOS/vroom")), None, "not shipped");
+        std::fs::create_dir_all(c.join("Helpers/swtpm/bin")).unwrap();
+        std::fs::write(c.join("Helpers/swtpm/bin/swtpm"), b"").unwrap();
+        assert_eq!(bundled_swtpm(&c.join("MacOS/vroom")), Some(c.join("Helpers/swtpm/bin/swtpm").canonicalize().unwrap()));
+        std::fs::create_dir_all(t.path().join("bin")).unwrap();
+        std::fs::write(t.path().join("bin/vroom"), b"").unwrap();
+        assert_eq!(bundled_swtpm(&t.path().join("bin/vroom")), None, "not a bundle");
+    }
     use super::*;
 
     /// With the sandbox off, nothing of the sandbox is set up for swtpm
