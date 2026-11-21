@@ -126,8 +126,8 @@ pub fn state_now() -> Helper {
     h
 }
 
-/// What gets installed: vroom-netd from next to the app, libusb from
-/// Homebrew (the real file, not its link).
+/// What gets installed: vroom-netd from next to the app, libusb from the
+/// app (vroom.app ships it) or Homebrew (the real file, not its link).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sources {
     pub netd: PathBuf,
@@ -140,9 +140,11 @@ pub fn sources() -> Result<Sources, String> {
     if !netd.is_file() {
         return Err(format!("{} is missing (scripts/build.sh builds it)", netd.display()));
     }
-    let libusb = ["/opt/homebrew/lib/libusb-1.0.0.dylib", "/usr/local/lib/libusb-1.0.0.dylib"]
-        .iter()
-        .find_map(|p| std::fs::canonicalize(p).ok().filter(|p| p.is_file()));
+    let libusb = vroom_usb::bundled_libusb(&exe).or_else(|| {
+        ["/opt/homebrew/lib/libusb-1.0.0.dylib", "/usr/local/lib/libusb-1.0.0.dylib"]
+            .iter()
+            .find_map(|p| std::fs::canonicalize(p).ok().filter(|p| p.is_file()))
+    });
     Ok(Sources { netd, libusb })
 }
 

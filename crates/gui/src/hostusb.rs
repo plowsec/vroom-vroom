@@ -79,7 +79,7 @@ pub fn spawn_local(d: &UsbDev) -> Result<(Child, UnixStream), String> {
 fn command(exe: &Path) -> Result<Command, String> {
     #[cfg(target_os = "macos")]
     {
-        let prof = vroom_sandbox::usb_profile(exe).map_err(|e| e.to_string())?;
+        let prof = vroom_sandbox::usb_profile(exe, vroom_usb::bundled_libusb(exe).as_deref()).map_err(|e| e.to_string())?;
         let mut c = Command::new("/usr/bin/sandbox-exec");
         c.arg("-p").arg(prof).arg(exe);
         Ok(c)

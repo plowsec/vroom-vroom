@@ -155,6 +155,9 @@ fn candidates() -> Vec<String> {
         return vec![p.clone()];
     }
     let mut v: Vec<String> = std::env::var("VROOM_LIBUSB").into_iter().collect();
+    if let Some(l) = std::env::current_exe().ok().and_then(|e| crate::bundled_libusb(&e)) {
+        v.push(l.to_string_lossy().into_owned());
+    }
     if cfg!(target_os = "macos") {
         v.extend(["/opt/homebrew/lib/libusb-1.0.0.dylib", "/usr/local/lib/libusb-1.0.0.dylib"].map(String::from));
     } else {

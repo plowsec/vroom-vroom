@@ -317,16 +317,23 @@ pub fn video_profile(exe: &Path, encode: bool) -> Result<String> {
     ))
 }
 
-/// Profile for the USB helper: libusb (from Homebrew or /usr/local), the
-/// IOKit registry, and the USB device and interface user clients. No
-/// files beyond the system and libusb, no network, no exec, no other
-/// IOKit drivers. Which device it opens is up to the helper (the one its
-/// command line names); the sandbox can't tell USB devices apart.
-pub fn usb_profile(exe: &Path) -> Result<String> {
+/// Profile for the USB helper: libusb (vroom.app's `bundled` copy, from
+/// Homebrew or /usr/local), the IOKit registry, and the USB device and
+/// interface user clients. No files beyond the system and libusb, no
+/// network, no exec, no other IOKit drivers. Which device it opens is up
+/// to the helper (the one its command line names); the sandbox can't tell
+/// USB devices apart.
+pub fn usb_profile(exe: &Path, bundled: Option<&Path>) -> Result<String> {
+    let own = match bundled {
+        Some(l) => format!("(literal {}) ", q(l)?),
+        None => String::new(),
+    };
     usb_profile_with(
         exe,
-        r#"(subpath "/opt/homebrew/lib") (subpath "/opt/homebrew/Cellar/libusb") (subpath "/opt/homebrew/opt/libusb")
-  (subpath "/usr/local/lib") (subpath "/usr/local/Cellar/libusb") (subpath "/usr/local/opt/libusb")"#,
+        &format!(
+            r#"{own}(subpath "/opt/homebrew/lib") (subpath "/opt/homebrew/Cellar/libusb") (subpath "/opt/homebrew/opt/libusb")
+  (subpath "/usr/local/lib") (subpath "/usr/local/Cellar/libusb") (subpath "/usr/local/opt/libusb")"#
+        ),
     )
 }
 
@@ -456,6 +463,16 @@ pub fn apply(p: &Policy) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_helper_reads_the_bundled_libusb() {
+        let lib = Path::new("/Applications/vroom.app/Contents/Frameworks/libusb-1.0.0.dylib");
+        let p = usb_profile(Path::new("/Applications/vroom.app/Contents/MacOS/vroom"), Some(lib)).unwrap();
+        assert!(p.contains(r#"(literal "/Applications/vroom.app/Contents/Frameworks/libusb-1.0.0.dylib")"#), "{p}");
+        assert!(p.contains("/opt/homebrew/opt/libusb"));
+        let p = usb_profile(Path::new("/usr/local/bin/vroom"), None).unwrap();
+        assert!(!p.contains("Frameworks"), "{p}");
+    }
 
     #[test]
     fn swtpm_reads_only_its_own_install() {

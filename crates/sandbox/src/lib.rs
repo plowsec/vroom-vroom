@@ -130,10 +130,11 @@ pub fn video_profile(exe: &std::path::Path, encode: bool) -> Result<String> {
     macos::video_profile(exe, encode)
 }
 
-/// Seatbelt profile for the USB passthrough helper (macOS).
+/// Seatbelt profile for the USB passthrough helper (macOS); `bundled`:
+/// vroom.app's own libusb.
 #[cfg(target_os = "macos")]
-pub fn usb_profile(exe: &std::path::Path) -> Result<String> {
-    macos::usb_profile(exe)
+pub fn usb_profile(exe: &std::path::Path, bundled: Option<&std::path::Path>) -> Result<String> {
+    macos::usb_profile(exe, bundled)
 }
 
 /// The same for the helper vroom-netd starts as root: libusb only from

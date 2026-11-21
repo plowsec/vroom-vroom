@@ -116,7 +116,8 @@ fn via_netd(vm: &str, dev: &Usb) -> std::result::Result<UnixStream, String> {
 fn command(exe: &Path) -> Result<Command> {
     #[cfg(target_os = "macos")]
     {
-        let prof = vroom_sandbox::usb_profile(exe).map_err(|e| Error::Setup(format!("usb sandbox: {e}")))?;
+        let prof = vroom_sandbox::usb_profile(exe, vroom_usb::bundled_libusb(exe).as_deref())
+            .map_err(|e| Error::Setup(format!("usb sandbox: {e}")))?;
         let mut c = Command::new("/usr/bin/sandbox-exec");
         c.arg("-p").arg(prof).arg(exe);
         Ok(c)

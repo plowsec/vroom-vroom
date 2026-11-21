@@ -6,7 +6,7 @@
 # (.noindex: Spotlight lists only the installed copy, not every build).
 # Needs: Xcode with the Metal toolchain (xcodebuild -downloadComponent
 # MetalToolchain), rustup, cargo-xwin, and brew install meson ninja bison
-# pkg-config llvm llvm@15 molten-vk lld uv.
+# pkg-config llvm llvm@15 molten-vk lld uv libusb.
 #
 # Usage: scripts/app.sh [--install] [--no-build] [--sign=IDENTITY]
 #   --install    also copy it to /Applications (replaces an older copy)
@@ -19,7 +19,7 @@
 #   Contents/MacOS/vroom-gui     the app
 #   Contents/MacOS/vroom         the VMM (the app starts it from here)
 #   Contents/MacOS/vroom-netd    the root helper the app installs when asked
-#   Contents/Frameworks/*.dylib  3D libraries, if built (see dist.sh)
+#   Contents/Frameworks/*.dylib  3D libraries, if built (see dist.sh); libusb
 #   Contents/Resources/vroom.icns
 #   Contents/Resources/guest-tools  the guest agent, its installers, drivers
 #   Contents/Resources/firmware     Secure Boot EDK2 (scripts/make-firmware.sh)
@@ -95,6 +95,13 @@ for f in target/virglrenderer/lib/libvirglrenderer.1.dylib "$(brew --prefix molt
   chmod u+w "$app/Contents/Frameworks/$(basename "$f")"
 done
 cp target/dxmt-build/src/COPYING.LIB "$app/Contents/Resources/licenses/dxmt-COPYING.LIB"
+# USB passthrough: libusb (system frameworks only), so the Mac running the
+# app needs no Homebrew. vroom-netd's setup copies it too.
+usb=$(brew --prefix libusb 2>/dev/null)
+[ -f "$usb/lib/libusb-1.0.0.dylib" ] || { echo "no libusb: brew install libusb" >&2; exit 1; }
+cp "$(realpath "$usb/lib/libusb-1.0.0.dylib")" "$app/Contents/Frameworks/libusb-1.0.0.dylib"
+chmod u+w "$app/Contents/Frameworks/libusb-1.0.0.dylib"
+cp "$usb/COPYING" "$app/Contents/Resources/licenses/libusb-COPYING"
 cp target/firmware/copyright "$app/Contents/Resources/licenses/edk2-debian-copyright"
 
 # Inside out: libraries, the VMM (with the hypervisor entitlement), then
