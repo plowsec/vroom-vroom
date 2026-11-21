@@ -77,15 +77,19 @@ down() {
       $t -t "$1" -X "$2" 2>/dev/null || true
     done
   done
+  # In a subshell: the old WAN, LAN, ADDR... mustn't replace those of an
+  # `up` that calls this first (a changed way out stayed the old one).
   if [ -f "$state" ]; then
-    . "$state"
-    ip addr del "$ADDR" dev "$LAN" 2>/dev/null || true
-    sysctl -qw net.ipv4.ip_forward="${FORWARD:-0}"
-    if [ "${ADDR6:-off}" != off ]; then
-      ip -6 addr del "$ADDR6" dev "$LAN" 2>/dev/null || true
-      echo "$FORWARD6" >"$c6/all/forwarding"
-      [ -z "${ACCEPT_RA:-}" ] || [ ! -f "$c6/$WAN/accept_ra" ] || echo "$ACCEPT_RA" >"$c6/$WAN/accept_ra"
-    fi
+    (
+      . "$state"
+      ip addr del "$ADDR" dev "$LAN" 2>/dev/null || true
+      sysctl -qw net.ipv4.ip_forward="${FORWARD:-0}"
+      if [ "${ADDR6:-off}" != off ]; then
+        ip -6 addr del "$ADDR6" dev "$LAN" 2>/dev/null || true
+        echo "$FORWARD6" >"$c6/all/forwarding"
+        [ -z "${ACCEPT_RA:-}" ] || [ ! -f "$c6/$WAN/accept_ra" ] || echo "$ACCEPT_RA" >"$c6/$WAN/accept_ra"
+      fi
+    )
     rm -f "$state"
   fi
 }
