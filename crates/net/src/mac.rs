@@ -6,7 +6,8 @@
 //! goes from NAT to bridged while the guest runs (or resumes on another
 //! mode), the two differ. [`MacXlate`] sits between them and rewrites the
 //! MAC wherever the LAN needs to see the port's one: the Ethernet header,
-//! ARP, the DHCP client hardware address and client identifier, and IPv6 neighbor discovery's
+//! ARP, the DHCP client hardware address (and the client identifier
+//! replies carry back), and IPv6 neighbor discovery's
 //! link-layer address options (checksums fixed up). Everything else passes
 //! as it is. Frames are guest input: every offset is checked.
 
@@ -184,10 +185,13 @@ fn arp(f: &mut [u8], from: Mac, to: Mac, dir: Dir) {
     swap_at(f, at, from, to);
 }
 
-/// DHCP's client hardware address (BOOTP `chaddr`) and a MAC client
-/// identifier (option 61, type 1), in IPv4 UDP between ports 68 and 67.
-/// Servers echo option 61 (RFC 6842), some make it from `chaddr`;
-/// NetworkManager drops an offer whose client identifier isn't its own.
+/// DHCP's client hardware address (BOOTP `chaddr`), in IPv4 UDP between
+/// ports 68 and 67. A reply for us (its `chaddr` ours) also gets a MAC
+/// client identifier (option 61, type 1) set to the guest's: servers
+/// echo it (RFC 6842) or make it from `chaddr`, which on a Mac's Wi-Fi is
+/// the Wi-Fi's own MAC (macOS NATs MACs there), and NetworkManager drops
+/// an offer whose identifier isn't its own. Going out it stays the
+/// guest's: the server leases by it, and the port's MAC can change.
 fn dhcp(f: &mut [u8], from: Mac, to: Mac, dir: Dir) {
     let ip = ETH_HLEN;
     let Some(&vihl) = f.get(ip) else { return };
@@ -211,11 +215,12 @@ fn dhcp(f: &mut [u8], from: Mac, to: Mac, dir: Dir) {
     if f.get(bootp + 1..bootp + 3) != Some(&[1, 6][..]) {
         return;
     }
-    if swap_at(f, bootp + 28, from, to) {
-        fix_sum(f, udp + 6, from, to, true, false);
+    if !swap_at(f, bootp + 28, from, to) {
+        return;
     }
+    fix_sum(f, udp + 6, from, to, true, false);
     // Options after the magic cookie: code, length, data; 0 pads, 255 ends.
-    if f.get(bootp + 236..bootp + 240) != Some(&[99, 130, 83, 99][..]) {
+    if dir == Dir::Out || f.get(bootp + 236..bootp + 240) != Some(&[99, 130, 83, 99][..]) {
         return;
     }
     let mut o = bootp + 240;
@@ -226,8 +231,11 @@ fn dhcp(f: &mut [u8], from: Mac, to: Mac, dir: Dir) {
             255 => break,
             _ => {
                 let Some(&len) = f.get(o + 1) else { break };
-                if code == 61 && len == 7 && f.get(o + 2) == Some(&1) && swap_at(f, o + 3, from, to) {
-                    fix_sum(f, udp + 6, from, to, true, (o + 3 - udp) % 2 == 1);
+                if code == 61 && len == 7 && f.get(o + 2) == Some(&1) {
+                    if let Some(old) = f.get(o + 3..o + 9).and_then(|m| Mac::try_from(m).ok()) {
+                        f[o + 3..o + 9].copy_from_slice(&to);
+                        fix_sum(f, udp + 6, old, to, true, (o + 3 - udp) % 2 == 1);
+                    }
                 }
                 o += 2 + len as usize;
             }
@@ -322,34 +330,39 @@ mod tests {
     }
 
     #[test]
-    fn dhcp_client_identifier_both_ways() {
+    fn dhcp_reply_client_identifier_is_the_guests() {
         let id = |m: Mac| [&[61u8, 7, 1][..], &m].concat();
+        let wifi: Mac = [0xee, 0x5e, 0xcd, 0xf3, 0x5e, 0x6b];
         // Even and odd offsets (a pad first), after another option.
-        for lead in [&[53u8, 1, 1][..], &[53, 1, 1, 0][..]] {
-            let mut f = dhcp_with([0xff; 6], G, G, (68, 67), &[lead, &id(G), &[255]].concat());
+        for lead in [&[53u8, 1, 2][..], &[53, 1, 2, 0][..]] {
             let at = 14 + 20 + 8 + 240 + lead.len() + 3;
+            // Out: the guest's own identifier, as the server leases by it.
+            let mut f = dhcp_with([0xff; 6], G, G, (68, 67), &[lead, &id(G), &[255]].concat());
             rewrite(&mut f, G, P, Dir::Out);
-            assert_eq!(&f[at..at + 6], &P);
-            assert!(udp_ok(&f), "checksum fixed, lead {lead:?}");
-            // The server echoes what it got (or builds it from chaddr).
-            let mut r = dhcp_with(P, OTHER, P, (67, 68), &[lead, &id(P), &[255]].concat());
-            rewrite(&mut r, P, G, Dir::In);
-            assert_eq!(&r[at..at + 6], &G);
-            assert!(udp_ok(&r), "lead {lead:?}");
+            assert_eq!(&f[at..at + 6], &G);
+            assert!(udp_ok(&f));
+            // In: the Wi-Fi's MAC (macOS MAC NAT), the port's, an echo.
+            for said in [wifi, P, G] {
+                let mut r = dhcp_with(P, OTHER, P, (67, 68), &[lead, &id(said), &[255]].concat());
+                rewrite(&mut r, P, G, Dir::In);
+                assert_eq!(&r[at..at + 6], &G);
+                assert!(udp_ok(&r), "checksum fixed, lead {lead:?}");
+            }
         }
-        // A DUID (type 255) or another MAC: left alone.
+        // Not for us (another chaddr), or a DUID (type 255): left alone.
+        let mut r = dhcp_with(OTHER, OTHER, wifi, (67, 68), &[&id(wifi)[..], &[255]].concat());
+        rewrite(&mut r, P, G, Dir::In);
+        assert_eq!(&r[14 + 20 + 8 + 243..][..6], &wifi);
         let duid = [61u8, 7, 255, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
-        let mut f = dhcp_with([0xff; 6], G, G, (68, 67), &[&duid[..], &id(OTHER), &[255]].concat());
-        rewrite(&mut f, G, P, Dir::Out);
-        let o = 14 + 20 + 8 + 240;
-        assert_eq!(&f[o..o + 9], &duid);
-        assert_eq!(&f[o + 12..o + 18], &OTHER);
-        assert!(udp_ok(&f));
+        let mut r = dhcp_with(P, OTHER, P, (67, 68), &[&duid[..], &[255]].concat());
+        rewrite(&mut r, P, G, Dir::In);
+        assert_eq!(&r[14 + 20 + 8 + 240..][..9], &duid);
+        assert!(udp_ok(&r));
         // Options running off the end, or no end: no panic.
         for n in 0..12 {
-            let mut f = dhcp_with([0xff; 6], G, G, (68, 67), &[&id(G)[..], &[255]].concat());
-            f.truncate(14 + 20 + 8 + 240 + n);
-            rewrite(&mut f, G, P, Dir::Out);
+            let mut r = dhcp_with(P, OTHER, P, (67, 68), &[&id(wifi)[..], &[255]].concat());
+            r.truncate(14 + 20 + 8 + 240 + n);
+            rewrite(&mut r, P, G, Dir::In);
         }
     }
 
