@@ -6,7 +6,7 @@
 //! goes from NAT to bridged while the guest runs (or resumes on another
 //! mode), the two differ. [`MacXlate`] sits between them and rewrites the
 //! MAC wherever the LAN needs to see the port's one: the Ethernet header,
-//! ARP, the DHCP client hardware address, and IPv6 neighbor discovery's
+//! ARP, the DHCP client hardware address and client identifier, and IPv6 neighbor discovery's
 //! link-layer address options (checksums fixed up). Everything else passes
 //! as it is. Frames are guest input: every offset is checked.
 
@@ -122,9 +122,19 @@ fn swap_at(f: &mut [u8], at: usize, from: Mac, to: Mac) -> bool {
     }
 }
 
-/// RFC 1624: the checksum at `sum` after a 16-bit aligned field changed
-/// from `old` to `new` (both 6 bytes here).
-fn fix_sum(f: &mut [u8], sum: usize, old: Mac, new: Mac, udp: bool) {
+/// The 16-bit words a MAC adds to a checksum: from an even offset of the
+/// summed data, or an odd one (DHCP options: first byte low, last high).
+fn words(m: Mac, odd: bool) -> [u16; 4] {
+    if odd {
+        [m[0] as u16, u16::from_be_bytes([m[1], m[2]]), u16::from_be_bytes([m[3], m[4]]), (m[5] as u16) << 8]
+    } else {
+        [u16::from_be_bytes([m[0], m[1]]), u16::from_be_bytes([m[2], m[3]]), u16::from_be_bytes([m[4], m[5]]), 0]
+    }
+}
+
+/// RFC 1624: the checksum at `sum` after a 6-byte field changed from `old`
+/// to `new`; `odd`: the field starts at an odd offset of the summed data.
+fn fix_sum(f: &mut [u8], sum: usize, old: Mac, new: Mac, udp: bool, odd: bool) {
     let Some(b) = f.get(sum..sum + 2) else { return };
     let hc = u16::from_be_bytes([b[0], b[1]]);
     if udp && hc == 0 {
@@ -132,9 +142,8 @@ fn fix_sum(f: &mut [u8], sum: usize, old: Mac, new: Mac, udp: bool) {
         return;
     }
     let mut s = (!hc) as u32;
-    for i in (0..6).step_by(2) {
-        s += (!u16::from_be_bytes([old[i], old[i + 1]])) as u32;
-        s += u16::from_be_bytes([new[i], new[i + 1]]) as u32;
+    for (o, n) in words(old, odd).into_iter().zip(words(new, odd)) {
+        s += (!o) as u32 + n as u32;
     }
     while s >> 16 != 0 {
         s = (s & 0xffff) + (s >> 16);
@@ -175,8 +184,10 @@ fn arp(f: &mut [u8], from: Mac, to: Mac, dir: Dir) {
     swap_at(f, at, from, to);
 }
 
-/// DHCP's client hardware address (BOOTP `chaddr`), in IPv4 UDP between
-/// ports 68 and 67.
+/// DHCP's client hardware address (BOOTP `chaddr`) and a MAC client
+/// identifier (option 61, type 1), in IPv4 UDP between ports 68 and 67.
+/// Servers echo option 61 (RFC 6842), some make it from `chaddr`;
+/// NetworkManager drops an offer whose client identifier isn't its own.
 fn dhcp(f: &mut [u8], from: Mac, to: Mac, dir: Dir) {
     let ip = ETH_HLEN;
     let Some(&vihl) = f.get(ip) else { return };
@@ -201,7 +212,26 @@ fn dhcp(f: &mut [u8], from: Mac, to: Mac, dir: Dir) {
         return;
     }
     if swap_at(f, bootp + 28, from, to) {
-        fix_sum(f, udp + 6, from, to, true);
+        fix_sum(f, udp + 6, from, to, true, false);
+    }
+    // Options after the magic cookie: code, length, data; 0 pads, 255 ends.
+    if f.get(bootp + 236..bootp + 240) != Some(&[99, 130, 83, 99][..]) {
+        return;
+    }
+    let mut o = bootp + 240;
+    for _ in 0..64 {
+        let Some(&code) = f.get(o) else { break };
+        match code {
+            0 => o += 1,
+            255 => break,
+            _ => {
+                let Some(&len) = f.get(o + 1) else { break };
+                if code == 61 && len == 7 && f.get(o + 2) == Some(&1) && swap_at(f, o + 3, from, to) {
+                    fix_sum(f, udp + 6, from, to, true, (o + 3 - udp) % 2 == 1);
+                }
+                o += 2 + len as usize;
+            }
+        }
     }
 }
 
@@ -231,7 +261,7 @@ fn ndp(f: &mut [u8], from: Mac, to: Mac) {
             break;
         }
         if (t == 1 || t == 2) && len == 1 && swap_at(f, o + 2, from, to) {
-            fix_sum(f, icmp + 2, from, to, false);
+            fix_sum(f, icmp + 2, from, to, false, false);
         }
         o += len as usize * 8;
     }
@@ -258,12 +288,17 @@ mod tests {
     }
 
     fn dhcp_frame(dst: Mac, src: Mac, chaddr: Mac, ports: (u16, u16)) -> Vec<u8> {
+        dhcp_with(dst, src, chaddr, ports, &[])
+    }
+
+    fn dhcp_with(dst: Mac, src: Mac, chaddr: Mac, ports: (u16, u16), opts: &[u8]) -> Vec<u8> {
         let mut d = vec![0u8; 240];
         d[0] = 1;
         d[1] = 1;
         d[2] = 6;
         d[28..34].copy_from_slice(&chaddr);
         d[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        d.extend_from_slice(opts);
         build_udp(dst, src, (Ipv4Addr::UNSPECIFIED, ports.0), (Ipv4Addr::BROADCAST, ports.1), &d)
     }
 
@@ -284,6 +319,38 @@ mod tests {
         let mut o = dhcp_frame([0xff; 6], G, G, (5353, 5353));
         rewrite(&mut o, G, P, Dir::Out);
         assert_eq!(&o[14 + 20 + 8 + 28..][..6], &G);
+    }
+
+    #[test]
+    fn dhcp_client_identifier_both_ways() {
+        let id = |m: Mac| [&[61u8, 7, 1][..], &m].concat();
+        // Even and odd offsets (a pad first), after another option.
+        for lead in [&[53u8, 1, 1][..], &[53, 1, 1, 0][..]] {
+            let mut f = dhcp_with([0xff; 6], G, G, (68, 67), &[lead, &id(G), &[255]].concat());
+            let at = 14 + 20 + 8 + 240 + lead.len() + 3;
+            rewrite(&mut f, G, P, Dir::Out);
+            assert_eq!(&f[at..at + 6], &P);
+            assert!(udp_ok(&f), "checksum fixed, lead {lead:?}");
+            // The server echoes what it got (or builds it from chaddr).
+            let mut r = dhcp_with(P, OTHER, P, (67, 68), &[lead, &id(P), &[255]].concat());
+            rewrite(&mut r, P, G, Dir::In);
+            assert_eq!(&r[at..at + 6], &G);
+            assert!(udp_ok(&r), "lead {lead:?}");
+        }
+        // A DUID (type 255) or another MAC: left alone.
+        let duid = [61u8, 7, 255, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mut f = dhcp_with([0xff; 6], G, G, (68, 67), &[&duid[..], &id(OTHER), &[255]].concat());
+        rewrite(&mut f, G, P, Dir::Out);
+        let o = 14 + 20 + 8 + 240;
+        assert_eq!(&f[o..o + 9], &duid);
+        assert_eq!(&f[o + 12..o + 18], &OTHER);
+        assert!(udp_ok(&f));
+        // Options running off the end, or no end: no panic.
+        for n in 0..12 {
+            let mut f = dhcp_with([0xff; 6], G, G, (68, 67), &[&id(G)[..], &[255]].concat());
+            f.truncate(14 + 20 + 8 + 240 + n);
+            rewrite(&mut f, G, P, Dir::Out);
+        }
     }
 
     #[test]
