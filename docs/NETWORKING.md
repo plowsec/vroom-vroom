@@ -46,6 +46,7 @@ Bar's network button or settings page; both write the VM file.
 | new MAC, new port forwards | next start |
 
 - vmnet passes only the MAC it picked: the VMM rewrites MACs both ways (Ethernet, ARP, DHCP, IPv6 ND). Guest keeps the VM file's MAC, at start too.
+- DHCP replies: a MAC client ID (option 61) is set to the guest's. Mac Wi-Fi NATs MACs, the router answers with the Wi-Fi's; NetworkManager drops such offers (bridged got IPv6 only).
 - NAT live: only if the VM started with a NAT adapter (sandbox allows outbound sockets only then).
 - `lock_network = true`: none of this while it runs (menu greyed, control socket refuses).
 - Port forwards need listening sockets the sandbox can't open: an adapter keeps its start-time NAT and forwards while on another network, gets them back on return.
@@ -57,7 +58,7 @@ Bar's network button or settings page; both write the VM file.
 
 Via `vroom-netd` (root): vmnet on macOS, tap + bridge on Linux. App sets it up; by hand: [GUIDE.md](GUIDE.md#the-root-helper-vroom-netd).
 
-- Bridged tested on Mac Wi-Fi (`en0`): LAN address, internet, Mac ↔ guest.
+- Bridged tested on Mac Wi-Fi (`en0`): LAN address (networkd and NetworkManager guests), internet, Mac ↔ guest.
 - netd: locally administered unicast MACs (`x2:`, `x6:`, `xA:`, `xE:`; default `02:...` is one); other source MACs refused, unless the interface is in `bridge_any_mac` (below); 64 connections, 32 ports per user.
 
 ### MAC cloning (`bridge_any_mac`)
