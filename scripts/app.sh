@@ -105,6 +105,10 @@ chmod u+w "$app/Contents/Frameworks/libusb-1.0.0.dylib"
 cp "$usb/COPYING" "$app/Contents/Resources/licenses/libusb-COPYING"
 cp target/firmware/copyright "$app/Contents/Resources/licenses/edk2-debian-copyright"
 
+# Some sources are read-only (virtio-win). Writable for the owner, or
+# xattr -dr com.apple.quarantine fails on them after a copy.
+chmod -R u+w "$app"
+
 # Inside out: libraries, the VMM (with the hypervisor entitlement), then
 # the bundle, which signs the app's own binary and seals the rest.
 sign() {
