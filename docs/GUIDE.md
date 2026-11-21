@@ -4,14 +4,14 @@
 
 ```bash
 xcodebuild -downloadComponent MetalToolchain   # Xcode 26: separate download
-brew install qemu meson ninja bison pkg-config llvm llvm@15 molten-vk lld uv libusb
+brew install qemu meson ninja bison pkg-config llvm llvm@15 molten-vk lld uv libusb swtpm
 cargo install cargo-xwin
 scripts/app.sh --install     # vroom.app, in /Applications
 scripts/build.sh [--release] # just vroom + vroom-gui, into target/debug (target/release)
 ```
 
 - Needs full Xcode (not just the command line tools) and rustup.
-- qemu: its UEFI firmware (used before the app's own) and qemu-img (disk repairs). libusb: copied into the app. The rest builds 3D and the guest tools.
+- qemu: its UEFI firmware (used before the app's own) and qemu-img (disk repairs). libusb, swtpm: copied into the app. The rest builds 3D and the guest tools.
 - Metal toolchain: ANGLE compiles Metal shaders; Xcode 26 no longer ships `metal`. Check: `xcrun metal --version`.
 - Mesa/virglrenderer code generators run on a pinned Python that uv fetches into `target/pyenv` (`scripts/pyenv.sh`), not PATH `python3`. Why: Homebrew python's `pyexpat` can be built against a newer libexpat than the `/usr/lib` one it loads; `python3 -m venv` then dies in `ensurepip`.
 - `lld` and `llvm` must be the same version: Homebrew `lld` loads Homebrew `libLLVM`. `llvm` upgraded alone → `lld-link` aborts, cargo-xwin can't link the Windows agent. Fix: `brew upgrade lld`.
@@ -21,7 +21,7 @@ scripts/build.sh [--release] # just vroom + vroom-gui, into target/debug (target
 `scripts/app.sh` → `target/dist.noindex/vroom.app`. `--install` copies it to `/Applications` (refused while VMs run from there). `--no-build`: package what `target/` has.
 
 - Spotlight skips `.noindex`: it offers only the installed app.
-- Contents: 3D (ANGLE, DXMT, virglrenderer), libusb, guest tools with Windows 3D drivers, virtio-win drivers, WinFsp, UEFI firmware with and without Secure Boot. Another Mac needs no Homebrew (only `swtpm` for `tpm = true`). Pinned downloads: `scripts/fetch.sh` → `target/downloads/`.
+- Contents: 3D (ANGLE, DXMT, virglrenderer), libusb, swtpm, guest tools with Windows 3D drivers, virtio-win drivers, WinFsp, UEFI firmware with and without Secure Boot. Another Mac needs no Homebrew. Pinned downloads: `scripts/fetch.sh` → `target/downloads/`.
 - Long builds rerun only when their inputs change.
 - Open a VM file with vroom (Open With, or drop on the Dock icon): starts it. Drop an ISO: New VM with it. Drop a `.vmwarevm`: import.
 - Logs: `~/Library/Application Support/vroom/logs/` (`vroom-gui.log`; each VM's last run: `⋯` → Show log).
@@ -573,7 +573,7 @@ A snapshot's disk layers go read-only. Restoring one whose layers changed since 
 
 - x86_64 hosts build but can't run VMs.
 - Bridged tested on vmnet (Wi-Fi), host-only on vmnet (Windows guests). tap and netd's DHCP (Linux) untested on a real host.
-- Windows 11 installs with hardware checks bypassed, in case there's no TPM or Secure Boot. Real TPM 2.0: `tpm = true` (`brew install swtpm`). Secure Boot: `[boot] secure_boot = true`.
+- Windows 11 installs with hardware checks bypassed, in case there's no TPM or Secure Boot. Real TPM 2.0: `tpm = true` (swtpm: in vroom.app). Secure Boot: `[boot] secure_boot = true`.
 - Windows 3D: Direct3D 11 only.
 - NAT connections don't survive suspend.
 - Nested: no Hyper-V in Windows guests (WSL 2, Docker Desktop, Windows Sandbox). Hypervisor.framework's EL2 has no VHE; Hyper-V on Arm needs it. Windows boots without Hyper-V.

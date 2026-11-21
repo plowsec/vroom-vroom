@@ -14,7 +14,7 @@
 | `cpus` | 2 | Virtual CPUs, 1-64. |
 | `memory_mib` | 2048 | RAM in MiB. |
 | `balloon` | true | Guest returns freed memory (free page reporting), and its caches when the Mac runs short (balloon inflates). Linux: `virtio_balloon`, in stock kernels; Windows: virtio-win Balloon driver. |
-| `tpm` | false | TPM 2.0 (needs `swtpm`). Windows 11 wants it. |
+| `tpm` | false | TPM 2.0 (swtpm: in vroom.app; built from source, `brew install swtpm`). Windows 11 wants it. |
 | `nested` | false | Guest runs its own VMs. M3+, macOS 15+. Change needs a full shutdown; resume keeps the saved CPU config. No snapshots. Not Windows Hyper-V (no WSL 2, Docker Desktop): macOS gives guests EL2 without VHE, Hyper-V needs VHE; Windows boots without it. |
 | `camera` | false | Mac camera as a USB webcam. Live only while the window is open and a guest app uses it. [GUIDE](GUIDE.md#camera). |
 | `lock_network` | false | Adapters can't change while the VM runs (app, network menu, control socket). For attack VMs that must stay on their internal network. |

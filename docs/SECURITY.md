@@ -428,7 +428,7 @@ Frame sockets: macOS gives Unix datagram sockets 4 KiB (2 frames). Both ends ask
 
 ## vTPM
 
-- `tpm = true`: TPM 2.0. libtpms runs in a separate `swtpm` process, not the VMM. macOS: own Seatbelt profile (its install, system libraries, its state dir; no network). Linux: no_new_privs + Landlock set up before exec (its binary and install prefix, `/usr`, `/lib*`, Nix/Guix stores read+exec; loader cache, OpenSSL config read; state dir read-write; nothing else) + swtpm's own `--seccomp action=kill`. No Landlock ABI 2 = `tpm = true` fails.
+- `tpm = true`: TPM 2.0. libtpms runs in a separate `swtpm` process, not the VMM. macOS: own Seatbelt profile (its install: vroom.app's `Contents/Helpers/swtpm`, else Homebrew's; system libraries, its state dir; no network). Linux: no_new_privs + Landlock set up before exec (its binary and install prefix, `/usr`, `/lib*`, Nix/Guix stores read+exec; loader cache, OpenSSL config read; state dir read-write; nothing else) + swtpm's own `--seccomp action=kill`. No Landlock ABI 2 = `tpm = true` fails.
 - VMM only frames commands for it, size-limited.
 - State: `<state>/tpm` (0700). Capture requires successful volatile export and complete permanent/volatile state; export/read errors abort the snapshot. Incomplete state archives are rejected before stopping the current TPM or replacing its files. See the [TPM state contract](../crates/vmm/TPM_STATE.md) for recovery behavior and compatibility limits. Valid-input restore replacement remains nontransactional; this is not a whole-VM atomicity or cross-version portability guarantee.
 
