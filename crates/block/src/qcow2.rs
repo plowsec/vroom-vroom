@@ -994,6 +994,19 @@ fn write_backing_area(hdr: &mut [u8], image: &Path, backing: Option<(&Path, Form
     Ok(())
 }
 
+/// The backing file name `image`'s header records, as written (not
+/// resolved or vetted), and its recorded format.
+pub fn backing_name_of(image: &Path) -> Result<Option<(String, Option<Format>)>> {
+    let f = open_file(image, true)?;
+    let h = parse_header(&f, f.metadata()?.len())?;
+    let fmt = match h.backing_format.as_deref() {
+        Some("qcow2") => Some(Format::Qcow2),
+        Some("raw") => Some(Format::Raw),
+        _ => None,
+    };
+    Ok(h.backing_file.map(|n| (n, fmt)))
+}
+
 /// Bytes of cluster 0 we rewrite when changing the backing file.
 const HEADER_AREA: usize = 4096;
 

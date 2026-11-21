@@ -99,6 +99,9 @@ pub fn rename(file: &Path, new: &str) -> Result<PathBuf, String> {
         });
     }
 
+    // Layers naming the state folder (or the folder) by full path would
+    // lose their disk: named relative first, while all is where it was.
+    vroom_state::relink_layers(&old_state, &dir, &dir).map_err(|e| e.to_string())?;
     // State first: a file naming a state folder that isn't there would
     // boot the VM afresh (its UEFI variables gone). Each step undone if a
     // later one fails.
@@ -171,6 +174,9 @@ impl Move {
     /// copied next to where it goes, renamed into place, then the original
     /// deleted: a copy that fails leaves the VM where it was.
     pub fn run(&self) -> Result<PathBuf, String> {
+        // Layers naming the folder by full path would lose their disk.
+        let name = VmConfig::load_raw(&self.file).map_err(|e| e.to_string())?.name;
+        vroom_state::relink_layers(&self.from.join(format!("{name}.state")), &self.from, &self.from).map_err(|e| e.to_string())?;
         match std::fs::rename(&self.from, &self.dest) {
             Ok(()) => {}
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => self.copy()?,
@@ -338,6 +344,9 @@ impl Clone {
         let (old, new) = (&self.old, &self.new);
         let state = tmp.join(format!("{new}.state"));
         if tmp.join(format!("{old}.state")).exists() {
+            // Layers naming the original's folder by full path: the copy's
+            // own files instead (the original's stay as they are).
+            vroom_state::relink_layers(&tmp.join(format!("{old}.state")), &self.from, tmp).map_err(|e| e.to_string())?;
             mv(&tmp.join(format!("{old}.state")), &state)?;
             self.own_layers(&state)?;
             fresh_state(&state)?;
@@ -560,6 +569,51 @@ mod tests {
         assert!(!to.join(".dev.moving").exists());
     }
 
+    /// `<dir>/dev.state` with a layer on `dev.qcow2` that names it by
+    /// full path (builds before relative backing names).
+    fn full_path_layer(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::FileExt;
+        use vroom_block::qcow2::Qcow2Image;
+        let base = dir.join("dev.qcow2");
+        std::fs::remove_file(&base).unwrap();
+        Qcow2Image::create(&base, 1 << 20, None).unwrap();
+        let disks = dir.join("dev.state/disks");
+        std::fs::create_dir_all(&disks).unwrap();
+        let layer = disks.join("disk0-1-000000001.qcow2");
+        Qcow2Image::create(&layer, 1 << 20, Some((&base, vroom_block::Format::Qcow2))).unwrap();
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&layer).unwrap();
+        let mut h = [0u8; 8];
+        f.read_exact_at(&mut h, 8).unwrap();
+        let name = std::fs::canonicalize(&base).unwrap();
+        let name = name.to_str().unwrap().as_bytes();
+        f.write_all_at(name, u64::from_be_bytes(h)).unwrap();
+        f.write_all_at(&(name.len() as u32).to_be_bytes(), 16).unwrap();
+        std::fs::write(disks.join("disk0.json"), r#"{"active":"disk0-1-000000001.qcow2"}"#).unwrap();
+        layer
+    }
+
+    fn backing(layer: &Path) -> String {
+        vroom_block::qcow2::backing_name_of(layer).unwrap().unwrap().0
+    }
+
+    #[test]
+    fn layers_naming_the_folder_by_full_path_follow_it() {
+        let t = tempfile::tempdir().unwrap();
+        let file = vm(t.path());
+        let layer = full_path_layer(&t.path().join("VMs/dev"));
+        let old = backing(&layer);
+        let new = plan_clone(&file, "web", &t.path().join("VMs")).unwrap().run().unwrap();
+        let dir = new.parent().unwrap();
+        assert_eq!(backing(&dir.join("web.state/disks/disk0-1-000000001.qcow2")), "../../dev.qcow2");
+        assert_eq!(backing(&layer), old, "the original's layer as it was");
+        // Moved and renamed, the layers keep their disk too.
+        let to = t.path().join("Elsewhere");
+        std::fs::create_dir_all(&to).unwrap();
+        let moved = plan_move(&file, &to).unwrap().run().unwrap();
+        let moved = rename(&moved, "api").unwrap();
+        assert_eq!(backing(&moved.parent().unwrap().join("api.state/disks/disk0-1-000000001.qcow2")), "../../dev.qcow2");
+    }
+
     #[test]
     fn clone_is_another_machine() {
         let t = tempfile::tempdir().unwrap();
@@ -657,3 +711,4 @@ mod tests {
         assert!(!t.path().join("VMs/web").exists() && !t.path().join("VMs/.web.cloning").exists());
     }
 }
+

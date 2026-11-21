@@ -321,6 +321,50 @@ pub fn prune(state: &Path, bases: &[PathBuf]) -> Result<PruneReport> {
     Ok(report)
 }
 
+/// Layers made before vroom named backing files relative (October 2026
+/// builds) name the file below them by full path, in the VM folder
+/// `from`. Re-point each to the same file under `root` (`from` itself, or
+/// a copy of it), named relative so the folder can be moved, renamed or
+/// cloned. Data, length and modification time stay, so saves that stamp
+/// the layer still match. Returns how many it re-pointed.
+pub fn relink_layers(state: &Path, from: &Path, root: &Path) -> Result<usize> {
+    let disks = state.join("disks");
+    if std::fs::symlink_metadata(&disks).is_err() {
+        return Ok(0);
+    }
+    real_dir(&disks)?;
+    let mut n = 0;
+    for layer in std::fs::read_dir(&disks)?.flatten().map(|e| e.path()) {
+        // Regular files only, as prune: never write through a link.
+        if !layer.extension().is_some_and(|x| x == "qcow2") || !hostile::plain_file(&layer) {
+            continue;
+        }
+        let bad = |e: String| Error::Setup(format!("layer {}: {e}", layer.display()));
+        let Some((name, Some(fmt))) = vroom_block::qcow2::backing_name_of(&layer).map_err(|e| bad(e.to_string()))? else { continue };
+        let p = Path::new(&name);
+        let Ok(rest) = p.strip_prefix(from) else { continue };
+        // No `..` climbing out of the folder again.
+        if !p.is_absolute() || !rest.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+            continue;
+        }
+        let target = root.join(rest);
+        if std::fs::symlink_metadata(&target).is_err() {
+            continue;
+        }
+        let meta = std::fs::metadata(&layer)?;
+        let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777;
+        // Snapshots froze it read-only.
+        hostile::set_mode(&layer, |m| m | 0o200)?;
+        let r = vroom_block::qcow2::set_backing(&layer, Some((&target, fmt))).map_err(|e| bad(e.to_string()));
+        let kept = hostile::open_rw(&layer).and_then(|f| f.set_modified(meta.modified()?));
+        hostile::set_mode(&layer, |_| mode)?;
+        r?;
+        kept?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 /// A suspend image is waiting: the next start resumes it.
 pub fn is_suspended(state: &Path) -> bool {
     state.join("suspend").join("manifest.json").is_file()
@@ -446,5 +490,64 @@ mod tests {
         let e = prune(&state, std::slice::from_ref(&base)).unwrap_err().to_string();
         assert!(e.contains("neither"), "{e}");
         assert!(other.exists());
+    }
+
+    /// What builds before relative backing names wrote: `target` by full
+    /// path, in place of the name `layer` has.
+    fn full_path_backing(layer: &Path, target: &Path) {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(layer).unwrap();
+        let mut h = [0u8; 8];
+        f.read_exact_at(&mut h, 8).unwrap();
+        let name = target.to_str().unwrap().as_bytes();
+        f.write_all_at(name, u64::from_be_bytes(h)).unwrap();
+        f.write_all_at(&(name.len() as u32).to_be_bytes(), 16).unwrap();
+    }
+
+    #[test]
+    fn relink_names_full_paths_relative_in_the_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        use vroom_block::qcow2::{backing_name_of, Qcow2Image};
+        use vroom_block::Format;
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let vm = root.join("vm");
+        let disks = vm.join("vm.state/disks");
+        std::fs::create_dir_all(&disks).unwrap();
+        let (base, other) = (vm.join("vm.qcow2"), root.join("other.qcow2"));
+        Qcow2Image::create(&base, 1 << 20, None).unwrap();
+        Qcow2Image::create(&other, 1 << 20, None).unwrap();
+        let (l1, l2, l3) = (disks.join("disk0-1-000000001.qcow2"), disks.join("disk0-1-000000002.qcow2"), disks.join("disk0-1-000000003.qcow2"));
+        Qcow2Image::create(&l1, 1 << 20, Some((&base, Format::Qcow2))).unwrap();
+        Qcow2Image::create(&l2, 1 << 20, Some((&l1, Format::Qcow2))).unwrap();
+        Qcow2Image::create(&l3, 1 << 20, Some((&base, Format::Qcow2))).unwrap();
+        full_path_backing(&l1, &base);
+        full_path_backing(&l2, &l1);
+        // Outside the folder, and climbing out of it: left alone.
+        full_path_backing(&l3, &vm.join("x/../../other.qcow2"));
+        // Frozen by a snapshot, a while ago.
+        let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        File::options().write(true).open(&l1).unwrap().set_modified(then).unwrap();
+        std::fs::set_permissions(&l1, std::fs::Permissions::from_mode(0o400)).unwrap();
+        // A link the VMM left: never written through.
+        std::os::unix::fs::symlink(&other, disks.join("disk0-1-000000004.qcow2")).unwrap();
+        let copy = root.join("copy");
+        assert!(std::process::Command::new("cp").arg("-Rp").arg(&vm).arg(&copy).status().unwrap().success());
+
+        let name = |l: &Path| backing_name_of(l).unwrap().unwrap().0;
+        let cd = copy.join("vm.state/disks");
+        assert_eq!(relink_layers(&copy.join("vm.state"), &vm, &copy).unwrap(), 2);
+        assert_eq!(name(&cd.join("disk0-1-000000001.qcow2")), "../../vm.qcow2");
+        assert_eq!(name(&cd.join("disk0-1-000000002.qcow2")), "disk0-1-000000001.qcow2");
+        assert!(name(&cd.join("disk0-1-000000003.qcow2")).ends_with("x/../../other.qcow2"));
+        let m = std::fs::metadata(cd.join("disk0-1-000000001.qcow2")).unwrap();
+        assert_eq!((m.permissions().mode() & 0o777, m.modified().unwrap()), (0o400, then), "stamp and mode kept");
+        assert_eq!(backing_name_of(&other).unwrap(), None);
+        // The original still names its own files.
+        assert_eq!(name(&l1), base.to_str().unwrap());
+        // In place: the same files, named relative.
+        assert_eq!(relink_layers(&vm.join("vm.state"), &vm, &vm).unwrap(), 2);
+        assert_eq!(name(&l1), "../../vm.qcow2");
+        assert_eq!(relink_layers(&vm.join("vm.state"), &vm, &vm).unwrap(), 0, "nothing left to do");
     }
 }
