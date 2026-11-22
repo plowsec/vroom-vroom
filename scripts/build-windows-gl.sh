@@ -26,8 +26,10 @@ set -eu
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 . scripts/pyenv.sh
-URL=https://codeload.github.com/osy/virtio-win-mesa/tar.gz/bf536bba65454900d782fa7417bc95c1608d7483
-SHA=f3863c3720f8e0b74bc648f703803656984d9fcee6615ad0e9f8c01365abc1b1
+# A commit, not a tarball: GitHub regenerates archives now and then (new
+# bytes, same files), which broke a pinned tarball hash.
+REPO=https://github.com/osy/virtio-win-mesa.git
+COMMIT=bf536bba65454900d782fa7417bc95c1608d7483
 WORK=$ROOT/target/windows-gl-build
 OUT=$ROOT/target/windows-gl
 XWIN=${XWIN_CACHE_DIR:-$HOME/Library/Caches/cargo-xwin}/xwin
@@ -71,10 +73,14 @@ pyvenv "$ROOT/target/pyenv"
 export PATH="$WORK/bin:$ROOT/target/pyenv/bin:$BISON:$PATH"
 
 cd "$WORK"
-[ -f src.tar.gz ] && ! echo "$SHA  src.tar.gz" | shasum -a 256 -c - >/dev/null 2>&1 && rm src.tar.gz
-[ -f src.tar.gz ] || curl -fsSL -o src.tar.gz "$URL"
-echo "$SHA  src.tar.gz" | shasum -a 256 -c - >/dev/null
-rm -rf src && mkdir src && tar xzf src.tar.gz -C src --strip-components 1
+rm -f src.tar.gz
+if [ "$(git -C src.git rev-parse -q --verify "$COMMIT^{commit}" 2>/dev/null)" != "$COMMIT" ]; then
+  rm -rf src.git
+  git init -q --bare src.git
+  git -C src.git fetch -q --depth 1 "$REPO" "$COMMIT"
+fi
+[ "$(git -C src.git rev-parse "$COMMIT^{commit}")" = "$COMMIT" ] || { echo "not commit $COMMIT" >&2; exit 1; }
+rm -rf src && mkdir src && git -C src.git archive "$COMMIT" | tar x -C src
 for p in "$ROOT"/third_party/mesa/*.patch; do
   (cd src && patch -s -p1 < "$p")
 done
