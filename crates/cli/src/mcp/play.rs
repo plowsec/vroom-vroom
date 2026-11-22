@@ -817,13 +817,13 @@ fn stage() -> Result<String, String> {
     Ok(format!("/var/lib/vroom-agent/mcp-{}", random_hex(8)?))
 }
 
-/// A Linux guest's agent runs commands in its sandbox: read-only system,
-/// no /root or /home, a /tmp of its own, no network. A client needs the
-/// machine: the command as a transient root service instead (what the
-/// docs tell people to type). It ends with the unit, shortly after the
-/// agent's own timeout.
+/// Older Linux agents run commands in their sandbox: read-only system,
+/// no /root or /home, a /tmp of their own, no network (newer ones do
+/// this themselves). A client needs the machine: the command as a
+/// transient root service instead. It ends with the unit, shortly after
+/// the agent's own timeout. `$` doubled: systemd expands `${X}` and `$$`.
 fn unconfined(command: &str, timeout: u32) -> String {
-    format!("systemd-run --quiet --wait --pipe --collect -p RuntimeMaxSec={} --setenv=HOME=/root --working-directory=/root sh -c {}", timeout + 5, sh_quote(command))
+    format!("systemd-run --quiet --wait --pipe --collect -p RuntimeMaxSec={} --setenv=HOME=/root --working-directory=/root sh -c {}", timeout + 5, sh_quote(&command.replace('$', "$$")))
 }
 
 #[cfg(test)]
@@ -956,6 +956,7 @@ mod tests {
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
         let c = unconfined("echo 'a b'; exit 3", 60);
         assert!(c.starts_with("systemd-run ") && c.contains("RuntimeMaxSec=65") && c.ends_with("sh -c 'echo '\\''a b'\\''; exit 3'"), "{c}");
+        assert!(unconfined("echo ${x} $$", 60).ends_with("sh -c 'echo $${x} $$$$'"));
     }
 
     #[test]

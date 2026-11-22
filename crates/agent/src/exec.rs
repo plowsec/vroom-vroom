@@ -188,7 +188,9 @@ fn root_unit() -> Option<String> {
 
 /// `c` as unit `unit`: systemd-run waits for it, hands it our pipes and
 /// exits with its code. In /root with HOME set, like a root login. Ends
-/// on its own shortly after our timeout, should we miss it.
+/// on its own shortly after our timeout, should we miss it. systemd
+/// expands `${X}` and `$$` in a unit's command line: each `$` doubled,
+/// so the shell gets the line as sent.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn unconfined(c: Command, unit: &str, timeout: Duration) -> Command {
     let mut r = Command::new("systemd-run");
@@ -197,7 +199,7 @@ fn unconfined(c: Command, unit: &str, timeout: Duration) -> Command {
         .arg(format!("--property=RuntimeMaxSec={}", timeout.as_secs() + 5))
         .args(["--setenv=HOME=/root", "--working-directory=/root", "--"])
         .arg(c.get_program())
-        .args(c.get_args());
+        .args(c.get_args().map(|a| a.to_string_lossy().replace('$', "$$")));
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut r, 0);
     r
@@ -252,6 +254,8 @@ mod tests {
         assert_eq!(c.get_program(), "systemd-run");
         assert!(args.contains(&"--unit=vroom-exec-1-2.service".into()) && args.contains(&"--property=RuntimeMaxSec=65".into()), "{args:?}");
         assert_eq!(args[args.len() - 4..], ["--", "/bin/sh", "-c", "echo 'a b'"]);
+        let c = unconfined(command(Shell::Default, "echo $$ ${x}"), "u.service", Duration::ZERO);
+        assert_eq!(c.get_args().last().unwrap(), "echo $$$$ $${x}");
     }
 
     #[test]
