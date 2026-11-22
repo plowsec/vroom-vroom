@@ -8,6 +8,7 @@ mod gpu;
 mod guest;
 mod import;
 mod log_limit;
+mod mcp;
 mod net;
 mod new;
 mod session;
@@ -114,6 +115,8 @@ enum Cmd {
     /// A running VM's guest, through its agent.
     #[command(subcommand)]
     Guest(guest::GuestCmd),
+    /// MCP server: an AI agent makes and drives VMs in a playground folder.
+    Mcp(mcp::McpArgs),
 }
 
 /// Apps started from the Dock or Finder get 256 open files. A Windows
@@ -191,6 +194,7 @@ fn main() -> ExitCode {
         Cmd::Import(a) => import::run(a),
         Cmd::GuestTools(c) => tools::run(c),
         Cmd::Guest(c) => guest::run(c, load, default_state_dir),
+        Cmd::Mcp(a) => mcp::run(a),
         Cmd::AudioOut { input } => audio_out(input),
         Cmd::CameraHelper => camera::helper(),
         #[cfg(unix)]

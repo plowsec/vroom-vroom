@@ -74,9 +74,17 @@ pub fn run(c: GuestCmd, load: Load, state_dir: StateDir) -> Result<(), String> {
 
 /// The VM's control socket, and its definition.
 fn connect(vm: &Vm, load: Load, state_dir: StateDir) -> Result<(UnixStream, VmConfig), String> {
-    let config = find(&vm.vm);
-    let cfg = load(&config)?;
-    let dir = vm.state_dir.clone().unwrap_or_else(|| state_dir(&config, &cfg));
+    connect_file(&find(&vm.vm), vm.state_dir.clone(), load, state_dir)
+}
+
+/// The same, for a VM file and its default state dir (`vroom mcp`).
+pub(crate) fn connect_config(config: &Path) -> Result<(UnixStream, VmConfig), String> {
+    connect_file(config, None, crate::load, crate::default_state_dir)
+}
+
+fn connect_file(config: &Path, dir: Option<PathBuf>, load: Load, state_dir: StateDir) -> Result<(UnixStream, VmConfig), String> {
+    let cfg = load(config)?;
+    let dir = dir.unwrap_or_else(|| state_dir(config, &cfg));
     let not_running = || format!("{} isn't running", cfg.name);
     // The VMM writes that file: only the socket a VM on this state dir
     // would have, never one the file names elsewhere.
@@ -132,26 +140,56 @@ fn agreed(m: Message, size: u64, sha256: [u8; 32]) -> Result<String, String> {
 }
 
 fn push(vm: Vm, host: &Path, guest: String, load: Load, state_dir: StateDir) -> Result<(), String> {
-    use sha2::Digest;
     let mut f = std::fs::File::open(host).map_err(|e| format!("{}: {e}", host.display()))?;
     let size = f.metadata().map_err(|e| e.to_string())?.len();
     let (mut s, _) = connect(&vm, load, state_dir)?;
+    println!("{}", send(&mut s, &mut f, size, guest).map_err(|e| e.replace("the source", &host.display().to_string()))?);
+    Ok(())
+}
+
+/// `size` bytes of `from` into the guest's `guest`; what both sides saw.
+pub(crate) fn send(s: &mut UnixStream, from: &mut dyn Read, size: u64, guest: String) -> Result<String, String> {
+    use sha2::Digest;
     s.write_all(&Message::FilePut { id: 0, size, path: guest }.encode()).map_err(|e| e.to_string())?;
     let mut h = sha2::Sha256::new();
     let mut buf = vec![0u8; 256 << 10];
     let mut left = size;
     while left > 0 {
         let want = left.min(buf.len() as u64) as usize;
-        let n = f.read(&mut buf[..want]).map_err(|e| format!("{}: {e}", host.display()))?;
+        let n = from.read(&mut buf[..want]).map_err(|e| format!("the source: {e}"))?;
         if n == 0 {
-            return Err(format!("{}: changed while being sent", host.display()));
+            return Err("the source: changed while being sent".into());
         }
         h.update(&buf[..n]);
         s.write_all(&buf[..n]).map_err(|e| format!("to the VM: {e}"))?;
         left -= n as u64;
     }
-    println!("{}", agreed(reply(&mut s, Duration::from_secs(120))?, size, h.finalize().into())?);
-    Ok(())
+    agreed(reply(s, Duration::from_secs(120))?, size, h.finalize().into())
+}
+
+/// The guest's file `guest` into `to`, at most `max` bytes of it: the
+/// size, and whether that was all of it.
+pub(crate) fn fetch(s: &mut UnixStream, guest: String, to: &mut dyn Write, max: u64) -> Result<(u64, bool), String> {
+    use sha2::Digest;
+    s.write_all(&Message::FileGet { id: 0, path: guest }.encode()).map_err(|e| e.to_string())?;
+    let mut frames = Frames::new(s, Duration::from_secs(120))?;
+    let mut h = sha2::Sha256::new();
+    let mut size = 0u64;
+    loop {
+        match frames.next()? {
+            Message::FileData { data, .. } => {
+                let keep = data.len().min((max - size) as usize);
+                to.write_all(&data[..keep]).map_err(|e| e.to_string())?;
+                h.update(&data[..keep]);
+                size += keep as u64;
+                if keep < data.len() {
+                    // Hanging up ends the transfer in the VMM.
+                    return Ok((size, false));
+                }
+            }
+            m => return agreed(m, size, h.finalize().into()).map(|_| (size, true)),
+        }
+    }
 }
 
 fn pull(vm: Vm, guest: String, host: &Path, load: Load, state_dir: StateDir) -> Result<(), String> {
@@ -215,6 +253,30 @@ fn exec_request(powershell: bool, timeout: u32, max_out: u32, command: &[String]
     Ok(Message::Exec { id: 0, shell: if powershell { Shell::PowerShell } else { Shell::Default }, timeout_ms, max_out, command })
 }
 
+/// How a guest command ended.
+#[derive(Debug)]
+pub(crate) struct ExecOut {
+    /// Its exit code; `None`: killed at the timeout.
+    pub code: Option<i32>,
+    pub truncated: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Run `command` in the VM behind `s` (`vroom mcp`).
+pub(crate) fn exec_on(s: &mut UnixStream, powershell: bool, timeout: u32, max_out: u32, command: String) -> Result<ExecOut, String> {
+    let req = exec_request(powershell, timeout, max_out, &[command])?;
+    s.write_all(&req.encode()).map_err(|e| e.to_string())?;
+    let Message::ExecDone { end, truncated, stdout, stderr, .. } = reply(s, Duration::from_secs(timeout as u64 + 60))? else {
+        return Err("a strange answer".into());
+    };
+    match end {
+        ExecEnd::Failed => Err(String::from_utf8_lossy(&stderr).trim().to_string()),
+        ExecEnd::Exited(c) => Ok(ExecOut { code: Some(c), truncated, stdout, stderr }),
+        ExecEnd::TimedOut => Ok(ExecOut { code: None, truncated, stdout, stderr }),
+    }
+}
+
 fn exec(a: ExecArgs, load: Load, state_dir: StateDir) -> Result<(), String> {
     let req = exec_request(a.powershell, a.timeout, a.max_out, &a.command)?;
     let (mut s, _) = connect(&a.vm, load, state_dir)?;
@@ -261,18 +323,22 @@ fn update_tools(vm: Vm, load: Load, state_dir: StateDir) -> Result<(), String> {
 }
 
 /// A VM file, or the app's VM of that name.
-fn find(vm: &str) -> PathBuf {
+pub(crate) fn find(vm: &str) -> PathBuf {
     let p = PathBuf::from(vm);
     if p.exists() || vm.contains('/') {
         return p;
     }
+    data_dir().join("VMs").join(vm).join(format!("{vm}.toml"))
+}
+
+/// vroom's data folder (the app's VMs, the MCP playground).
+pub(crate) fn data_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
-    let data = match std::env::var_os("VROOM_HOME") {
+    match std::env::var_os("VROOM_HOME") {
         Some(h) => PathBuf::from(h),
         None if cfg!(target_os = "macos") => home.join("Library/Application Support/vroom"),
         None => std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")).join("vroom"),
-    };
-    data.join("VMs").join(vm).join(format!("{vm}.toml"))
+    }
 }
 
 #[cfg(test)]

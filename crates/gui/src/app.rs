@@ -2335,6 +2335,7 @@ impl App {
             secure_boot: d.secure_boot,
             account: Account { user: d.user.trim().to_string(), password: d.password.to_string(), ssh_key },
             taken_ports,
+            block_private: false,
         };
         // Checked now, so mistakes show before a download.
         if let Some(Err(e)) = ready_kind(os, installer.as_deref()).map(|k| vroom_tools::ready::check(&spec, &k)) {

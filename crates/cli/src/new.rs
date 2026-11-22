@@ -64,6 +64,9 @@ pub struct NewArgs {
     /// UEFI Secure Boot, Microsoft's keys.
     #[arg(long)]
     pub secure_boot: bool,
+    /// --ready: keep the guest off your LAN (internet only).
+    #[arg(long)]
+    pub block_private: bool,
 }
 
 impl Os {
@@ -137,6 +140,7 @@ fn ready(a: NewArgs) -> Result<(), String> {
         secure_boot: a.secure_boot,
         account: Account { user, password, ssh_key },
         taken_ports: Vec::new(),
+        block_private: a.block_private,
     };
     let mut say = |s: &str| println!("{s}");
     let kind = match a.os {

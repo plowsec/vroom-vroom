@@ -5488,6 +5488,7 @@ name = "vroom-cli"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "base64",
  "block2 0.6.2",
  "clap",
  "dispatch2",
@@ -5499,6 +5500,7 @@ dependencies = [
  "objc2-core-media",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
+ "serde_json",
  "sha2",
  "vroom-audio",
  "vroom-block",

@@ -53,6 +53,8 @@ pub struct Spec {
     pub account: Account,
     /// Host ports other VMs forward already: SSH gets another.
     pub taken_ports: Vec<u16>,
+    /// Keep the guest off the LAN (`block_private` on its NAT adapter).
+    pub block_private: bool,
 }
 
 /// Check what a ready-made VM gets before making anything.
@@ -129,11 +131,15 @@ fn identity() -> String {
     )
 }
 
-fn net(ssh: Option<u16>) -> String {
-    match ssh {
-        Some(p) => format!("\n[[net]]\nmode = \"nat\"\n# SSH: ssh -p {p} <user>@localhost\nport_forwards = [{{ host_port = {p}, guest_port = 22 }}]\n"),
-        None => "\n[[net]]\nmode = \"nat\"\n".into(),
+fn net(ssh: Option<u16>, block_private: bool) -> String {
+    let mut t = String::from("\n[[net]]\nmode = \"nat\"\n");
+    if block_private {
+        t += "# No LAN: the internet only.\nblock_private = true\n";
     }
+    if let Some(p) = ssh {
+        t += &format!("# SSH: ssh -p {p} <user>@localhost\nport_forwards = [{{ host_port = {p}, guest_port = 22 }}]\n");
+    }
+    t
 }
 
 fn write_config(dir: &Path, name: &str, text: &str) -> Result<PathBuf, String> {
@@ -183,7 +189,7 @@ fn ubuntu(spec: &Spec, image: &Path, desktop: bool, tools: &Path, progress: &mut
         secure_boot(spec),
     );
     t += &identity();
-    t += &net(ssh);
+    t += &net(ssh, spec.block_private);
     t += &format!("\n[display]\ngpu = \"{gpu}\"\nwidth = 1280\nheight = 800\nhidpi = true\n");
     write_config(dir, &spec.name, &t)
 }
@@ -227,7 +233,7 @@ fn windows(spec: &Spec, iso: &Path, tools: &Path, progress: &mut dyn FnMut(&str)
         toml_str(&disk),
     );
     t += &identity();
-    t += &net(ssh);
+    t += &net(ssh, spec.block_private);
     t += "\n[display]\ngpu = \"virtio2d\"\nwidth = 1280\nheight = 800\nhidpi = true\n";
     write_config(dir, &spec.name, &t)
 }
@@ -330,6 +336,7 @@ mod tests {
             secure_boot: false,
             account: Account { user: "me".into(), password: "pw".into(), ssh_key: None },
             taken_ports: vec![],
+            block_private: false,
         }
     }
 
@@ -357,10 +364,12 @@ mod tests {
 
     #[test]
     fn configs_parse() {
-        let mut t = format!("name = \"x\"\nos = \"ubuntu\"\n[boot]\ntype = \"uefi\"\nvars = \"x.state/efivars.fd\"\n{}", identity());
-        t += &net(Some(2299));
-        let c = vroom_config::VmConfig::from_toml(&t).unwrap();
+        let t = format!("name = \"x\"\nos = \"ubuntu\"\n[boot]\ntype = \"uefi\"\nvars = \"x.state/efivars.fd\"\n{}", identity());
+        let c = vroom_config::VmConfig::from_toml(&format!("{t}{}", net(Some(2299), false))).unwrap();
         assert_eq!(c.nets.len(), 1);
+        assert!(!c.nets[0].block_private && c.nets[0].port_forwards[0].host_port == 2299);
+        let c = vroom_config::VmConfig::from_toml(&format!("{t}{}", net(None, true))).unwrap();
+        assert!(c.nets[0].block_private && c.nets[0].port_forwards.is_empty());
     }
 
     #[test]
