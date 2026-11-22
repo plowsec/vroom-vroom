@@ -651,6 +651,28 @@ Host sends code the guest runs as root/SYSTEM. Intended: the guest asked for hos
 | Guest, while the disk is attached | readable by any guest user | removed from the VM file |
 | Windows `Panther\unattend*.xml`, Winlogon `DefaultPassword` | Setup's copies | deleted by the last first-logon command |
 
+## MCP (`vroom mcp`)
+
+An agent drives VMs through MCP ([MCP.md](MCP.md)). The agent is not trusted with the host: it may be wrong, or steered by what it reads. Must hold: it reaches the playground's VMs and nothing else of the user's.
+
+- No tool takes a host path. VMs by name (letters, digits, `._-`, ≤32, checked in one place); ISOs by file name from `<playground>/iso/`, plain files only.
+- VMs come from `vroom new --ready` with a fixed account (`vroom`, random password), NAT, `block_private`. The agent sets name, OS, CPUs, memory, disk size, desktop; all bounded.
+- Every `vm_start` re-reads the VM file and refuses: sandbox off, shares, USB, camera, microphone, gateway, a serial file, a network that isn't NAT, `allow_host_loopback`, `host_ports`, a port forward off loopback, LAN access, any path outside the VM's folder or through a link (`violations`, tested).
+- Headless `vroom run` syncs the host clipboard; playground VMs run with `--no-clipboard` (no provider, no pasteboard in the sandbox).
+- The playground folder: made by us, or empty when first given (never a home folder or the app's VM library). `vm_delete` removes only a real folder right below `<playground>/vms`, never through a link (tested).
+- Files between guests (`guest_copy`) pass through `<playground>/tmp` (0600, removed after), capped at 4 GiB. Inline files ≤8 MiB.
+- Guest output reaches the client without control characters; host paths in errors become `<playground>` and `~`.
+- VMM pids for power off come from the state lock (VMM-writable): signalled only if that process is `vroom`.
+- Transport: stdio, or an owner-only Unix socket. Any process of the user can connect, as with the control socket.
+- `vroom mcp tunnel VM`: the host runs `ssh -N -R 127.0.0.1:<port>:<socket>` to the guest. Host dials guest; no host listener on a network, no host credential in the guest, VM file and VMM sandbox unchanged. Not done through the VMM on purpose: the VMM never acts on what a guest sends.
+- In the agent's guest the loopback port takes any local process. A web page there must not drive it: `Origin` present, `Host` not loopback, or a body that isn't `application/json` (no preflight is answered) are refused (tested). Lines mode starts with `{`: an HTTP request can't fall into it.
+- Not exposed: `vroom-lab` (its commands read and write host paths), the app's VMs, VM file edits, shares, USB, bridged and host-only networks.
+
+Known gaps:
+
+- Disk: bounded by VM count × disk size and the low-space pause, not by a quota. `run/<name>.log` grows with guest serial output.
+- The agent's own VM is as exposed to the agent as any machine it runs on: its files, its network (NAT: your LAN unless `block_private`), whatever you share with it.
+
 ## Fuzzing
 
 `fuzz/`: cargo-fuzz targets for what a guest (or downloaded image) controls. Run: `cargo +nightly fuzz run -O <target>`.

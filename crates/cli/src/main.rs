@@ -54,6 +54,10 @@ enum Cmd {
         /// Use a file instead of the system clipboard (headless hosts, tests).
         #[arg(long)]
         host_clipboard_file: Option<PathBuf>,
+        /// No clipboard at all: the guest gets neither the system's nor a
+        /// file, and the sandbox no pasteboard.
+        #[arg(long, conflicts_with = "host_clipboard_file")]
+        no_clipboard: bool,
         /// Don't sandbox the VMM process (debugging only).
         #[arg(long)]
         no_sandbox: bool,
@@ -168,7 +172,7 @@ fn main() -> ExitCode {
         }
     }
     let r = match cli.cmd {
-        Cmd::Run { config, restore, fresh, state_dir, host_clipboard_file, no_sandbox, ui_fd } => {
+        Cmd::Run { config, restore, fresh, state_dir, host_clipboard_file, no_clipboard, no_sandbox, ui_fd } => {
             raise_open_files();
             load(&config).and_then(|cfg| {
                 for w in cfg.warnings() {
@@ -178,7 +182,7 @@ fn main() -> ExitCode {
                 // Absolute before the sandbox: no cwd lookups after that.
                 let state_dir = std::path::absolute(&state_dir).unwrap_or(state_dir);
                 session::run(session::RunOpts {
-                    clipboard: if ui_fd.is_some() { None } else { clip::provider(host_clipboard_file) },
+                    clipboard: if ui_fd.is_some() || no_clipboard { None } else { clip::provider(host_clipboard_file) },
                     config: cfg,
                     restore,
                     state_dir,

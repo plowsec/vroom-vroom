@@ -76,6 +76,9 @@ enum McpCmd {
         /// SSH private key (default: ssh's own choice).
         #[arg(long, short)]
         identity: Option<PathBuf>,
+        /// An ssh option, as for `ssh -o` (e.g. UserKnownHostsFile=FILE).
+        #[arg(long = "ssh-opt", value_name = "KEY=VALUE")]
+        ssh_opts: Vec<String>,
     },
     /// The playground's VMs and their states.
     List,
@@ -121,7 +124,7 @@ fn listen(path: &Path, pg: Arc<Playground>) -> Result<(), String> {
     Ok(())
 }
 
-fn tunnel(pg: Arc<Playground>, config: &Path, user: Option<String>, guest_port: u16, ssh_port: Option<u16>, identity: Option<PathBuf>) -> Result<(), String> {
+fn tunnel(pg: Arc<Playground>, config: &Path, user: Option<String>, guest_port: u16, ssh_port: Option<u16>, identity: Option<PathBuf>, ssh_opts: &[String]) -> Result<(), String> {
     let cfg = crate::load(config)?;
     let forwarded = cfg.nets.iter().flat_map(|n| &n.port_forwards).find(|f| f.guest_port == 22).map(|f| f.host_port);
     let port = ssh_port.or(forwarded).ok_or_else(|| {
@@ -132,10 +135,18 @@ fn tunnel(pg: Arc<Playground>, config: &Path, user: Option<String>, guest_port: 
     listen(&socket, pg)?;
     catch_signals();
     let mut ssh = Command::new("ssh");
+    ssh.args(["-N", "-T"]);
+    // The caller's first: ssh keeps the first value an option gets.
+    for o in ssh_opts {
+        ssh.args(["-o", o]);
+    }
     // Ours alone: no shared connection that would outlive us, no shell,
-    // and done if the guest's port is taken. A key per VM name: VMs take
-    // turns on a forwarded port.
-    ssh.args(["-N", "-T", "-o", "ExitOnForwardFailure=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]);
+    // and done if the guest's port is taken. A host key per VM name (VMs
+    // take turns on a forwarded port), taken on first use: the other end
+    // is this machine's forward to the guest.
+    for o in ["ExitOnForwardFailure=yes", "ControlMaster=no", "ControlPath=none", "ServerAliveInterval=15", "ServerAliveCountMax=3", "StrictHostKeyChecking=accept-new"] {
+        ssh.args(["-o", o]);
+    }
     ssh.args(["-o", &format!("HostKeyAlias=vroom-{}", cfg.name), "-p", &port.to_string()]);
     if let Some(i) = identity {
         ssh.arg("-i").arg(i);
@@ -188,9 +199,9 @@ pub fn run(a: McpArgs) -> Result<(), String> {
             let _ = std::fs::remove_file(&socket);
             Ok(())
         }
-        Some(McpCmd::Tunnel { user, guest_port, ssh_port, identity, .. }) => {
+        Some(McpCmd::Tunnel { user, guest_port, ssh_port, identity, ssh_opts, .. }) => {
             let config = agent_vm.ok_or("no VM")?;
-            tunnel(Arc::new(pg), &config, user, guest_port, ssh_port, identity)
+            tunnel(Arc::new(pg), &config, user, guest_port, ssh_port, identity, &ssh_opts)
         }
     }
 }

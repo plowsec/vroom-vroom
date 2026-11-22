@@ -153,6 +153,7 @@ Use these. Don't rebuild them: no SSH, scp, serial-console scraping, or your own
 | a VM with the OS and tools installed | `vroom new --ready` |
 | a guest's address (host-only) | `vroom net` |
 | debugger: memory, registers, breakpoints, kernel symbols, snapshots | `vroom-lab` + `vroom-rpc` |
+| an agent that makes and drives its own VMs (MCP), from this Mac or from inside a guest | `vroom mcp` |
 
 Installed app: `vroom` is `/Applications/vroom.app/Contents/MacOS/vroom`. Built from source: `target/release/vroom`.
 
@@ -176,6 +177,19 @@ vroom guest-tools info                                 # tools this vroom ships,
 - `push`/`pull`: size and SHA-256 checked; target replaced only once the whole file arrived.
 - `the guest agent is too old ...`: `update-tools` first.
 - More: [GUIDE.md](docs/GUIDE.md#guest-tools).
+
+### MCP: `vroom mcp`
+
+An agent gets a playground folder of VMs: create, start, snapshot, exec, files. No host paths, no access to your other VMs.
+
+```bash
+claude mcp add vroom -- /Applications/vroom.app/Contents/MacOS/vroom mcp    # agent on this Mac
+vroom mcp tunnel claude            # agent inside the VM "claude": the host dials its SSH, open until Ctrl-C
+claude mcp add --transport http vroom http://127.0.0.1:7777/mcp             # in that guest, once
+vroom mcp list                     # the playground's VMs
+```
+
+- Tools, limits, what the agent can't do: [MCP.md](docs/MCP.md).
 
 ### Debugger: `vroom-rpc`
 
@@ -214,6 +228,7 @@ R run vm.snapshot '{"name":"hit"}'
 | [GUIDE.md](docs/GUIDE.md) | install Ubuntu and Windows, 3D, shares, sound, disks |
 | [CONFIG.md](docs/CONFIG.md) | every config option |
 | [NETWORKING.md](docs/NETWORKING.md) | NAT, bridged, host-only |
+| [MCP.md](docs/MCP.md) | an agent's playground: tools, tunnel into a guest, policy |
 | [SECURITY.md](docs/SECURITY.md) | what is isolated and how, known gaps |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | code layout |
 | [PERFORMANCE.md](docs/PERFORMANCE.md) | numbers against QEMU, how to measure |

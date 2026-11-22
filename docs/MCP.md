@@ -1,0 +1,99 @@
+# MCP: a playground for an agent
+
+`vroom mcp` is an MCP server. An agent (Claude Code, Claude Desktop) makes, runs and drives VMs in one folder, the playground. It names VMs and guest paths, never host paths.
+
+## Run
+
+| The agent runs | Host | Agent |
+|---|---|---|
+| on this machine | nothing | `claude mcp add vroom -- /Applications/vroom.app/Contents/MacOS/vroom mcp` |
+| in a vroom guest | `vroom mcp tunnel VM` (open while it runs) | `claude mcp add --transport http vroom http://127.0.0.1:7777/mcp` |
+| elsewhere, your transport | `vroom mcp serve --socket PATH` | HTTP `POST /mcp` or JSON lines on that socket |
+
+```bash
+vroom mcp list                    # the playground's VMs and states
+vroom mcp --root DIR ...          # another playground (default: <data>/playground)
+vroom mcp --max-vms 8 --max-running 3 --max-cpus 8 --max-memory-mib 8192 --max-disk-gib 128 ...
+vroom mcp --allow-lan ...         # guests reach your LAN too (default: internet only)
+```
+
+`<data>`: `~/Library/Application Support/vroom` (Linux: `~/.local/share/vroom`).
+
+## The agent in a guest
+
+The agent's VM is one of yours (the app's, or a VM file), not a playground VM.
+
+```bash
+vroom new claude --os ubuntu --ready --desktop --ssh-key ~/.ssh/id_ed25519.pub   # or Windows: --os windows --iso WIN.iso
+vroom-gui claude/claude.toml      # install Claude Code in it
+vroom mcp tunnel claude/claude.toml            # the door: open until Ctrl-C
+vroom mcp tunnel claude --user me --guest-port 7777 -i ~/.ssh/id_ed25519
+```
+
+In the guest, once:
+
+```bash
+claude mcp add --transport http vroom http://127.0.0.1:7777/mcp
+```
+
+- `tunnel` runs `ssh -N -R 127.0.0.1:7777:<socket>` to the guest's forwarded SSH port: the host dials the guest. The guest gets one loopback port that speaks MCP.
+- Nothing on the host listens on a network. The guest holds no key to the host. No `allow_host_loopback`, no `host_ports`: the VM file is unchanged.
+- Ctrl-C (or the VM stopping) closes it. VMs the agent started keep running: `vroom mcp list`.
+- Claude Desktop's chat takes stdio servers only: `"command": "nc", "args": ["127.0.0.1", "7777"]` (JSON lines on the same port).
+- New VM, same name: `ssh-keygen -R vroom-<name>` (the tunnel keeps a host key per VM name).
+
+## Tools
+
+| Tool | Does |
+|---|---|
+| `playground_info` | limits, Windows ISOs, free disk |
+| `vm_list`, `vm_info` | states; account, snapshots, creation log, console tail |
+| `vm_create` | Ubuntu 24.04 or Windows 11 ARM64, installed unattended with the guest tools |
+| `vm_start`, `vm_stop`, `vm_reset` | start / resume / from a snapshot; shut down, power off, suspend |
+| `vm_snapshot`, `vm_snapshot_delete` | memory and disks, while it runs |
+| `vm_delete` | the VM, its disks and snapshots |
+| `vm_screenshot` | the screen, PNG |
+| `guest_exec` | a command as root / SYSTEM; `wait_s` waits for the guest agent |
+| `guest_write_file`, `guest_read_file` | up to 8 MiB, inline |
+| `guest_copy` | a file between two guests, up to 4 GiB; `self` = the agent's own VM (tunnel only) |
+
+Windows: put the ISO in `<playground>/iso/` (a copy, not a link; `cp -c` clones on APFS).
+
+## What the agent gets
+
+| | |
+|---|---|
+| VMs | only those in the playground, made from vroom's template: NAT, no LAN, sandboxed VMM |
+| your VMs, the app's library | not reachable; the agent's own VM only as `self` in `guest_copy` |
+| host files | none: no tool takes a host path; ISOs by name from `iso/` |
+| host clipboard | not synced |
+| VM settings | name, OS, CPUs, memory, disk, desktop. No shares, USB, port forwards, bridged, host loopback |
+| limits | VMs, running VMs, CPUs, memory and disk per VM (flags above) |
+
+- Checked again at every `vm_start`: a VM file with a share, USB device, non-NAT network, host loopback, LAN access, the sandbox off or a disk outside its folder doesn't start. You can still edit a playground VM file by hand; anything outside the policy stops it from starting.
+- A playground guest is as isolated as any vroom guest ([SECURITY.md](SECURITY.md#mcp-vroom-mcp)).
+
+## Files
+
+```text
+<playground>/.vroom-playground   marks the folder (an existing folder without it must be empty)
+<playground>/vms/<name>/         the VM: <name>.toml, disks, <name>.state/
+<playground>/run/<name>.log      serial console and notes since the last start
+<playground>/run/<name>.account  the guest's user and password (0600)
+<playground>/iso/                Windows ISOs you put there
+```
+
+## Limits
+
+- No debugger (`vroom-lab`): its commands take host paths (`guest.upload`, `vm.screenshot`, `fuzz.*`).
+- No window on a playground VM while the agent runs it: `vm_screenshot`. Stopped, it opens like any VM (`vroom-gui <playground>/vms/x/x.toml`).
+- NAT only: guests don't see each other. Files go through `guest_copy`.
+- Disk use: VM count × disk size; a VM pauses when the host has under 2 GiB free. `run/<name>.log` grows with the serial console until the next start.
+- Any process of the host user can use the socket (as with the control socket); any process in the agent's VM can use its loopback port. Browsers there are refused (`Origin`, `Host`, content type).
+
+## Test
+
+```bash
+cargo test -p vroom-cli mcp
+scripts/mcp-agent-smoke.py --key-file KEY --model MODEL "make an Ubuntu VM, run uname -a in it, delete it" -- target/release/vroom mcp --root /tmp/pg
+```

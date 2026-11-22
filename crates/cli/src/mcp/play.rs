@@ -7,7 +7,6 @@
 //! <root>/vms/<name>/            a VM (vroom new --ready)
 //! <root>/run/<name>.in          its console (FIFO): Ctrl-A keys
 //! <root>/run/<name>.log         serial console and notes, since its start
-//! <root>/run/<name>.clip        its "host clipboard": never the real one
 //! <root>/run/<name>.pid|.create.log|.account   its creation
 //! <root>/iso/                   installer ISOs the user put there
 //! <root>/tmp/                   files on their way between guests
@@ -36,7 +35,7 @@ pub const SELF: &str = "self";
 const COPY_MAX: u64 = 4 << 30;
 /// Most bytes `guest_write_file` takes and `guest_read_file` gives.
 pub const FILE_MAX: u64 = 8 << 20;
-const RUN_FILES: [&str; 6] = ["in", "log", "clip", "pid", "create.log", "account"];
+const RUN_FILES: [&str; 5] = ["in", "log", "pid", "create.log", "account"];
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -452,7 +451,8 @@ impl Playground {
             return Err(format!("{} VMs run at most at once: vm_stop one", self.limits.max_running));
         }
         let mut cmd = Command::new(&self.exe);
-        cmd.arg("run").arg(self.config(name)?).arg("--host-clipboard-file").arg(self.run_file(name, "clip"));
+        // Headless `vroom run` would sync the host's clipboard.
+        cmd.arg("run").arg(self.config(name)?).arg("--no-clipboard");
         if let Some(s) = snapshot {
             if !self.snapshot_names(name)?.iter().any(|n| n == s) {
                 return Err(format!("{name} has no snapshot {s:?} (vm_info lists them)"));
