@@ -9,7 +9,8 @@
 # pkg-config llvm llvm@15 molten-vk lld uv libusb swtpm.
 #
 # Usage: scripts/app.sh [--install] [--no-build] [--sign=IDENTITY]
-#   --install    also copy it to /Applications (replaces an older copy)
+#   --install    also copy it to /Applications, owned by root (sudo): your
+#                account can't change it (replaces an older copy)
 #   --no-build   package what target/ has
 #   CARGO_TARGET_DIR=dir  Rust binaries built there (a VM runs from target/)
 #   --sign=ID    a keychain identity (`security find-identity -v -p codesigning`)
@@ -143,8 +144,11 @@ if [ $install = 1 ]; then
     echo "$running" | sed 's|^|  |' >&2
     exit 1
   fi
-  rm -rf "$dest"
-  ditto "$app" "$dest"
+  echo "installing $dest as root (sudo may ask for your password)"
+  sudo rm -rf /Applications/vroom.app
+  sudo ditto "$app" "$dest"
+  sudo chown -R root:wheel "$dest"
+  sudo chmod -R go-w "$dest"
   # Tell Finder about the new copy (icon, Open With).
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$dest" 2>/dev/null || true
   echo "installed: $dest"

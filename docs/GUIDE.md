@@ -4,13 +4,15 @@
 
 ```bash
 xcodebuild -downloadComponent MetalToolchain   # Xcode 26: separate download
+scripts/setup-brew.sh [dev]  # Homebrew + the packages below, owned by user dev (or: brew install ...)
 brew install qemu meson ninja bison pkg-config llvm llvm@15 molten-vk lld uv libusb swtpm
-cargo install cargo-xwin
-scripts/app.sh --install     # vroom.app, in /Applications
+cargo install --locked cargo-xwin
+scripts/app.sh --install     # vroom.app, in /Applications, owned by root
 scripts/build.sh [--release] # just vroom + vroom-gui, into target/debug (target/release)
 ```
 
 - Needs full Xcode (not just the command line tools) and rustup.
+- `setup-brew.sh`: `dev` is a standard user you create first. Your account runs Homebrew's tools but can't change them; `brew` becomes `sudo -u dev brew`. Homebrew.pkg: newest release >= 7 days old, signature checked.
 - qemu: its UEFI firmware (used before the app's own) and qemu-img (disk repairs). libusb, swtpm: copied into the app. The rest builds 3D and the guest tools.
 - Metal toolchain: ANGLE compiles Metal shaders; Xcode 26 no longer ships `metal`. Check: `xcrun metal --version`.
 - Mesa/virglrenderer code generators run on a pinned Python that uv fetches into `target/pyenv` (`scripts/pyenv.sh`), not PATH `python3`. Why: Homebrew python's `pyexpat` can be built against a newer libexpat than the `/usr/lib` one it loads; `python3 -m venv` then dies in `ensurepip`.
@@ -18,7 +20,7 @@ scripts/build.sh [--release] # just vroom + vroom-gui, into target/debug (target
 
 ## The Mac app
 
-`scripts/app.sh` → `target/dist.noindex/vroom.app`. `--install` copies it to `/Applications` (refused while VMs run from there). `--no-build`: package what `target/` has.
+`scripts/app.sh` → `target/dist.noindex/vroom.app`. `--install` copies it to `/Applications`, owned by root (sudo; refused while VMs run from there). `--no-build`: package what `target/` has.
 
 - Spotlight skips `.noindex`: it offers only the installed app.
 - Contents: 3D (ANGLE, DXMT, virglrenderer), libusb, swtpm, guest tools with Windows 3D drivers, virtio-win drivers, WinFsp, UEFI firmware with and without Secure Boot. Another Mac needs no Homebrew. Pinned downloads: `scripts/fetch.sh` → `target/downloads/`.

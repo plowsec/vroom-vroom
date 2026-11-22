@@ -65,9 +65,10 @@ Not yet: x86_64 hosts (builds, can't run VMs).
 
 ```bash
 xcodebuild -downloadComponent MetalToolchain
+scripts/setup-brew.sh        # Homebrew + packages, owned by a standard user "dev" (or: brew install below)
 brew install qemu meson ninja bison pkg-config llvm llvm@15 molten-vk lld uv libusb swtpm
-cargo install cargo-xwin
-scripts/app.sh --install     # vroom.app with 3D and guest tools, in /Applications
+cargo install --locked cargo-xwin
+scripts/app.sh --install     # vroom.app with 3D and guest tools, in /Applications (root-owned)
 ```
 
 First build fetches and builds the 3D libraries and Windows drivers: ~1 h. Later builds redo only what changed.
