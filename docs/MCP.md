@@ -57,7 +57,9 @@ claude mcp add --transport http vroom http://127.0.0.1:7777/mcp
 | `guest_write_file`, `guest_read_file` | up to 8 MiB, inline |
 | `guest_copy` | a file between two guests, up to 4 GiB; `self` = the agent's own VM (tunnel only) |
 
-Windows: put the ISO in `<playground>/iso/` (a copy, not a link; `cp -c` clones on APFS).
+- Windows: put the ISO in `<playground>/iso/` (a copy, not a link; `cp -c` clones on APFS).
+- Linux guests: `guest_exec` and the file tools act as real root (a transient `systemd-run` service in `/root`), not in the guest agent's sandbox: network, `/root`, `/home`, the real `/tmp` all work. `vroom guest exec` stays sandboxed.
+- A command is killed at `timeout_s` (≤3600). Longer jobs: start them in the background in the guest, poll.
 
 ## What the agent gets
 
@@ -97,3 +99,5 @@ Windows: put the ISO in `<playground>/iso/` (a copy, not a link; `cp -c` clones 
 cargo test -p vroom-cli mcp
 scripts/mcp-agent-smoke.py --key-file KEY --model MODEL "make an Ubuntu VM, run uname -a in it, delete it" -- target/release/vroom mcp --root /tmp/pg
 ```
+
+`mcp-agent-smoke.py`: a model (OpenRouter) drives the stdio server; exit 0 when it reports `DONE`.

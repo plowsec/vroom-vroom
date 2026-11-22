@@ -134,10 +134,40 @@ fn tail(p: &Path, max: u64) -> String {
     clean(&b)
 }
 
-/// Guest bytes as text for a client: no control characters but newline
-/// and tab (the text may end up on someone's terminal).
+/// Guest bytes as text for a client: no escape sequences, no control
+/// characters but newline and tab (the text may end up on a terminal).
 pub fn clean(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+    let s = String::from_utf8_lossy(b);
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\x1b' => match it.peek() {
+                // CSI: to its final byte.
+                Some('[') => {
+                    it.next();
+                    for c in it.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC, DCS, SOS, PM, APC: to BEL or ST.
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    while let Some(c) = it.next() {
+                        if c == '\x07' || (c == '\x1b' && it.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -369,7 +399,7 @@ impl Playground {
                     v["memory_mib"] = json!(c.memory_mib);
                 }
                 v["snapshots"] = json!(self.snapshot_names(name)?);
-                v["console_tail"] = json!(self.scrub(&tail(&self.run_file(name, "log"), 3000)));
+                v["console_tail"] = json!(self.scrub(&tail(&self.run_file(name, "log"), 4000)));
             }
         }
         Ok(v)
@@ -643,6 +673,8 @@ impl Playground {
     fn guest(&self, vm: &str, or_self: bool) -> Result<Guest, String> {
         let config = if vm == SELF && or_self {
             self.agent_vm.clone().ok_or("`self` is unknown here: the host didn't open this with `vroom mcp tunnel`")?
+        } else if vm == SELF {
+            return Err("`self` (your own VM) works in guest_copy only".into());
         } else {
             self.running(vm)?;
             self.config(vm)?
@@ -686,7 +718,7 @@ impl Playground {
         // The agent doesn't see /root, /home or the real /tmp: a hard link
         // in its folder, or (another file system) what we'd read of it.
         let (stage, from) = (stage()?, sh_quote(path));
-        self.root_sh(g, &format!("[ -f {from} ] || {{ echo {from}: no such file >&2; exit 1; }}; ln -Lf -- {from} {stage} 2>/dev/null || head -c {} -- {from} > {stage}", max + 1))?;
+        self.root_sh(g, &format!("[ -f {from} ] || {{ echo {from}: not a file >&2; exit 1; }}; ln -Lf -- {from} {stage} 2>/dev/null || head -c {} -- {from} > {stage}", max + 1))?;
         let r = self.connect(g).and_then(|mut s| guest::fetch(&mut s, stage.clone(), to, max));
         let _ = self.root_sh(g, &format!("rm -f -- {stage}"));
         r
@@ -889,6 +921,7 @@ mod tests {
 
     #[test]
     fn guest_text_loses_its_control_characters() {
-        assert_eq!(clean(b"a\x1b]52;c;eA==\x07b\r\n\tc\xff"), "a]52;c;eA==b\n\tc\u{fffd}");
+        assert_eq!(clean(b"a\x1b]52;c;eA==\x07b\r\n\tc\xff"), "ab\n\tc\u{fffd}");
+        assert_eq!(clean(b"[\x1b[0;32m  OK  \x1b[0m] up\x1b]0;t\x1b\\!\x1bP1$r\x1b\\\x00\x7f"), "[  OK  ] up!");
     }
 }

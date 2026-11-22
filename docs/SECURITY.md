@@ -661,7 +661,8 @@ An agent drives VMs through MCP ([MCP.md](MCP.md)). The agent is not trusted wit
 - Headless `vroom run` syncs the host clipboard; playground VMs run with `--no-clipboard` (no provider, no pasteboard in the sandbox).
 - The playground folder: made by us, or empty when first given (never a home folder or the app's VM library). `vm_delete` removes only a real folder right below `<playground>/vms`, never through a link (tested).
 - Files between guests (`guest_copy`) pass through `<playground>/tmp` (0600, removed after), capped at 4 GiB. Inline files ≤8 MiB.
-- Guest output reaches the client without control characters; host paths in errors become `<playground>` and `~`.
+- Linux guests: commands and file moves run as a transient root service in the guest (`systemd-run`), files staged in the agent's own folder (`/var/lib/vroom-agent/mcp-*`, removed after). Guest-side only: nothing new on the host.
+- Guest output reaches the client without escape sequences or control characters; host paths in errors become `<playground>` and `~`.
 - VMM pids for power off come from the state lock (VMM-writable): signalled only if that process is `vroom`.
 - Transport: stdio, or an owner-only Unix socket. Any process of the user can connect, as with the control socket.
 - `vroom mcp tunnel VM`: the host runs `ssh -N -R 127.0.0.1:<port>:<socket>` to the guest. Host dials guest; no host listener on a network, no host credential in the guest, VM file and VMM sandbox unchanged. Not done through the VMM on purpose: the VMM never acts on what a guest sends.
