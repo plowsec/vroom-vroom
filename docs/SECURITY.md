@@ -663,14 +663,23 @@ An agent drives VMs through MCP ([MCP.md](MCP.md)). The agent is not trusted wit
 - Files between guests (`guest_copy`) pass through `<playground>/tmp` (0600, removed after), capped at 4 GiB. Inline files ≤8 MiB.
 - Linux guests: commands and file moves run as a transient root service in the guest (`systemd-run`), files staged in the agent's own folder (`/var/lib/vroom-agent/mcp-*`, removed after). Guest-side only: nothing new on the host.
 - Guest output reaches the client without escape sequences or control characters; host paths in errors become `<playground>` and `~`.
-- VMM pids for power off come from the state lock (VMM-writable): signalled only if that process is `vroom`.
+- VMM pids for power off come from the state lock (VMM-writable): signalled only if that process is `vroom` or `vroom-lab`.
 - Transport: stdio, or an owner-only Unix socket. Any process of the user can connect, as with the control socket.
 - `vroom mcp tunnel VM`: the host runs `ssh -N -R 127.0.0.1:<port>:<socket>` to the guest. Host dials guest; no host listener on a network, no host credential in the guest, VM file and VMM sandbox unchanged. Not done through the VMM on purpose: the VMM never acts on what a guest sends.
 - In the agent's guest the loopback port takes any local process. A web page there must not drive it: `Origin` present, `Host` not loopback, or a body that isn't `application/json` (no preflight is answered) are refused (tested). Lines mode starts with `{`: an HTTP request can't fall into it.
-- Not exposed: `vroom-lab` (its commands read and write host paths), the app's VMs, VM file edits, shares, USB, bridged and host-only networks.
+- Not exposed: the app's VMs, VM file edits, shares, USB, bridged and host-only networks.
+- Debugger (`vroom mcp --debugger`, off by default): the agent runs playground VMs under `vroom-lab --jail`.
+  - **The lab doesn't sandbox its VMM.** A guest that breaks a device model under the lab has the user's rights. The flag is the user accepting that for the playground. Without it the `debug_*` tools aren't listed and refuse.
+  - `--jail` (in the lab, `agent.rs: confine`, tested): every `path` argument becomes a name under `<state>/exports` (plain components, no link on the way); `vm.restore` takes a name of `<state>/snapshots` or a path under exports; `fuzz.*` is refused and hidden (its harness names host files and starts processes).
+  - The lab's socket: `<socket dir>/<hash of the state dir>.lab`, derived, not read from the state dir. The lab binary: `$VROOM_LAB`, `target/research/<profile>/`, or beside `vroom`; never a name the client gives.
+  - `debug_get_file` reads only plain files (one name, no link) under exports, into a guest. The lab's answers reach the client with host paths as `<playground>`, `~`, `<tmp>`.
+  - The VM file passes the same audit as `vm_start`. The lab sets no clipboard provider. Its guest memory and register writes are the debugger's purpose: guest-side.
+  - `guest.update_tools` installs the host's built guest tools (`target/guest-tools`) in the guest: host to guest only.
 
 Known gaps:
 
+- Under `--debugger`, VM isolation rests on Hypervisor.framework and the device models alone (no seatbelt). Don't debug a guest you expect to attack the VMM.
+- Lab snapshots, dumps and exports have no quota either.
 - Disk: bounded by VM count × disk size and the low-space pause, not by a quota. `run/<name>.log` grows with guest serial output.
 - The agent's own VM is as exposed to the agent as any machine it runs on: its files, its network (NAT: your LAN unless `block_private`), whatever you share with it.
 

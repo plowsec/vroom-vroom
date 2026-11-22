@@ -187,9 +187,10 @@ claude mcp add vroom -- /Applications/vroom.app/Contents/MacOS/vroom mcp    # ag
 vroom mcp tunnel claude            # agent inside the VM "claude": the host dials its SSH, open until Ctrl-C
 claude mcp add --transport http vroom http://127.0.0.1:7777/mcp             # in that guest, once
 vroom mcp list                     # the playground's VMs
+vroom mcp --debugger ...           # + the kernel debugger (vroom-lab); VMs under it run unsandboxed
 ```
 
-- Tools, limits, what the agent can't do: [MCP.md](docs/MCP.md).
+- Tools, limits, what the agent can't do: [MCP.md](docs/MCP.md). A prompt that teaches Claude the tools: [MCP-PROMPT.md](docs/MCP-PROMPT.md).
 
 ### Debugger: `vroom-rpc`
 

@@ -103,6 +103,16 @@ impl Playground {
         hostile::socket_path(&self.state_dir(name)?, "lab").map_err(|e| e.to_string())
     }
 
+    /// Remove the lab's log for `name` (`<socket>.log`, in our socket
+    /// folder): while the VM's folder is still there to name it.
+    pub(super) fn drop_lab_log(&self, name: &str) {
+        let Ok(socket) = self.lab_socket(name) else { return };
+        let log = PathBuf::from(format!("{}.log", socket.display()));
+        if hostile::plain_file(&log) {
+            let _ = std::fs::remove_file(&log);
+        }
+    }
+
     fn exports(&self, name: &str) -> Result<PathBuf, String> {
         Ok(self.state_dir(name)?.join("exports"))
     }
@@ -169,11 +179,8 @@ impl Playground {
         // The socket's name comes from the folder's real path: have it.
         hostile::ensure_dir(&st, 0o700).map_err(|e| self.scrub(&e.to_string()))?;
         let socket = self.lab_socket(name)?;
-        // The lab appends to <socket>.log: this start's only.
-        let log = PathBuf::from(format!("{}.log", socket.display()));
-        if hostile::plain_file(&log) {
-            let _ = std::fs::remove_file(&log);
-        }
+        // The lab appends to its log: this start's only.
+        self.drop_lab_log(name);
         let mut cmd = Command::new(lab);
         cmd.arg(self.config(name)?);
         if let Some(s) = snapshot {

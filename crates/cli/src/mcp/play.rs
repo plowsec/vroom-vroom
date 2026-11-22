@@ -615,6 +615,7 @@ impl Playground {
                 if std::fs::canonicalize(&dir).ok().as_deref() != Some(&*vms.join(name)) || dir.parent() != Some(&*vms) || !self.root.join(MARKER).is_file() {
                     return Err(format!("{name}: not a folder of this playground"));
                 }
+                self.drop_lab_log(name);
                 std::fs::remove_dir_all(&dir).map_err(|e| self.scrub(&format!("{name}: {e}")))?;
             }
             Ok(_) => return Err(format!("{name}: not a folder")),

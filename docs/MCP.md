@@ -15,7 +15,10 @@ vroom mcp list                    # the playground's VMs and states
 vroom mcp --root DIR ...          # another playground (default: <data>/playground)
 vroom mcp --max-vms 8 --max-running 3 --max-cpus 8 --max-memory-mib 8192 --max-disk-gib 128 ...
 vroom mcp --allow-lan ...         # guests reach your LAN too (default: internet only)
+vroom mcp --debugger ...          # the debug_* tools (vroom-lab): see Debugger
 ```
+
+Teach the agent: paste [MCP-PROMPT.md](MCP-PROMPT.md) into its `CLAUDE.md`.
 
 `<data>`: `~/Library/Application Support/vroom` (Linux: `~/.local/share/vroom`).
 
@@ -56,16 +59,41 @@ claude mcp add --transport http vroom http://127.0.0.1:7777/mcp
 | `guest_exec` | a command as root / SYSTEM; `wait_s` waits for the guest agent |
 | `guest_write_file`, `guest_read_file` | up to 8 MiB, inline |
 | `guest_copy` | a file between two guests, up to 4 GiB; `self` = the agent's own VM (tunnel only) |
+| `debug_*` | the debugger, with `--debugger` only ([below](#debugger)) |
 
 - Windows: put the ISO in `<playground>/iso/` (a copy, not a link; `cp -c` clones on APFS).
 - Linux guests: `guest_exec` and the file tools act as real root (a transient `systemd-run` service in `/root`), not in the guest agent's sandbox: network, `/root`, `/home`, the real `/tmp` all work. `vroom guest exec` stays sandboxed.
 - A command is killed at `timeout_s` (≤3600). Longer jobs: start them in the background in the guest, poll.
 
+## Debugger
+
+`vroom mcp --debugger`: a playground VM under `vroom-lab` ([research/README.md](../research/README.md)) instead of `vroom run`. Off by default: **a VM under the lab runs with an unsandboxed VMM**.
+
+```bash
+research/build.sh --release       # target/research/release/vroom-lab (signed); or VROOM_LAB=PATH
+vroom mcp --debugger ...          # any mode: stdio, serve, tunnel
+```
+
+| Tool | Does |
+|---|---|
+| `debug_start` | a stopped VM under the lab, paused; `snapshot`: from one of its snapshots |
+| `debug_commands` | the lab's commands, short; one command or category in full |
+| `debug_run` | a lab command: `vm.*`, `cpu.*`, `memory.*`, `debug.*`, `guest.*`, `kernel.*` (Windows ARM64), also `results.page`, `jobs.*` |
+| `debug_events` | stops (breakpoint, step, fault); `after` + `wait_ms` waits for the next |
+| `debug_files`, `debug_get_file` | the VM's exports folder; a file of it into a guest (or `self`) |
+| `debug_stop` | power off, end the lab |
+
+- The lab runs with `--jail`: a file argument is a name under `<vm>.state/exports`, `vm.restore` takes this VM's snapshots, no fuzzer (`fuzz.*`).
+- `guest_exec`, the file tools and `vm_screenshot` work on a VM under the lab while it isn't paused. `vm_snapshot`, `vm_reset`, `vm_stop` (but `poweroff`) answer with the lab command to use.
+- The VM file is checked as at `vm_start`; NAT, no LAN and no clipboard stay. The lab counts as a running VM.
+- Linux guests: registers, memory, breakpoints by address (`/proc/kallsyms`). Symbols, processes, modules: Windows only.
+- Log: `$TMPDIR/vroom/<hash>.lab.log`. Serial console: `vm_info`.
+
 ## What the agent gets
 
 | | |
 |---|---|
-| VMs | only those in the playground, made from vroom's template: NAT, no LAN, sandboxed VMM |
+| VMs | only those in the playground, made from vroom's template: NAT, no LAN, sandboxed VMM (not under `--debugger`) |
 | your VMs, the app's library | not reachable; the agent's own VM only as `self` in `guest_copy` |
 | host files | none: no tool takes a host path; ISOs by name from `iso/` |
 | host clipboard | not synced |
@@ -87,7 +115,7 @@ claude mcp add --transport http vroom http://127.0.0.1:7777/mcp
 
 ## Limits
 
-- No debugger (`vroom-lab`): its commands take host paths (`guest.upload`, `vm.screenshot`, `fuzz.*`).
+- Debugger: opt-in, unsandboxed VMM, no fuzzer. Tested on an Ubuntu guest; `kernel.*` on Windows through MCP is not.
 - No window on a playground VM while the agent runs it: `vm_screenshot`. Stopped, it opens like any VM (`vroom-gui <playground>/vms/x/x.toml`).
 - NAT only: guests don't see each other. Files go through `guest_copy`.
 - Disk use: VM count × disk size; a VM pauses when the host has under 2 GiB free. `run/<name>.log` grows with the serial console until the next start.
@@ -100,4 +128,4 @@ cargo test -p vroom-cli mcp
 scripts/mcp-agent-smoke.py --key-file KEY --model MODEL "make an Ubuntu VM, run uname -a in it, delete it" -- target/release/vroom mcp --root /tmp/pg
 ```
 
-`mcp-agent-smoke.py`: a model (OpenRouter) drives the stdio server; exit 0 when it reports `DONE`.
+`mcp-agent-smoke.py`: a model (OpenRouter) drives the stdio server; exit 0 when it reports `DONE`. Debugger: add `--debugger` after `mcp` and ask for a breakpoint in the task.
