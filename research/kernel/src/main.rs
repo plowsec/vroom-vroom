@@ -34,6 +34,11 @@ struct Args {
     /// return once the agent socket accepts. Log: the socket path + ".log".
     #[arg(long, requires = "agent_socket")]
     daemon: bool,
+    /// Agents can't name host files: their file arguments are names under
+    /// the VM's exports folder, snapshots are this VM's, the fuzzer is off
+    /// (`vroom mcp` starts labs like this).
+    #[arg(long, requires = "agent_socket")]
+    jail: bool,
 }
 
 /// `--restore`'s folder: as given, or a snapshot of this VM by name.
@@ -3217,7 +3222,11 @@ fn run(args: Args) -> Result<(), String> {
     let _endpoint = match &args_agent_socket {
         Some(path) => {
             let (forward, requests) = mpsc::channel();
-            let endpoint = agent::start(path, forward)?;
+            let jail = args.jail.then(|| agent::Jail { exports: session.exports.clone(), snapshots: session.state_dir.join("snapshots") });
+            if let Some(j) = &jail {
+                std::fs::create_dir_all(&j.exports).map_err(|e| e.to_string())?;
+            }
+            let endpoint = agent::start(path, forward, jail)?;
             let tx = tx.clone();
             std::thread::spawn(move || {
                 for request in requests {

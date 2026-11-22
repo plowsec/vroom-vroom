@@ -377,6 +377,62 @@ fn describe_command(c: &Command) -> Value {
     })
 }
 
+/// A jailed lab (`--jail`): for agents that mustn't name host files
+/// (`vroom mcp`). File arguments are names under the VM's exports
+/// folder, a restore takes one of this VM's snapshots or one saved there,
+/// and the fuzzer (its harness names files of its own) is off.
+#[derive(Debug, Clone)]
+pub struct Jail {
+    pub exports: PathBuf,
+    pub snapshots: PathBuf,
+}
+
+/// `name` below `dir`: plain names only, and no link on the way (the
+/// last name included).
+fn inside(dir: &Path, name: &str) -> Option<PathBuf> {
+    let rel = Path::new(name);
+    if name.is_empty() || !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let mut p = dir.to_path_buf();
+    for c in rel.components() {
+        p.push(c);
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return None;
+        }
+    }
+    Some(p)
+}
+
+/// A command's arguments as a jailed lab takes them: each file argument
+/// becomes its full path inside the jail, or the command is refused.
+fn confine(c: &Command, args: &mut Map<String, Value>, jail: &Jail) -> Result<(), Error> {
+    let bad = |what: &str| error(INVALID_PARAMS, format!("{}: {what}", c.name));
+    if c.category == "fuzz" {
+        return Err(bad("the fuzzer is off in a jailed lab"));
+    }
+    for p in c.params.iter().filter(|p| p.kind == "path") {
+        let Some(v) = args.get(p.name).filter(|v| !v.is_null()) else { continue };
+        let full = v
+            .as_str()
+            .and_then(|s| inside(&jail.exports, s))
+            .ok_or_else(|| bad(&format!("{}: a file name under the lab's exports folder (no absolute path, no .., no link)", p.name)))?;
+        args.insert(p.name.into(), json!(full));
+    }
+    // `name` is looked up as a folder first: only this VM's snapshots.
+    if c.name == "vm.restore" {
+        if let Some(v) = args.get("name").filter(|v| !v.is_null()) {
+            let full = v
+                .as_str()
+                .filter(|s| !s.contains('/') && !s.starts_with('.'))
+                .and_then(|s| inside(&jail.snapshots, s))
+                .ok_or_else(|| bad("name: one of this VM's snapshots (vm.snapshots)"))?;
+            args.insert("name".into(), json!(full));
+        }
+    }
+    Ok(())
+}
+
 fn check_args(c: &Command, args: &Map<String, Value>) -> Result<(), Error> {
     for name in args.keys() {
         if !c.params.iter().any(|p| p.name == name) {
@@ -422,9 +478,32 @@ pub struct Shared {
     jobs: Mutex<HashMap<String, Job>>,
     counter: AtomicU64,
     fuzz: Option<PathBuf>,
+    jail: Option<Jail>,
 }
 
 impl Shared {
+    /// Checked arguments, as this lab takes them.
+    fn admit(&self, c: &Command, args: &mut Map<String, Value>) -> Result<(), Error> {
+        check_args(c, args)?;
+        match &self.jail {
+            Some(jail) => confine(c, args, jail),
+            None => Ok(()),
+        }
+    }
+
+    /// A command as `commands.list` shows it here.
+    fn describe(&self, c: &Command) -> Value {
+        let mut d = describe_command(c);
+        if self.jail.is_some() {
+            for (p, shown) in c.params.iter().zip(d["params"].as_array_mut().into_iter().flatten()) {
+                if p.kind == "path" {
+                    shown["help"] = json!("a file name under the lab's exports folder");
+                }
+            }
+        }
+        d
+    }
+
     fn handle(&self, kind: &str) -> String {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
@@ -755,7 +834,8 @@ impl Connection {
                     "vm": status,
                     "categories": categories,
                     "commands": COMMANDS.len(),
-                    "fuzzer": self.shared.fuzz.as_ref().map(|p| p.display().to_string()),
+                    "fuzzer": self.shared.fuzz.as_ref().filter(|_| self.shared.jail.is_none()).map(|p| p.display().to_string()),
+                    "jailed": self.shared.jail.is_some(),
                     "notes": [
                         "Addresses are integers or \"0x...\" strings; results give integers.",
                         "Inspection (kernel.*, memory.*, cpu.*, debug.*) needs a paused VM: vm.pause, or wait for a stop with events.poll after vm.resume.",
@@ -772,7 +852,9 @@ impl Connection {
             "commands.list" => {
                 allow(&params, &["category"])?;
                 let category = params.get("category").and_then(Value::as_str).unwrap_or("");
-                Ok(Value::Array(COMMANDS.iter().filter(|c| category.is_empty() || c.category == category).map(describe_command).collect()))
+                let jailed = self.shared.jail.is_some();
+                let shown = COMMANDS.iter().filter(|c| (category.is_empty() || c.category == category) && !(jailed && c.category == "fuzz"));
+                Ok(Value::Array(shown.map(|c| self.shared.describe(c)).collect()))
             }
             "commands.run" => {
                 allow(&params, &["command", "args", "limit"])?;
@@ -780,7 +862,7 @@ impl Connection {
                 if let Some(name) = params.get("command").and_then(Value::as_str).filter(|n| METHODS.contains(n)) {
                     return self.call(name, params.get("args").unwrap_or(&Value::Null));
                 }
-                let (command, args) = command_args(&params)?;
+                let (command, args) = self.command_args(&params)?;
                 if command.job_only {
                     return Err(error(INVALID_PARAMS, format!("{} is long running: start it with jobs.start", command.name)));
                 }
@@ -807,7 +889,7 @@ impl Connection {
             }
             "jobs.start" => {
                 allow(&params, &["command", "args"])?;
-                let (command, args) = command_args(&params)?;
+                let (command, args) = self.command_args(&params)?;
                 self.start_job(command, args, &actor)
             }
             "jobs.status" | "jobs.result" | "jobs.cancel" => {
@@ -823,7 +905,8 @@ impl Connection {
                 if command.job_only {
                     return Err(error(INVALID_PARAMS, format!("{} is long running: start it with jobs.start", command.name)));
                 }
-                check_args(command, &params)?;
+                let mut params = params;
+                self.shared.admit(command, &mut params)?;
                 let value = self.shared.run(command, params).map_err(|e| error(INTERNAL_ERROR, e))?;
                 Ok(self.shared.finish(value, DEFAULT_ITEMS, &actor))
             }
@@ -915,12 +998,14 @@ impl Connection {
     }
 }
 
-fn command_args(params: &Map<String, Value>) -> Result<(&'static Command, Map<String, Value>), Error> {
-    let name = params.get("command").and_then(Value::as_str).ok_or_else(|| error(INVALID_PARAMS, "missing command"))?;
-    let command = find(name)?;
-    let args = param_object(params.get("args").unwrap_or(&Value::Null))?;
-    check_args(command, &args)?;
-    Ok((command, args))
+impl Connection {
+    fn command_args(&self, params: &Map<String, Value>) -> Result<(&'static Command, Map<String, Value>), Error> {
+        let name = params.get("command").and_then(Value::as_str).ok_or_else(|| error(INVALID_PARAMS, "missing command"))?;
+        let command = find(name)?;
+        let mut args = param_object(params.get("args").unwrap_or(&Value::Null))?;
+        self.shared.admit(command, &mut args)?;
+        Ok((command, args))
+    }
 }
 
 fn last_lines(text: &str, n: usize) -> String {
@@ -1034,7 +1119,7 @@ fn find_fuzzer() -> Option<PathBuf> {
 }
 
 /// Listen on `path` (owner-only); debugger commands go to `forward`.
-pub fn start(path: &Path, forward: mpsc::Sender<Forward>) -> Result<Endpoint, String> {
+pub fn start(path: &Path, forward: mpsc::Sender<Forward>, jail: Option<Jail>) -> Result<Endpoint, String> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -1062,6 +1147,7 @@ pub fn start(path: &Path, forward: mpsc::Sender<Forward>) -> Result<Endpoint, St
         jobs: Mutex::default(),
         counter: AtomicU64::new(1),
         fuzz: find_fuzzer(),
+        jail,
     });
     std::thread::Builder::new()
         .name("agent-rpc".into())
@@ -1087,8 +1173,75 @@ mod tests {
 
     fn connection() -> (Connection, mpsc::Receiver<Forward>) {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared { forward: tx, results: Mutex::default(), jobs: Mutex::default(), counter: AtomicU64::new(1), fuzz: None });
+        let shared = Arc::new(Shared { forward: tx, results: Mutex::default(), jobs: Mutex::default(), counter: AtomicU64::new(1), fuzz: None, jail: None });
         (Connection { shared, actor: None }, rx)
+    }
+
+    #[test]
+    fn a_jailed_lab_takes_file_names_under_its_exports_only() {
+        let d = std::env::temp_dir().join(format!("vroom-lab-jail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("exports")).unwrap();
+        std::fs::create_dir_all(d.join("snapshots/snap-1")).unwrap();
+        let d = std::fs::canonicalize(&d).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", d.join("exports/link")).unwrap();
+        std::os::unix::fs::symlink("/etc", d.join("exports/dir")).unwrap();
+        let jail = Jail { exports: d.join("exports"), snapshots: d.join("snapshots") };
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared { forward: tx, results: Mutex::default(), jobs: Mutex::default(), counter: AtomicU64::new(1), fuzz: None, jail: Some(jail) });
+        let mut c = Connection { shared, actor: None };
+        call(&mut c, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"actor":"a"}}"#);
+        let run = |c: &mut Connection, command: &str, args: Value| call(c, &json!({"jsonrpc":"2.0","id":2,"method":"commands.run","params":{"command":command,"args":args}}).to_string());
+        // Nothing of these reaches the lab.
+        for (command, args) in [
+            ("guest.upload", json!({"host_path": "/etc/passwd", "guest_path": "/x"})),
+            ("guest.upload", json!({"host_path": "../../../etc/passwd", "guest_path": "/x"})),
+            ("guest.upload", json!({"host_path": "link", "guest_path": "/x"})),
+            ("guest.upload", json!({"host_path": "dir/passwd", "guest_path": "/x"})),
+            ("guest.download", json!({"guest_path": "/x", "host_path": "/tmp/out"})),
+            ("vm.screenshot", json!({"path": "/tmp/s.png"})),
+            ("vm.screenshot", json!({"path": ""})),
+            ("vm.screenshot", json!({"path": 7})),
+            ("vm.snapshot", json!({"path": "/tmp/snap"})),
+            ("vm.restore", json!({"name": "/other/vm.state/snapshots/snap-9"})),
+            ("vm.restore", json!({"name": "../snapshots/snap-1"})),
+            ("vm.restore", json!({"path": "/other/vm.state/snapshots/snap-9"})),
+            ("kernel.image", json!({"base": 1, "path": "/etc/passwd"})),
+            ("kernel.export", json!({"base": 1, "path": "a/../../x"})),
+            ("fuzz.check", json!({"harness": "h.json"})),
+            ("fuzz.coverage", json!({"run": "run"})),
+        ] {
+            let r = run(&mut c, command, args.clone());
+            assert_eq!(r["error"]["code"], INVALID_PARAMS, "{command} {args}: {r}");
+        }
+        let as_method = call(&mut c, r#"{"jsonrpc":"2.0","id":3,"method":"vm.screenshot","params":{"path":"/tmp/s.png"}}"#);
+        assert_eq!(as_method["error"]["code"], INVALID_PARAMS);
+        let job = call(&mut c, r#"{"jsonrpc":"2.0","id":4,"method":"jobs.start","params":{"command":"fuzz.run","args":{"harness":"h","seed":"s","output":"o"}}}"#);
+        assert_eq!(job["error"]["code"], INVALID_PARAMS);
+        assert!(rx.try_recv().is_err());
+        // What does: full paths inside the jail.
+        let lab = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                let f = rx.recv().unwrap();
+                seen.push(f.request.clone());
+                f.reply.send(Ok(json!(true))).unwrap();
+            }
+            seen
+        });
+        run(&mut c, "vm.screenshot", json!({"path": "shots/a.png"}));
+        run(&mut c, "vm.restore", json!({"name": "snap-1"}));
+        run(&mut c, "memory.read_physical", json!({"address": "0x1000"}));
+        let seen = lab.join().unwrap();
+        assert_eq!(seen[0]["path"], json!(d.join("exports/shots/a.png")));
+        assert_eq!(seen[1]["name"], json!(d.join("snapshots/snap-1")));
+        assert_eq!(seen[2]["address"], "0x1000");
+        let list = call(&mut c, r#"{"jsonrpc":"2.0","id":5,"method":"commands.list"}"#);
+        let list = list["result"].as_array().unwrap();
+        assert!(!list.is_empty() && list.iter().all(|c| c["category"] != "fuzz"));
+        let shot = list.iter().find(|c| c["name"] == "vm.screenshot").unwrap();
+        assert_eq!(shot["params"][0]["help"], "a file name under the lab's exports folder");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn call(c: &mut Connection, line: &str) -> Value {
