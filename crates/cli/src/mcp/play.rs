@@ -32,7 +32,7 @@ const GUEST_USER: &str = "vroom";
 /// The MCP client's own VM, in `guest_copy`.
 pub const SELF: &str = "self";
 /// Most bytes `guest_copy` moves.
-const COPY_MAX: u64 = 4 << 30;
+pub(super) const COPY_MAX: u64 = 4 << 30;
 /// Most bytes `guest_write_file` takes and `guest_read_file` gives.
 pub const FILE_MAX: u64 = 8 << 20;
 const RUN_FILES: [&str; 5] = ["in", "log", "pid", "create.log", "account"];
@@ -45,14 +45,16 @@ pub struct Limits {
     pub max_memory_mib: u64,
     pub max_disk_gib: u64,
     pub allow_lan: bool,
+    /// `debug_*` tools: VMs under `vroom-lab`, whose VMM isn't sandboxed.
+    pub debugger: bool,
 }
 
 #[derive(Debug)]
 pub struct Playground {
     root: PathBuf,
-    limits: Limits,
+    pub(super) limits: Limits,
     /// This `vroom`: it makes and runs the VMs.
-    exe: PathBuf,
+    pub(super) exe: PathBuf,
     /// The MCP client's VM file (`vroom mcp tunnel`).
     agent_vm: Option<PathBuf>,
     /// One create, start, stop or delete at a time.
@@ -70,7 +72,7 @@ pub enum State {
 }
 
 impl State {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             State::Creating => "creating",
             State::Failed => "failed",
@@ -96,7 +98,7 @@ fn name_ok(n: &str) -> bool {
 
 /// The file name of a process's executable.
 #[cfg(target_os = "macos")]
-fn exe_name(pid: u32) -> Option<String> {
+pub(super) fn exe_name(pid: u32) -> Option<String> {
     let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: the buffer is as large as the call allows.
     let n = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
@@ -107,11 +109,11 @@ fn exe_name(pid: u32) -> Option<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn exe_name(pid: u32) -> Option<String> {
+pub(super) fn exe_name(pid: u32) -> Option<String> {
     std::fs::read_link(format!("/proc/{pid}/exe")).ok()?.file_name().map(|f| f.to_string_lossy().into_owned())
 }
 
-fn random_hex(bytes: usize) -> Result<String, String> {
+pub(super) fn random_hex(bytes: usize) -> Result<String, String> {
     let mut b = vec![0u8; bytes];
     std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).map_err(|e| format!("/dev/urandom: {e}"))?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
@@ -125,7 +127,7 @@ fn private_dir(p: &Path) -> Result<(), String> {
 }
 
 /// The last `max` bytes of a text file of ours.
-fn tail(p: &Path, max: u64) -> String {
+pub(super) fn tail(p: &Path, max: u64) -> String {
     let Ok(mut f) = std::fs::File::open(p) else { return String::new() };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let _ = f.seek(std::io::SeekFrom::Start(len.saturating_sub(max)));
@@ -170,7 +172,7 @@ pub fn clean(b: &[u8]) -> String {
     out
 }
 
-fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+pub(super) fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + limit;
     loop {
         if done() {
@@ -248,23 +250,23 @@ impl Playground {
         Ok(Playground { root, limits, exe, agent_vm, change: Mutex::new(()) })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.change.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The VM's folder; the name is checked here, for every caller.
-    fn dir(&self, name: &str) -> Result<PathBuf, String> {
+    pub(super) fn dir(&self, name: &str) -> Result<PathBuf, String> {
         if !name_ok(name) {
             return Err(format!("{name:?}: a VM name is 1 to 32 letters, digits, '.', '_' or '-', starting with a letter or digit"));
         }
         Ok(self.root.join("vms").join(name))
     }
 
-    fn config(&self, name: &str) -> Result<PathBuf, String> {
+    pub(super) fn config(&self, name: &str) -> Result<PathBuf, String> {
         Ok(self.dir(name)?.join(format!("{name}.toml")))
     }
 
-    fn state_dir(&self, name: &str) -> Result<PathBuf, String> {
+    pub(super) fn state_dir(&self, name: &str) -> Result<PathBuf, String> {
         Ok(self.dir(name)?.join(format!("{name}.state")))
     }
 
@@ -321,7 +323,7 @@ impl Playground {
         v
     }
 
-    fn known(&self, name: &str) -> Result<State, String> {
+    pub(super) fn known(&self, name: &str) -> Result<State, String> {
         self.dir(name)?;
         if !self.names().iter().any(|n| n == name) {
             return Err(format!("no VM {name:?} here (vm_list)"));
@@ -329,7 +331,7 @@ impl Playground {
         self.state(name)
     }
 
-    fn running(&self, name: &str) -> Result<(), String> {
+    pub(super) fn running(&self, name: &str) -> Result<(), String> {
         match self.known(name)? {
             State::Running => Ok(()),
             s => Err(format!("{name} is {}: vm_start first", s.as_str())),
@@ -337,7 +339,7 @@ impl Playground {
     }
 
     /// The VM file, if it is within the policy.
-    fn audit(&self, name: &str) -> Result<VmConfig, String> {
+    pub(super) fn audit(&self, name: &str) -> Result<VmConfig, String> {
         let dir = self.dir(name)?;
         if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             return Err(format!("{name}: not a folder"));
@@ -371,6 +373,7 @@ impl Playground {
                 "memory_mib_per_vm": self.limits.max_memory_mib, "disk_gib_per_vm": self.limits.max_disk_gib,
                 "lan": self.limits.allow_lan, "file_bytes": FILE_MAX, "copy_bytes": COPY_MAX,
             },
+            "debugger": if self.limits.debugger { "on: debug_start" } else { "off (the host allows it with `vroom mcp --debugger`)" },
             "vms": names.len(),
             "running": names.iter().filter(|n| self.state(n) == Ok(State::Running)).count(),
             "isos": isos,
@@ -380,13 +383,13 @@ impl Playground {
     }
 
     pub fn list(&self) -> Value {
-        let rows: Vec<Value> = self.names().iter().map(|n| json!({ "name": n, "state": self.state(n).map_or("?", State::as_str) })).collect();
+        let rows: Vec<Value> = self.names().iter().map(|n| json!({ "name": n, "state": self.state(n).map_or("?", State::as_str), "debugger": self.debugged(n) })).collect();
         json!({ "vms": rows })
     }
 
     pub fn vm_info(&self, name: &str) -> Result<Value, String> {
         let st = self.known(name)?;
-        let mut v = json!({ "name": name, "state": st.as_str() });
+        let mut v = json!({ "name": name, "state": st.as_str(), "debugger": self.debugged(name) });
         if let Ok(a) = std::fs::read_to_string(self.run_file(name, "account")) {
             v["account"] = serde_json::from_str(&a).unwrap_or(Value::Null);
         }
@@ -399,7 +402,8 @@ impl Playground {
                     v["memory_mib"] = json!(c.memory_mib);
                 }
                 v["snapshots"] = json!(self.snapshot_names(name)?);
-                v["console_tail"] = json!(self.scrub(&tail(&self.run_file(name, "log"), 4000)));
+                let console = if self.debugged(name) { self.debug_console(name, 4000) } else { tail(&self.run_file(name, "log"), 4000) };
+                v["console_tail"] = json!(self.scrub(&console));
             }
         }
         Ok(v)
@@ -476,10 +480,7 @@ impl Playground {
             s => return Err(format!("{name} is {}", s.as_str())),
         }
         self.audit(name)?;
-        let running = self.names().iter().filter(|n| self.state(n) == Ok(State::Running)).count();
-        if running >= self.limits.max_running {
-            return Err(format!("{} VMs run at most at once: vm_stop one", self.limits.max_running));
-        }
+        self.room_to_run()?;
         let mut cmd = Command::new(&self.exe);
         // Headless `vroom run` would sync the host's clipboard.
         cmd.arg("run").arg(self.config(name)?).arg("--no-clipboard");
@@ -520,6 +521,14 @@ impl Playground {
         Ok(json!({ "name": name, "state": "running", "next": "guest_exec with wait_s waits for the guest agent (a first boot takes minutes)" }))
     }
 
+    pub(super) fn room_to_run(&self) -> Result<(), String> {
+        let running = self.names().iter().filter(|n| self.state(n) == Ok(State::Running)).count();
+        if running >= self.limits.max_running {
+            return Err(format!("{} VMs run at most at once: vm_stop one", self.limits.max_running));
+        }
+        Ok(())
+    }
+
     /// A `vroom run` console key (after Ctrl-A).
     fn key(&self, name: &str, key: u8) -> Result<(), String> {
         let stale = || format!("{name} wasn't started through this playground: no console to ask");
@@ -530,11 +539,11 @@ impl Playground {
         f.write_all(&[1, key]).map_err(|e| e.to_string())
     }
 
-    /// SIGTERM, then SIGKILL, to the VMM on this VM: a `vroom` process only
-    /// (the pid is in a file the VMM can write).
-    fn force(&self, name: &str) -> Result<(), String> {
+    /// SIGTERM, then SIGKILL, to the VMM on this VM: a `vroom` or
+    /// `vroom-lab` process only (the pid is in a file the VMM can write).
+    pub(super) fn force(&self, name: &str) -> Result<(), String> {
         let st = self.state_dir(name)?;
-        let ours = |pid: u32| StateLock::holder(&st) == Some(pid) && exe_name(pid).as_deref() == Some("vroom");
+        let ours = |pid: u32| StateLock::holder(&st) == Some(pid) && matches!(exe_name(pid).as_deref(), Some("vroom" | "vroom-lab"));
         let pid = StateLock::holder(&st).ok_or("it isn't running")?;
         for sig in [libc::SIGTERM, libc::SIGKILL] {
             if !ours(pid) {
@@ -552,6 +561,9 @@ impl Playground {
     pub fn stop(&self, name: &str, how: Stop) -> Result<Value, String> {
         let _g = self.lock();
         self.running(name)?;
+        if self.debugged(name) && how != Stop::PowerOff {
+            return Err(format!("{name} is under the debugger: debug_stop ends it (or mode poweroff)"));
+        }
         let st = self.state_dir(name)?;
         let gone = |secs| wait_for(Duration::from_secs(secs), || !StateLock::in_use(&st));
         let note = match how {
@@ -564,7 +576,7 @@ impl Playground {
                 if gone(180) { "" } else { "not suspended (vm_info's console_tail says why)" }
             }
             Stop::PowerOff => {
-                if self.key(name, b'x').is_err() || !gone(10) {
+                if self.debugged(name) || self.key(name, b'x').is_err() || !gone(10) {
                     self.force(name)?;
                 }
                 ""
@@ -576,6 +588,9 @@ impl Playground {
     pub fn reset(&self, name: &str) -> Result<Value, String> {
         let _g = self.lock();
         self.running(name)?;
+        if self.debugged(name) {
+            return Err(format!("{name} is under the debugger: debug_run vm.restore takes it back to a snapshot"));
+        }
         self.key(name, b'r')?;
         Ok(json!({ "name": name, "state": "running", "note": "reset: the guest boots again" }))
     }
@@ -606,7 +621,7 @@ impl Playground {
         Ok(json!({ "name": name, "state": "deleted" }))
     }
 
-    fn snapshot_names(&self, name: &str) -> Result<Vec<String>, String> {
+    pub(super) fn snapshot_names(&self, name: &str) -> Result<Vec<String>, String> {
         let st = self.state_dir(name)?;
         Ok(state::list(&st).map_err(|e| e.to_string())?.into_iter().map(|s| s.name).filter(|n| vroom_config::valid_name(n)).collect())
     }
@@ -614,6 +629,9 @@ impl Playground {
     pub fn snapshot(&self, name: &str) -> Result<Value, String> {
         let _g = self.lock();
         self.running(name)?;
+        if self.debugged(name) {
+            return Err(format!("{name} is under the debugger: debug_run vm.snapshot"));
+        }
         let before = self.snapshot_names(name)?;
         self.key(name, b's')?;
         let mut new = None;
@@ -647,6 +665,9 @@ impl Playground {
     pub fn screenshot(&self, name: &str) -> Result<Vec<u8>, String> {
         let _g = self.lock();
         self.running(name)?;
+        if self.debugged(name) {
+            return self.debug_screenshot(name);
+        }
         let st = self.state_dir(name)?;
         // `vroom run` writes screen-<seconds>.png there. The VMM can write
         // that folder: plain files only, read with a cap, by our pattern.
@@ -670,7 +691,7 @@ impl Playground {
     }
 
     /// A running VM to talk to. `SELF`: the client's own VM.
-    fn guest(&self, vm: &str, or_self: bool) -> Result<Guest, String> {
+    pub(super) fn guest(&self, vm: &str, or_self: bool) -> Result<Guest, String> {
         let config = if vm == SELF && or_self {
             self.agent_vm.clone().ok_or("`self` is unknown here: the host didn't open this with `vroom mcp tunnel`")?
         } else if vm == SELF {
@@ -697,7 +718,7 @@ impl Playground {
     }
 
     /// `size` bytes of `from` as the guest's file `path`.
-    fn put(&self, g: &Guest, path: &str, from: &mut dyn Read, size: u64) -> Result<String, String> {
+    pub(super) fn put(&self, g: &Guest, path: &str, from: &mut dyn Read, size: u64) -> Result<String, String> {
         if !g.linux {
             return guest::send(&mut self.connect(g)?, from, size, path.to_string());
         }
@@ -774,7 +795,7 @@ impl Playground {
 }
 
 /// A running VM: its file, and whether its guest is Linux.
-struct Guest {
+pub(super) struct Guest {
     config: PathBuf,
     linux: bool,
 }
@@ -802,7 +823,7 @@ mod tests {
     use super::*;
 
     fn limits() -> Limits {
-        Limits { max_vms: 2, max_running: 1, max_cpus: 4, max_memory_mib: 4096, max_disk_gib: 64, allow_lan: false }
+        Limits { max_vms: 2, max_running: 1, max_cpus: 4, max_memory_mib: 4096, max_disk_gib: 64, allow_lan: false, debugger: false }
     }
 
     fn temp(tag: &str) -> PathBuf {
@@ -910,6 +931,16 @@ mod tests {
         assert!(std::fs::read_dir(d.join("pg/run")).unwrap().next().is_none());
         assert!(p.scrub(&format!("{}/vms/a: gone", d.join("pg").display())).starts_with("<playground>/vms/a"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_debugger_is_off_unless_the_host_said_so() {
+        let root = temp("dbg");
+        let pg = Playground::open(&root, limits(), None).unwrap();
+        for r in [pg.debug_start("x", None), pg.debug_stop("x"), pg.debug_run("x", "vm.status", None, None), pg.debug_files("x"), pg.debug_get_file("x", "a", "y", "/tmp/a")] {
+            assert!(r.unwrap_err().contains("--debugger"));
+        }
+        assert!(!pg.debugged("x"));
     }
 
     #[test]

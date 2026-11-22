@@ -4,6 +4,7 @@
 //! the guest's SSH and lends it the socket as a loopback port there. The
 //! guest holds no key to the host, and nothing here listens on a network.
 
+mod debug;
 mod play;
 mod rpc;
 mod tools;
@@ -45,6 +46,10 @@ pub struct McpArgs {
     /// Let the playground's guests reach your LAN (default: internet only).
     #[arg(long, global = true)]
     allow_lan: bool,
+    /// Offer the kernel debugger (`debug_*` tools, vroom-lab). A VM under
+    /// it runs without the VMM sandbox.
+    #[arg(long, global = true)]
+    debugger: bool,
     #[command(subcommand)]
     cmd: Option<McpCmd>,
 }
@@ -177,7 +182,7 @@ fn tunnel(pg: Arc<Playground>, config: &Path, user: Option<String>, guest_port: 
 
 pub fn run(a: McpArgs) -> Result<(), String> {
     let root = a.root.unwrap_or_else(|| crate::guest::data_dir().join("playground"));
-    let limits = Limits { max_vms: a.max_vms, max_running: a.max_running, max_cpus: a.max_cpus, max_memory_mib: a.max_memory_mib, max_disk_gib: a.max_disk_gib, allow_lan: a.allow_lan };
+    let limits = Limits { max_vms: a.max_vms, max_running: a.max_running, max_cpus: a.max_cpus, max_memory_mib: a.max_memory_mib, max_disk_gib: a.max_disk_gib, allow_lan: a.allow_lan, debugger: a.debugger };
     let agent_vm = match &a.cmd {
         Some(McpCmd::Tunnel { vm, .. }) => Some(std::path::absolute(crate::guest::find(vm)).map_err(|e| e.to_string())?),
         _ => None,

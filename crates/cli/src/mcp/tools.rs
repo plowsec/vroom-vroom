@@ -8,12 +8,20 @@ use super::play::{clean, Playground, Stop, FILE_MAX};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
-pub const INSTRUCTIONS: &str = "vroom: virtual machines on the host, in a playground folder of their own. \
+const INSTRUCTIONS: &str = "vroom: virtual machines on the host, in a playground folder of their own. \
 You make VMs (vm_create), run them (vm_start, vm_stop), and work in them through their guest agent: guest_exec runs a command as root (Linux, sh) or SYSTEM (Windows, cmd.exe), \
 guest_write_file / guest_read_file / guest_copy move files. No SSH or network setup is needed. \
 Typical run: playground_info, vm_create, vm_info until its state is stopped, vm_start, guest_exec with wait_s (a first boot takes minutes), work, vm_snapshot before risky steps, vm_stop, vm_delete when done. \
 Each guest_exec is a new shell in /root (Linux) with no state kept between calls; a command that outlives timeout_s is killed, so start long jobs in the background (Linux: `systemd-run --unit NAME ...`) and poll. \
 Guests reach the internet through NAT; they don't reach the host or each other.";
+
+const DEBUGGER: &str = " A debugger is here too: debug_start runs a stopped VM under it, paused (debug_run vm.resume runs it); \
+debug_commands lists its commands (CPU registers, guest memory, breakpoints, traces; on a Windows guest the kernel and its symbols), debug_run runs one, debug_events reports stops. \
+guest_exec and the file tools work on a VM under the debugger while it isn't paused. debug_stop ends it.";
+
+pub fn instructions(debugger: bool) -> String {
+    format!("{INSTRUCTIONS}{}", if debugger { DEBUGGER } else { "" })
+}
 
 fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value {
     json!({
@@ -23,9 +31,9 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
     })
 }
 
-pub fn list() -> Value {
+pub fn list(debugger: bool) -> Value {
     let vm = json!({ "type": "string", "description": "VM name (vm_list)" });
-    json!([
+    let mut tools = json!([
         tool("playground_info", "The host, the limits (VMs, CPUs, memory, disk), installer ISOs for Windows, free disk space.", json!({}), &[]),
         tool("vm_list", "Every VM in the playground and its state: creating, failed, stopped, suspended, running.", json!({}), &[]),
         tool("vm_info", "One VM: state, account (user, password), size, snapshots, creation log or the tail of its serial console.", json!({ "name": vm }), &["name"]),
@@ -105,7 +113,58 @@ pub fn list() -> Value {
             }),
             &["from_vm", "from_path", "to_vm", "to_path"],
         ),
-    ])
+    ]);
+    if debugger {
+        let dbg = json!({ "type": "string", "description": "a VM under the debugger (debug_start)" });
+        let more = json!([
+            tool(
+                "debug_start",
+                "Run a stopped VM under the debugger instead of vm_start. It starts paused: debug_run vm.resume runs it. With snapshot: from that snapshot (a vm_snapshot name).",
+                json!({ "name": vm, "snapshot": { "type": "string", "description": "a snapshot name from vm_info" } }),
+                &["name"],
+            ),
+            tool("debug_stop", "Power off a VM under the debugger and end the debugger (the guest isn't asked: `sync`, or shut it down from inside, first if its disk matters).", json!({ "name": dbg }), &["name"]),
+            tool(
+                "debug_commands",
+                "What the debugger does: its commands with their arguments (`*` = required), and how to use it. With command or category: the full description of each argument.",
+                json!({ "name": dbg, "category": { "type": "string", "description": "e.g. vm, cpu, memory, debug, kernel, guest" }, "command": { "type": "string", "description": "e.g. memory.read_virtual" } }),
+                &["name"],
+            ),
+            tool(
+                "debug_run",
+                "Run a debugger command (debug_commands lists them), e.g. vm.pause, vm.resume, cpu.registers, memory.read_virtual {address, length}. Most inspection needs a paused VM. Also: results.page {handle, offset}, jobs.start {command, args}, jobs.status / jobs.result {handle}.",
+                json!({
+                    "name": dbg,
+                    "command": { "type": "string" },
+                    "args": { "type": "object", "description": "the command's arguments; file arguments are names in the VM's exports folder" },
+                    "limit": { "type": "integer", "minimum": 1, "description": "items of a list result in one answer (the rest: results.page)" },
+                }),
+                &["name", "command"],
+            ),
+            tool(
+                "debug_events",
+                "Debugger events since event number `after`: stops (breakpoint, step, fault), shutdown. wait_ms waits for one (at most 30000).",
+                json!({ "name": dbg, "after": { "type": "integer", "minimum": 0 }, "wait_ms": { "type": "integer", "minimum": 0, "maximum": 30000 } }),
+                &["name"],
+            ),
+            tool("debug_files", "The VM's exports folder: what debugger commands with a file argument wrote (memory and image dumps, snapshots).", json!({ "name": vm }), &["name"]),
+            tool(
+                "debug_get_file",
+                "Copy a file of the VM's exports folder into a running VM (`self`: your own VM, with `vroom mcp tunnel`).",
+                json!({
+                    "name": vm,
+                    "file": { "type": "string", "description": "a name from debug_files" },
+                    "to_vm": { "type": "string", "description": "VM name, or self" },
+                    "to_path": { "type": "string" },
+                }),
+                &["name", "file", "to_vm", "to_path"],
+            ),
+        ]);
+        if let (Some(all), Value::Array(more)) = (tools.as_array_mut(), more) {
+            all.extend(more);
+        }
+    }
+    tools
 }
 
 /// A tool's arguments.
@@ -206,6 +265,32 @@ pub fn call(pg: &Playground, name: &str, args: &Value) -> Result<Vec<Value>, Str
             v
         }
         "guest_copy" => pg.copy(a.str("from_vm")?, a.str("from_path")?, a.str("to_vm")?, a.str("to_path")?)?,
+        "debug_start" => pg.debug_start(a.str("name")?, a.opt_str("snapshot")?)?,
+        "debug_stop" => pg.debug_stop(a.str("name")?)?,
+        "debug_commands" => pg.debug_commands(a.str("name")?, a.opt_str("category")?, a.opt_str("command")?)?,
+        "debug_run" => {
+            let args = args.get("args").filter(|v| !v.is_null());
+            if args.is_some_and(|v| !v.is_object()) {
+                return Err("args: an object, e.g. {\"address\": \"0x1000\"}".into());
+            }
+            pg.debug_run(a.str("name")?, a.str("command")?, args, a.int("limit")?)?
+        }
+        "debug_events" => pg.debug_events(a.str("name")?, a.int("after")?, a.int("wait_ms")?.unwrap_or(0))?,
+        "debug_files" => pg.debug_files(a.str("name")?)?,
+        "debug_get_file" => pg.debug_get_file(a.str("name")?, a.str("file")?, a.str("to_vm")?, a.str("to_path")?)?,
         _ => return Err(format!("no tool {name:?}")),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_debugger_is_listed_only_where_the_host_turned_it_on() {
+        let names = |debugger| -> Vec<String> { list(debugger).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect() };
+        assert!(!names(false).iter().any(|n| n.starts_with("debug_")));
+        assert_eq!(names(true).iter().filter(|n| n.starts_with("debug_")).count(), 7);
+        assert!(!instructions(false).contains("debug_") && instructions(true).contains("debug_start"));
+    }
 }

@@ -37,11 +37,11 @@ pub fn handle(pg: &Playground, msg: &Value) -> Option<Value> {
                 "protocolVersion": VERSIONS.iter().find(|v| **v == asked).unwrap_or(&VERSIONS[0]),
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "vroom", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": tools::INSTRUCTIONS,
+                "instructions": tools::instructions(pg.limits.debugger),
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools::list() }),
+        "tools/list" => json!({ "tools": tools::list(pg.limits.debugger) }),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(error(id, -32602, "tools/call: name missing"));
@@ -189,7 +189,7 @@ mod tests {
     fn playground(tag: &str) -> (Playground, std::path::PathBuf) {
         let d = std::env::temp_dir().join(format!("vroom-mcp-rpc-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        let limits = Limits { max_vms: 2, max_running: 1, max_cpus: 4, max_memory_mib: 4096, max_disk_gib: 64, allow_lan: false };
+        let limits = Limits { max_vms: 2, max_running: 1, max_cpus: 4, max_memory_mib: 4096, max_disk_gib: 64, allow_lan: false, debugger: true };
         (Playground::open(&d, limits, None).unwrap(), d)
     }
 
