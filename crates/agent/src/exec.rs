@@ -198,6 +198,9 @@ fn unconfined(c: Command, unit: &str, timeout: Duration) -> Command {
         .arg(format!("--unit={unit}"))
         .arg(format!("--property=RuntimeMaxSec={}", timeout.as_secs() + 5))
         .args(["--setenv=HOME=/root", "--working-directory=/root", "--"])
+        // A parent in the unit: one killed by a signal exits 128 + it, as
+        // without systemd (systemd-run would say 255).
+        .args(["/bin/sh", "-c", "\"$$@\"; exit $$?", "vroom-exec"])
         .arg(c.get_program())
         .args(c.get_args().map(|a| a.to_string_lossy().replace('$', "$$")));
     #[cfg(unix)]
@@ -253,7 +256,7 @@ mod tests {
         let args: Vec<_> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(c.get_program(), "systemd-run");
         assert!(args.contains(&"--unit=vroom-exec-1-2.service".into()) && args.contains(&"--property=RuntimeMaxSec=65".into()), "{args:?}");
-        assert_eq!(args[args.len() - 4..], ["--", "/bin/sh", "-c", "echo 'a b'"]);
+        assert_eq!(args[args.len() - 8..], ["--", "/bin/sh", "-c", "\"$$@\"; exit $$?", "vroom-exec", "/bin/sh", "-c", "echo 'a b'"]);
         let c = unconfined(command(Shell::Default, "echo $$ ${x}"), "u.service", Duration::ZERO);
         assert_eq!(c.get_args().last().unwrap(), "echo $$$$ $${x}");
     }
