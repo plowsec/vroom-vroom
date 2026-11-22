@@ -1,5 +1,5 @@
-//! Commands the host runs in the guest (`Exec`): as the agent's user
-//! (Windows: SYSTEM; Linux: root), no input, killed with what they
+//! Commands the host runs in the guest (`Exec`): Windows as SYSTEM,
+//! Linux as root outside the agent's fences (`root_unit`), no input, killed with what they
 //! started at the timeout, output capped. Each on a thread of its own:
 //! the agent's other work goes on meanwhile.
 
@@ -23,9 +23,22 @@ pub fn spawn(m: Message, done: impl FnOnce(Message) + Send + 'static) {
 }
 
 pub fn run(id: u32, shell: Shell, line: &str, timeout: Duration, max: usize) -> Message {
-    let mut c = command(shell, line);
+    let unit = root_unit();
+    let mut c = match &unit {
+        Some(u) => unconfined(command(shell, line), u, timeout),
+        None => command(shell, line),
+    };
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match c.spawn() {
+    let spawned = match c.spawn() {
+        // No systemd-run after all: as the agent itself.
+        Err(e) if unit.is_some() && e.kind() == std::io::ErrorKind::NotFound => {
+            c = command(shell, line);
+            c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            c.spawn().map(|ch| (ch, None))
+        }
+        r => r.map(|ch| (ch, unit)),
+    };
+    let (mut child, unit) = match spawned {
         Ok(ch) => ch,
         Err(e) => {
             let why = format!("can't start {}: {e}", c.get_program().to_string_lossy());
@@ -47,6 +60,9 @@ pub fn run(id: u32, shell: Shell, line: &str, timeout: Duration, max: usize) -> 
         match child.try_wait() {
             Ok(Some(s)) => break ExecEnd::Exited(code(s)),
             Ok(None) if Instant::now() >= deadline => {
+                if let Some(u) = &unit {
+                    stop_unit(u);
+                }
                 kill_tree(&mut child);
                 let _ = child.wait();
                 break ExecEnd::TimedOut;
@@ -56,6 +72,9 @@ pub fn run(id: u32, shell: Shell, line: &str, timeout: Duration, max: usize) -> 
                 nap = (nap * 2).min(Duration::from_millis(50));
             }
             Err(e) => {
+                if let Some(u) = &unit {
+                    stop_unit(u);
+                }
                 kill_tree(&mut child);
                 let _ = child.wait();
                 err.lock().unwrap_or_else(|e| e.into_inner()).0.extend_from_slice(format!("waiting for it: {e}").as_bytes());
@@ -143,6 +162,54 @@ fn command(shell: Shell, line: &str) -> Command {
     c
 }
 
+/// Linux: the agent's service is fenced (read-only system, no /home,
+/// no capabilities: vroom-agent.service), but commands from the host
+/// are the user's, as root. So systemd runs each as a transient root
+/// service of its own: the system's mount namespace, every privilege.
+/// The unit's name, when that applies (root, systemd); else the
+/// command runs as the agent.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn root_unit() -> Option<String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: plain call, no arguments.
+    let root = unsafe { libc::geteuid() } == 0;
+    if !root || !std::path::Path::new("/run/systemd/system").is_dir() {
+        return None;
+    }
+    Some(format!("vroom-exec-{}-{}.service", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn root_unit() -> Option<String> {
+    None
+}
+
+/// `c` as unit `unit`: systemd-run waits for it, hands it our pipes and
+/// exits with its code. In /root with HOME set, like a root login. Ends
+/// on its own shortly after our timeout, should we miss it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unconfined(c: Command, unit: &str, timeout: Duration) -> Command {
+    let mut r = Command::new("systemd-run");
+    r.args(["--quiet", "--wait", "--pipe", "--collect", "--service-type=exec"])
+        .arg(format!("--unit={unit}"))
+        .arg(format!("--property=RuntimeMaxSec={}", timeout.as_secs() + 5))
+        .args(["--setenv=HOME=/root", "--working-directory=/root", "--"])
+        .arg(c.get_program())
+        .args(c.get_args());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut r, 0);
+    r
+}
+
+/// Kill all of `unit` (its cgroup: what it started too). Killing
+/// systemd-run alone would leave it running.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn stop_unit(unit: &str) {
+    let _ = Command::new("systemctl").args(["kill", "--signal=SIGKILL", unit]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
 #[cfg(unix)]
 #[allow(unsafe_code)]
 fn kill_tree(child: &mut Child) {
@@ -176,6 +243,16 @@ fn utf16_base64(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn root_commands_are_units_of_their_own() {
+        let c = unconfined(command(Shell::Default, "echo 'a b'"), "vroom-exec-1-2.service", Duration::from_millis(60_500));
+        let args: Vec<_> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(c.get_program(), "systemd-run");
+        assert!(args.contains(&"--unit=vroom-exec-1-2.service".into()) && args.contains(&"--property=RuntimeMaxSec=65".into()), "{args:?}");
+        assert_eq!(args[args.len() - 4..], ["--", "/bin/sh", "-c", "echo 'a b'"]);
+    }
 
     #[test]
     fn powershell_gets_utf16_base64() {
