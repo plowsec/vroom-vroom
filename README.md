@@ -164,7 +164,7 @@ Talks to the guest agent through the VMM. No guest network, no SSH needed.
 ```bash
 vroom guest exec dev -- ipconfig /all                  # dev = app VM name or path to dev.toml
 vroom guest exec dev -p -t 300 -- Get-Service          # -p PowerShell (Linux: pwsh), -t timeout s (60)
-vroom guest exec dev -- systemd-run --wait --pipe --collect sh -c 'apt-get install -y jq'
+vroom guest exec dev -- apt-get install -y jq           # Linux: real root
 vroom guest push dev ./tool.exe 'C:\tools\tool.exe'
 vroom guest pull dev /var/log/syslog ./                # to a dir: same name
 vroom guest update-tools dev
@@ -173,7 +173,7 @@ vroom guest-tools info                                 # tools this vroom ships,
 
 - VM must be running (`dev isn't running`), agent connected (`no guest agent is running`; window status shows it).
 - `exec` runs as Windows `cmd.exe` SYSTEM / Linux `sh` root. Prints stdout/stderr, exits with the command's code (low 8 bits). `124` = timed out. Output capped at 1 MiB each (`--max-out`).
-- Linux `exec` runs in the agent's sandbox: read-only system, Unix sockets only. `apt`, Docker, services: wrap in `systemd-run --wait --pipe --collect`.
+- Linux `exec`: a transient root unit (`vroom-exec-*`), outside the agent's sandbox, in `/root`. Timeout kills the unit and all it started. Older agents ran it sandboxed (read-only `/`): `update-tools`.
 - `push`/`pull`: size and SHA-256 checked; target replaced only once the whole file arrived.
 - `the guest agent is too old ...`: `update-tools` first.
 - More: [GUIDE.md](docs/GUIDE.md#guest-tools).

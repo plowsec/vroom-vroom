@@ -149,13 +149,13 @@ No guest network needed:
 
 ```bash
 vroom guest exec <vm.toml | name> [-p] [-t secs] -- ipconfig /all   # exits with the command's code
-vroom guest exec dev -- systemd-run --wait --pipe --collect sh -c '...'   # Linux: apt, Docker etc.
+vroom guest exec dev -- apt-get install -y jq                       # Linux: real root
 vroom guest push <vm> <file> <guest path>
 vroom guest pull <vm> <guest path> <file or dir>                    # size, SHA-256 checked
 vroom guest update-tools <vm>                                       # newer tools, no window
 ```
 
-- `exec`: Windows cmd.exe as SYSTEM (`-p` PowerShell); Linux sh as root, inside the agent's sandbox (read-only system, Unix sockets only), hence `systemd-run` for apt, Docker and such.
+- `exec`: Windows cmd.exe as SYSTEM (`-p` PowerShell); Linux sh as root in a transient unit of its own (`vroom-exec-*`, cwd `/root`), outside the agent's sandbox. Agents before this: sandboxed (read-only `/`), `update-tools`.
 - vroom-lab: `guest.exec`, `guest.upload`, `guest.download`, `guest.update_tools`.
 
 ## Ready-made VMs

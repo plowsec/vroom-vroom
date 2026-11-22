@@ -614,6 +614,7 @@ Windows (VirtIO serial port admits only Administrators and SYSTEM), so split:
 Linux, same split:
 
 - Hardened systemd service: `CAP_SYS_TIME` only, read-only file system, Unix sockets only.
+- Host `exec`: full root on purpose (the host controls the guest anyway). Service asks systemd for a transient unit per command (`vroom-exec-*`); the service itself stays fenced. `$` doubled so systemd doesn't expand the line.
 - Session helper started with the desktop.
 - Meet on `/run/vroom-agent.sock`; service serves only the user logind reports active on seat0; helper only talks to a root-owned peer.
 

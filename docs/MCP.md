@@ -62,7 +62,7 @@ claude mcp add --transport http vroom http://127.0.0.1:7777/mcp
 | `debug_*` | the debugger, with `--debugger` only ([below](#debugger)) |
 
 - Windows: put the ISO in `<playground>/iso/` (a copy, not a link; `cp -c` clones on APFS).
-- Linux guests: `guest_exec` and the file tools act as real root (a transient `systemd-run` service in `/root`), not in the guest agent's sandbox: network, `/root`, `/home`, the real `/tmp` all work. `vroom guest exec` stays sandboxed.
+- Linux guests: `guest_exec` and the file tools act as real root (a transient `systemd-run` service in `/root`), not in the guest agent's sandbox: network, `/root`, `/home`, the real `/tmp` all work. Same as `vroom guest exec`.
 - A command is killed at `timeout_s` (≤3600). Longer jobs: start them in the background in the guest, poll.
 
 ## Debugger
