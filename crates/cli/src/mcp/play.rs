@@ -639,22 +639,66 @@ impl Playground {
         png.ok_or_else(|| format!("no screenshot came: {}", self.scrub(tail(&self.run_file(name, "log"), 400).trim())))
     }
 
-    /// A running VM's control socket. `SELF`: the client's own VM.
-    fn guest(&self, vm: &str, or_self: bool) -> Result<UnixStream, String> {
-        let cfg = if vm == SELF && or_self {
+    /// A running VM to talk to. `SELF`: the client's own VM.
+    fn guest(&self, vm: &str, or_self: bool) -> Result<Guest, String> {
+        let config = if vm == SELF && or_self {
             self.agent_vm.clone().ok_or("`self` is unknown here: the host didn't open this with `vroom mcp tunnel`")?
         } else {
             self.running(vm)?;
             self.config(vm)?
         };
-        guest::connect_config(&cfg).map(|(s, _)| s).map_err(|e| self.scrub(&e))
+        let linux = VmConfig::load(&config).map_err(|e| self.scrub(&e.to_string()))?.guest_os().is_linux();
+        Ok(Guest { config, linux })
+    }
+
+    fn connect(&self, g: &Guest) -> Result<UnixStream, String> {
+        guest::connect_config(&g.config).map(|(s, _)| s).map_err(|e| self.scrub(&e))
+    }
+
+    /// A script as real root in a Linux guest; its failure is an error.
+    fn root_sh(&self, g: &Guest, script: &str) -> Result<(), String> {
+        let out = guest::exec_on(&mut self.connect(g)?, false, 600, 64 << 10, unconfined(script, 600))?;
+        match out.code {
+            Some(0) => Ok(()),
+            _ => Err(clean(&out.stderr).trim().to_string()),
+        }
+    }
+
+    /// `size` bytes of `from` as the guest's file `path`.
+    fn put(&self, g: &Guest, path: &str, from: &mut dyn Read, size: u64) -> Result<String, String> {
+        if !g.linux {
+            return guest::send(&mut self.connect(g)?, from, size, path.to_string());
+        }
+        // The agent writes only its own folder: there, then moved as root.
+        let stage = stage()?;
+        let done = guest::send(&mut self.connect(g)?, from, size, stage.clone())?;
+        let to = sh_quote(path);
+        self.root_sh(g, &format!("chmod 0644 {stage} && mkdir -p -- \"$(dirname -- {to})\" && mv -f -- {stage} {to} || {{ rm -f -- {stage}; exit 1; }}"))?;
+        Ok(done)
+    }
+
+    /// The guest's file `path` into `to`, `max` bytes at most: the size,
+    /// and whether that is all of it.
+    fn get(&self, g: &Guest, path: &str, to: &mut dyn Write, max: u64) -> Result<(u64, bool), String> {
+        if !g.linux {
+            return guest::fetch(&mut self.connect(g)?, path.to_string(), to, max);
+        }
+        // The agent doesn't see /root, /home or the real /tmp: a hard link
+        // in its folder, or (another file system) what we'd read of it.
+        let (stage, from) = (stage()?, sh_quote(path));
+        self.root_sh(g, &format!("[ -f {from} ] || {{ echo {from}: no such file >&2; exit 1; }}; ln -Lf -- {from} {stage} 2>/dev/null || head -c {} -- {from} > {stage}", max + 1))?;
+        let r = self.connect(g).and_then(|mut s| guest::fetch(&mut s, stage.clone(), to, max));
+        let _ = self.root_sh(g, &format!("rm -f -- {stage}"));
+        r
     }
 
     pub fn exec(&self, vm: &str, command: &str, powershell: bool, timeout: u32, max_out: u32, wait: u64) -> Result<Value, String> {
+        let g = self.guest(vm, false)?;
+        let line = if g.linux && !powershell { unconfined(command, timeout) } else { command.to_string() };
         let end = Instant::now() + Duration::from_secs(wait);
         let out = loop {
             // Up, but its control socket or guest agent isn't yet.
-            match self.guest(vm, false).and_then(|mut s| guest::exec_on(&mut s, powershell, timeout, max_out, command.to_string())) {
+            match self.connect(&g).and_then(|mut s| guest::exec_on(&mut s, powershell, timeout, max_out, line.clone())) {
                 Err(e) if Instant::now() < end && self.state(vm) == Ok(State::Running) && (e.contains("agent") || e.contains("isn't running")) => {
                     std::thread::sleep(Duration::from_secs(2));
                 }
@@ -668,36 +712,57 @@ impl Playground {
     }
 
     pub fn write_file(&self, vm: &str, path: &str, data: &[u8]) -> Result<Value, String> {
-        let mut s = self.guest(vm, false)?;
-        let done = guest::send(&mut s, &mut &*data, data.len() as u64, path.to_string())?;
+        let done = self.put(&self.guest(vm, false)?, path, &mut &*data, data.len() as u64)?;
         Ok(json!({ "path": path, "written": done }))
     }
 
     /// The first `max` bytes of a guest file, and whether that is all.
     pub fn read_file(&self, vm: &str, path: &str, max: u64) -> Result<(Vec<u8>, bool), String> {
-        let mut s = self.guest(vm, false)?;
         let mut b = Vec::new();
-        let (_, whole) = guest::fetch(&mut s, path.to_string(), &mut b, max.min(FILE_MAX))?;
+        let (_, whole) = self.get(&self.guest(vm, false)?, path, &mut b, max.min(FILE_MAX))?;
         Ok((b, whole))
     }
 
     /// A file from one guest to another, through a file of ours.
     pub fn copy(&self, from_vm: &str, from_path: &str, to_vm: &str, to_path: &str) -> Result<Value, String> {
-        let mut from = self.guest(from_vm, true)?;
-        let mut to = self.guest(to_vm, true)?;
+        let (from, to) = (self.guest(from_vm, true)?, self.guest(to_vm, true)?);
         let tmp = self.root.join("tmp").join(format!("copy-{}", random_hex(8)?));
         let mut f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
         let r = (|| {
-            let (size, whole) = guest::fetch(&mut from, from_path.to_string(), &mut f, COPY_MAX)?;
+            let (size, whole) = self.get(&from, from_path, &mut f, COPY_MAX)?;
             if !whole {
                 return Err(format!("{from_path}: larger than {} GiB", COPY_MAX >> 30));
             }
             f.rewind().map_err(|e| e.to_string())?;
-            guest::send(&mut to, &mut f, size, to_path.to_string())
+            self.put(&to, to_path, &mut f, size)
         })();
         let _ = std::fs::remove_file(&tmp);
         Ok(json!({ "from": format!("{from_vm}:{from_path}"), "to": format!("{to_vm}:{to_path}"), "copied": r? }))
     }
+}
+
+/// A running VM: its file, and whether its guest is Linux.
+struct Guest {
+    config: PathBuf,
+    linux: bool,
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// A new file name in the Linux agent's own folder (on disk, root's).
+fn stage() -> Result<String, String> {
+    Ok(format!("/var/lib/vroom-agent/mcp-{}", random_hex(8)?))
+}
+
+/// A Linux guest's agent runs commands in its sandbox: read-only system,
+/// no /root or /home, a /tmp of its own, no network. A client needs the
+/// machine: the command as a transient root service instead (what the
+/// docs tell people to type). It ends with the unit, shortly after the
+/// agent's own timeout.
+fn unconfined(command: &str, timeout: u32) -> String {
+    format!("systemd-run --quiet --wait --pipe --collect -p RuntimeMaxSec={} --setenv=HOME=/root --working-directory=/root sh -c {}", timeout + 5, sh_quote(command))
 }
 
 #[cfg(test)]
@@ -813,6 +878,13 @@ mod tests {
         assert!(std::fs::read_dir(d.join("pg/run")).unwrap().next().is_none());
         assert!(p.scrub(&format!("{}/vms/a: gone", d.join("pg").display())).starts_with("<playground>/vms/a"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn linux_commands_are_quoted_whole() {
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+        let c = unconfined("echo 'a b'; exit 3", 60);
+        assert!(c.starts_with("systemd-run ") && c.contains("RuntimeMaxSec=65") && c.ends_with("sh -c 'echo '\\''a b'\\''; exit 3'"), "{c}");
     }
 
     #[test]

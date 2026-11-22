@@ -12,8 +12,8 @@ pub const INSTRUCTIONS: &str = "vroom: virtual machines on the host, in a playgr
 You make VMs (vm_create), run them (vm_start, vm_stop), and work in them through their guest agent: guest_exec runs a command as root (Linux, sh) or SYSTEM (Windows, cmd.exe), \
 guest_write_file / guest_read_file / guest_copy move files. No SSH or network setup is needed. \
 Typical run: playground_info, vm_create, vm_info until its state is stopped, vm_start, guest_exec with wait_s (a first boot takes minutes), work, vm_snapshot before risky steps, vm_stop, vm_delete when done. \
-Linux guest_exec runs in a sandbox (read-only system): wrap installs and services in `systemd-run --wait --pipe --collect sh -c '...'`. \
-Guests reach the internet through NAT; they don't reach the host.";
+Each guest_exec is a new shell in /root (Linux) with no state kept between calls; a command that outlives timeout_s is killed, so start long jobs in the background (Linux: `systemd-run --unit NAME ...`) and poll. \
+Guests reach the internet through NAT; they don't reach the host or each other.";
 
 fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value {
     json!({
@@ -66,7 +66,7 @@ pub fn list() -> Value {
         tool("vm_screenshot", "The running VM's screen, as a PNG image.", json!({ "name": vm }), &["name"]),
         tool(
             "guest_exec",
-            "Run a command line in a running VM: Linux `sh -c` as root, Windows `cmd.exe /c` as SYSTEM (powershell: PowerShell / pwsh). Returns exit_code, stdout, stderr.",
+            "Run a command line in a running VM: Linux `sh -c` as root in /root (a transient systemd service), Windows `cmd.exe /c` as SYSTEM (powershell: PowerShell; on Linux, pwsh). Returns exit_code, stdout, stderr.",
             json!({
                 "vm": vm,
                 "command": { "type": "string" },
@@ -79,7 +79,7 @@ pub fn list() -> Value {
         ),
         tool(
             "guest_write_file",
-            "Write a file in a running VM (made or replaced once whole). Text in content, or bytes in content_base64.",
+            "Write a file in a running VM (made or replaced once whole; Linux: root's, mode 0644, folders made). Text in content, or bytes in content_base64.",
             json!({
                 "vm": vm,
                 "path": { "type": "string", "description": "the guest's path (Windows: C:\\...)" },
