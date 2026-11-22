@@ -277,6 +277,11 @@ impl Playground {
     /// Host paths out of text a client reads.
     pub fn scrub(&self, s: &str) -> String {
         let mut s = s.replace(&*self.root.to_string_lossy(), "<playground>");
+        // Socket and log names (ours) are under the temp folder.
+        let tmp = std::env::temp_dir();
+        if tmp.components().count() > 2 {
+            s = s.replace(tmp.to_string_lossy().trim_end_matches('/'), "<tmp>");
+        }
         if let Some(home) = std::env::var_os("HOME").filter(|h| h.len() > 1) {
             s = s.replace(&*home.to_string_lossy(), "~");
         }
@@ -755,6 +760,8 @@ impl Playground {
                 Err(e) if Instant::now() < end && self.state(vm) == Ok(State::Running) && (e.contains("agent") || e.contains("isn't running")) => {
                     std::thread::sleep(Duration::from_secs(2));
                 }
+                // Paused under the debugger, the agent is frozen too.
+                Err(e) if self.debugged(vm) => return Err(format!("{e} ({vm} is under the debugger: paused? debug_run vm.status, vm.resume)")),
                 r => break r?,
             }
         };

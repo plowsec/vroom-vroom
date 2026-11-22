@@ -16,6 +16,12 @@ use vroom_vmm::state::{hostile, StateLock};
 
 use super::play::{clean, exe_name, random_hex, tail, wait_for, Playground, State, COPY_MAX};
 
+/// Events shown when the client gave no `after`.
+const RECENT: u64 = 20;
+
+/// Characters of a command's summary in the short list.
+const BRIEF: usize = 140;
+
 /// Most bytes of one reply of the lab.
 const REPLY_MAX: u64 = 64 << 20;
 
@@ -48,7 +54,13 @@ fn below(dir: &Path, file: &str) -> Option<PathBuf> {
 /// One command of the lab's list, short: `args` marks required ones `*`.
 fn brief(c: &Value) -> Value {
     let args: Vec<String> = c["params"].as_array().into_iter().flatten().map(|p| format!("{}{}", p["name"].as_str().unwrap_or("?"), if p["required"] == true { "*" } else { "" })).collect();
-    let mut v = json!({ "name": c["name"], "args": args.join(", "), "does": c["summary"] });
+    // The first sentence or so: debug_commands with the name has it all.
+    let does = c["summary"].as_str().unwrap_or("");
+    let does = match does.char_indices().nth(BRIEF) {
+        Some((cut, _)) => format!("{}…", does[..cut].trim_end()),
+        None => does.to_string(),
+    };
+    let mut v = json!({ "name": c["name"], "args": args.join(", "), "does": does });
     if c["mutates"] == true {
         v["risk"] = c["risk"].clone();
     }
@@ -71,16 +83,17 @@ impl Playground {
         Err("the debugger is off here: the host turns it on with `vroom mcp --debugger`".into())
     }
 
-    /// `vroom-lab`: `$VROOM_LAB`, beside this `vroom`, or as built
-    /// (`target/research/<profile>/`).
+    /// `vroom-lab`: `$VROOM_LAB`, as research/build.sh leaves it
+    /// (`target/research/<profile>/`: signed; cargo's own beside a built
+    /// `vroom` isn't, and gets HV_DENIED), or beside this `vroom`.
     fn lab_exe(&self) -> Result<PathBuf, String> {
         let beside = self.exe.with_file_name("vroom-lab");
         let built = self.exe.parent().and_then(|p| Some(p.parent()?.join("research").join(p.file_name()?).join("vroom-lab")));
         std::env::var_os("VROOM_LAB")
             .map(PathBuf::from)
             .into_iter()
-            .chain([beside])
             .chain(built)
+            .chain([beside])
             .find(|p| p.is_file())
             .ok_or_else(|| "the host has no vroom-lab: research/build.sh --release, or VROOM_LAB=PATH".to_string())
     }
@@ -228,13 +241,18 @@ impl Playground {
         self.lab(name, "commands.run", params, Duration::from_secs(600))
     }
 
+    /// Events after number `after`. Each call is a connection of its own,
+    /// so "from now on" (the lab's default) would lose what happened
+    /// between two calls: without `after`, the last ones, at once.
     pub fn debug_events(&self, name: &str, after: Option<u64>, wait_ms: u64) -> Result<Value, String> {
-        let wait_ms = wait_ms.min(30_000);
-        let mut params = json!({ "wait_ms": wait_ms });
-        if let Some(a) = after {
-            params["after"] = json!(a);
+        let poll = |after: u64, wait_ms: u64, limit: usize| self.lab(name, "events.poll", json!({ "after": after, "wait_ms": wait_ms, "limit": limit }), Duration::from_millis(wait_ms + 15_000));
+        match after {
+            Some(a) => poll(a, wait_ms.min(30_000), 100),
+            None => {
+                let latest = poll(0, 0, 1)?["latest"].as_u64().unwrap_or(0);
+                poll(latest.saturating_sub(RECENT), 0, RECENT as usize)
+            }
         }
-        self.lab(name, "events.poll", params, Duration::from_millis(wait_ms + 15_000))
     }
 
     /// What the lab wrote for `name` (dumps, screenshots, snapshots).

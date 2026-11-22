@@ -143,8 +143,8 @@ pub fn list(debugger: bool) -> Value {
             ),
             tool(
                 "debug_events",
-                "Debugger events since event number `after`: stops (breakpoint, step, fault), shutdown. wait_ms waits for one (at most 30000).",
-                json!({ "name": dbg, "after": { "type": "integer", "minimum": 0 }, "wait_ms": { "type": "integer", "minimum": 0, "maximum": 30000 } }),
+                "Debugger events: stops (breakpoint, step, fault), shutdown. Each has a number (seq). With after: those after that number, and wait_ms waits for one (at most 30000); pass the answer's `next` as the following call's after. Without after: the last 20.",
+                json!({ "name": dbg, "after": { "type": "integer", "minimum": 0, "description": "`next` of your last debug_events" }, "wait_ms": { "type": "integer", "minimum": 0, "maximum": 30000 } }),
                 &["name"],
             ),
             tool("debug_files", "The VM's exports folder: what debugger commands with a file argument wrote (memory and image dumps, snapshots).", json!({ "name": vm }), &["name"]),
