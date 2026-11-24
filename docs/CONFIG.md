@@ -120,7 +120,8 @@ forward = [{ port = 4444, to = "10.77.0.120" }, { proto = "udp", port = 53, to =
 | `to6` | `[]` | Windows: `{ port, to = "[2001:db8::10]:445" }`: LAN guests reach that IPv6 target at `192.168.137.1:port` (TCP). |
 
 - The app runs `vroom-gw` in the guest when its agent connects, and again on every change. LAN `10.77.0.1/24` (Windows: `192.168.137.1/24`).
-- Linux guest: installs `dnsmasq-base` if missing (needs WAN up).
+- Linux guest: installs `dnsmasq-base` if missing (needs WAN up). LAN traffic uses a routing table of WAN's routes (table 7277): another NIC's default route doesn't take it.
+- App: Out lists the guest's own interfaces while it runs (`vroom-gw status`, `iface:` lines).
 - `vroom run` alone doesn't apply it: [PENTEST.md](PENTEST.md#by-hand).
 
 ## `[display]`
