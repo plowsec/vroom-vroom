@@ -5,7 +5,7 @@
 #                                     NAT66); DHCP, RA, DHCPv6, DNS on LAN
 #   vroom-gw fwd tcp|udp PORT IP[:PORT]|IP6|[IP6]:PORT   WAN:PORT -> LAN
 #   vroom-gw unfwd tcp|udp PORT       both families
-#   vroom-gw status
+#   vroom-gw status                   and this guest's interfaces (iface: NAME MAC)
 #   vroom-gw down
 #
 # WAN: the way out (bridged NIC, NAT NIC, a VPN's tun0/ppp0). LAN: the
@@ -259,6 +259,18 @@ status() {
   [ "$ADDR6" = off ] || ip -6 neigh show dev "$LAN" | awk '$1 !~ /^fe80/ && $2 == "lladdr" { print "neigh6: " $1 " " $3 }'
 }
 
+# The app's "way out" list: every interface but lo, with its MAC (- for
+# none: tun, ppp).
+ifaces() {
+  for d in /sys/class/net/*; do
+    n=${d##*/}
+    [ "$n" = lo ] && continue
+    m=$(cat "$d/address" 2>/dev/null || true)
+    case $m in ''|00:00:00:00:00:00) m=- ;; esac
+    echo "iface: $n $m"
+  done
+}
+
 cmd=${1:-}
 [ $# -gt 0 ] && shift
 case $cmd in
@@ -266,6 +278,6 @@ case $cmd in
   down) down ;;
   fwd) fwd "$@" ;;
   unfwd) unfwd "$@" ;;
-  status) status ;;
+  status) status; ifaces ;;
   *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

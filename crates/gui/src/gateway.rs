@@ -33,6 +33,8 @@ pub struct Live {
     pub summary: String,
     /// LAN guests: "10.77.0.120 02:..:.. kali".
     pub guests: Vec<String>,
+    /// The guest's interfaces: (name, MAC or "-"), for the way-out list.
+    pub ifaces: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -128,8 +130,8 @@ fn worker(key: String, path: PathBuf, mut want: Want) {
         let next = jobs(|j| {
             let job = j.entry(key.clone()).or_default();
             match r {
-                Ok((up, summary, guests)) => {
-                    job.live = Live { up: Some(up), busy: false, error: String::new(), summary, guests };
+                Ok((up, summary, guests, ifaces)) => {
+                    job.live = Live { up: Some(up), busy: false, error: String::new(), summary, guests, ifaces };
                 }
                 Err(e) => {
                     job.live.busy = false;
@@ -148,7 +150,7 @@ fn worker(key: String, path: PathBuf, mut want: Want) {
     }
 }
 
-type Status = (bool, String, Vec<String>);
+type Status = (bool, String, Vec<String>, Vec<(String, String)>);
 
 fn once(path: &Path, want: Want) -> Result<Status, String> {
     let cfg = VmConfig::load_raw(path).map_err(|e| e.to_string())?;
@@ -242,6 +244,13 @@ fn parse_status(out: &str) -> Status {
             _ => lines[0].to_string(),
         }
     };
+    // "iface: NAME MAC": the name may hold spaces (Windows: "Wi-Fi 2").
+    let ifaces = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("iface: ")?.rsplit_once(' '))
+        .map(|(n, m)| (n.trim().to_string(), m.to_lowercase()))
+        .filter(|(n, _)| !n.is_empty())
+        .collect();
     let mut guests: Vec<String> = Vec::new();
     for l in &lines {
         let Some(g) = l.strip_prefix("lease: ").or_else(|| l.strip_prefix("neigh6: ")) else { continue };
@@ -250,7 +259,7 @@ fn parse_status(out: &str) -> Status {
             guests.push(g);
         }
     }
-    (up, summary, guests)
+    (up, summary, guests, ifaces)
 }
 
 /// A running guest, through its VM's control socket.
@@ -375,12 +384,17 @@ mod tests {
 
     #[test]
     fn statuses() {
-        let (up, sum, g) = parse_status("LAN enp0s6 10.77.0.1/24 fd77::1/64 -> WAN wan0\nfwd: -i wan0 ...\nlease: 10.77.0.185 02:9d:a6:ad:b1:28 linner\nlease: fd77::1ce linner\nneigh6: fd77::1ce 02:9d:a6:ad:b1:28\nlease: 10.77.0.9 02:00:00:00:00:09 *\n");
+        let (up, sum, g, _) = parse_status("LAN enp0s6 10.77.0.1/24 fd77::1/64 -> WAN wan0\nfwd: -i wan0 ...\nlease: 10.77.0.185 02:9d:a6:ad:b1:28 linner\nlease: fd77::1ce linner\nneigh6: fd77::1ce 02:9d:a6:ad:b1:28\nlease: 10.77.0.9 02:00:00:00:00:09 *\n");
         assert!(up);
         assert_eq!(sum, "LAN enp0s6 10.77.0.1/24 fd77::1/64 -> WAN wan0");
         assert_eq!(g, vec!["10.77.0.185 02:9d:a6:ad:b1:28 linner", "fd77::1ce linner", "fd77::1ce 02:9d:a6:ad:b1:28", "10.77.0.9 02:00:00:00:00:09"]);
-        assert_eq!(parse_status("down\n"), (false, String::new(), vec![]));
-        let (up, sum, g) = parse_status("WAN CustomerVPN\r\nLAN Ethernet 3\r\nlease: 192.168.137.50 02:00:00:00:00:05\r\n");
+        // Down, the guest's interfaces still come (the way-out list).
+        let (up, sum, g, i) = parse_status("down\niface: enp0s7 02:00:00:00:00:07\niface: wlx00c0ca123456 00:C0:CA:12:34:56\niface: tun0 -\n");
+        assert_eq!((up, sum.as_str(), g.len()), (false, "", 0));
+        let want = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        assert_eq!(i, want(&[("enp0s7", "02:00:00:00:00:07"), ("wlx00c0ca123456", "00:c0:ca:12:34:56"), ("tun0", "-")]));
+        let (up, sum, g, i) = parse_status("WAN CustomerVPN\r\nLAN Ethernet 3\r\nlease: 192.168.137.50 02:00:00:00:00:05\r\niface: Wi-Fi 2 3c:7c:3f:00:00:01\r\n");
+        assert_eq!(i, want(&[("Wi-Fi 2", "3c:7c:3f:00:00:01")]));
         assert!(up);
         assert_eq!(sum, "LAN Ethernet 3 -> WAN CustomerVPN");
         assert_eq!(g, vec!["192.168.137.50 02:00:00:00:00:05"]);

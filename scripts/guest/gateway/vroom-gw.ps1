@@ -141,6 +141,6 @@ switch ($Cmd) {
     'unfwd' { Unfwd $Rest[0] $Rest[1] }
     'to6' { To6 $Rest[0] $Rest[1] }
     'unto6' { Unto6 $Rest[0] }
-    'status' { Status }
+    'status' { Status; Get-NetAdapter | ForEach-Object { "iface: $($_.Name) $(if ($_.MacAddress) { ($_.MacAddress -replace '-', ':').ToLower() } else { '-' })" } }
     default { Get-Content $PSCommandPath | Select-Object -Skip 2 -First 10 | ForEach-Object { $_ -replace '^# ?', '' }; exit 2 }
 }

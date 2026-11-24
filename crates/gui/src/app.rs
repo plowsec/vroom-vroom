@@ -83,6 +83,8 @@ pub struct App {
     usb_picking: bool,
     /// The gateway's status was last asked.
     gateway_at: Option<Instant>,
+    /// The VM whose gateway "Other interface" is picked: its name field shows.
+    gw_other: Option<String>,
     _timer: slint::Timer,
 }
 
@@ -230,6 +232,7 @@ impl App {
             usb_host: Vec::new(),
             usb_picking: false,
             gateway_at: None,
+            gw_other: None,
             _timer: timer,
             lib,
         };
@@ -625,7 +628,7 @@ impl App {
             _ => None,
         };
         let net_frozen = console::net_view(&v.key).is_some_and(|n| n.locked);
-        let gateway = gateway_row(c, &v.key, console::is_running(&v.key));
+        let gateway = gateway_row(c, &v.key, console::is_running(&v.key), self.gw_other.as_deref() == Some(v.key.as_str()));
         let nets: Vec<NetRow> = c
             .nets
             .iter()
@@ -1169,6 +1172,17 @@ impl App {
         if let Some(i) = key.strip_prefix("net.").and_then(|r| r.strip_suffix(".anymac")) {
             return self.any_mac(i, v == "true");
         }
+        if key == "gateway.wan" {
+            return self.gateway_wan(v);
+        }
+        if key == "gateway.wan_iface" {
+            self.gw_other = None;
+        }
+        self.set_saved(key, v);
+    }
+
+    /// A setting into the VM file, and what it changes live.
+    fn set_saved(&mut self, key: &str, v: &str) {
         let locked = self.cur().is_some_and(|vm| self.state_of(vm) != VmState::Off);
         // Not hardware: these apply to a running VM's window. Network
         // adapters apply to it too (or when it resumes).
@@ -1215,6 +1229,29 @@ impl App {
     /// The running VM's adapters are locked (`lock_network` when it started).
     fn net_frozen(&self) -> bool {
         self.cur().is_some_and(|v| console::net_view(&v.key).is_some_and(|n| n.locked))
+    }
+
+    /// The Out list: adapters, the guest's own interfaces, "Other interface"
+    /// (a name typed in: one the guest makes later, a VPN's).
+    fn gateway_wan(&mut self, v: &str) {
+        let Some((n, names, key)) = self.cur().and_then(|vm| {
+            let c = vm.raw.as_ref()?;
+            Some((c.nets.len(), gw_names(c, &vm.key, console::is_running(&vm.key)), vm.key.clone()))
+        }) else {
+            return;
+        };
+        let Ok(i) = v.parse::<usize>() else { return };
+        if i < n {
+            self.gw_other = None;
+            self.set_saved("gateway.wan", v);
+        } else if let Some(name) = names.get(i - n) {
+            self.gw_other = None;
+            self.set_saved("gateway.wan_iface", name);
+        } else {
+            self.gw_other = Some(key);
+            self.set_saved("gateway.wan", &n.to_string());
+            self.push_all();
+        }
     }
 
     /// A running VM's gateway follows its settings.
@@ -2531,7 +2568,31 @@ fn vm_addresses() -> HashMap<String, Vec<String>> {
 }
 
 /// The gateway card: the file's `[gateway]`, and what the guest said.
-fn gateway_row(c: &VmConfig, key: &str, running: bool) -> GatewayRow {
+/// The guest's interfaces that aren't one of its adapters (by MAC), from
+/// its last gateway status, and the one set now.
+fn gw_names(c: &VmConfig, key: &str, running: bool) -> Vec<String> {
+    use vroom_config::GatewayWan;
+    let macs: Vec<String> = c
+        .nets
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| n.mac_of(&c.identity, &c.name, i).ok())
+        .map(|m| vroom_config::format_mac(&m).to_lowercase())
+        .collect();
+    let mut names: Vec<String> = if running {
+        crate::gateway::live(key).ifaces.into_iter().filter(|(_, m)| !macs.contains(m)).map(|(n, _)| n).collect()
+    } else {
+        Vec::new()
+    };
+    if let Some(GatewayWan::Interface(i)) = c.gateway.as_ref().map(|g| &g.wan) {
+        if !i.is_empty() && !names.contains(i) {
+            names.push(i.clone());
+        }
+    }
+    names
+}
+
+fn gateway_row(c: &VmConfig, key: &str, running: bool, other: bool) -> GatewayRow {
     use vroom_config::GatewayWan;
     let windows = c.guest_os() == GuestOs::Windows;
     let labels: Vec<SharedString> = c
@@ -2548,14 +2609,19 @@ fn gateway_row(c: &VmConfig, key: &str, running: bool) -> GatewayRow {
             s(format!("Adapter {} · {}{on}", i + 1, mode_name(n.mode)))
         })
         .collect();
+    let names = gw_names(c, key, running);
     let mut wan_options = labels.clone();
+    wan_options.extend(names.iter().map(|n| s(format!("Guest · {n}"))));
     wan_options.push(s("Other interface"));
     let Some(g) = &c.gateway else {
         return GatewayRow { windows, wan_options: model(wan_options), lan_options: model(labels), live: running, ..Default::default() };
     };
     let (wan_index, wan_iface) = match &g.wan {
         GatewayWan::Adapter(n) => (*n as i32 - 1, String::new()),
-        GatewayWan::Interface(i) => (c.nets.len() as i32, i.clone()),
+        GatewayWan::Interface(i) => match names.iter().position(|n| n == i) {
+            Some(p) if !other => ((c.nets.len() + p) as i32, i.clone()),
+            _ => ((c.nets.len() + names.len()) as i32, i.clone()),
+        },
     };
     let forwards: Vec<GwForwardRow> = g
         .forwards
