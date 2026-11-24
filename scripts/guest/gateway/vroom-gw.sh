@@ -13,7 +13,9 @@
 # ADDR6: its IPv6 address, default fd77::1/64; LAN's IPv6 leaves NATed to
 # WAN's address (WAN needs one: customer RA/DHCPv6, the VPN's). off: none.
 # LAN traffic goes out WAN only: with WAN down (VPN dropped) it goes
-# nowhere. DHCP, RA and DNS need dnsmasq (apt install dnsmasq-base);
+# nowhere. It has a routing table of its own (WAN's routes, copied at up
+# and at every status): another NIC's better default route (a NAT
+# adapter to reach the gateway from the host) doesn't take it. DHCP, RA and DNS need dnsmasq (apt install dnsmasq-base);
 # without it give the other VMs static addresses, gateway ADDR / ADDR6.
 # Root. iptables + ip6tables (legacy or nft backend).
 set -eu
@@ -63,10 +65,42 @@ range6() { p=${1%/*}; p=${p%::*}; echo "$p::100,$p::1ff"; }
 # (ssh session, systemd-run) ending doesn't take it along.
 systemd() { [ -d /run/systemd/system ] && command -v systemd-run >/dev/null; }
 
+# LAN's own routing table: WAN's routes in main, copied (`ip route show
+# dev` leaves out "dev"; "expires 1790sec" can't be added back as is).
+table=7277
+routes() {
+  fam=$1
+  ip "$fam" route flush table "$table" 2>/dev/null || true
+  ip "$fam" route show table main dev "$WAN" 2>/dev/null | sed 's/ linkdown//; s/ dead//; s/ expires [^ ]*//' | while read -r r; do
+    ip "$fam" route replace table "$table" $r dev "$WAN" 2>/dev/null || true
+  done
+  # A tunnel (tun0, ppp0) without a default route of its own still is the way out.
+  if [ -z "$(ip "$fam" route show table "$table" default 2>/dev/null)" ] && [ -e "/sys/class/net/$WAN" ] &&
+    [ "$(cat "/sys/class/net/$WAN/type" 2>/dev/null)" != 1 ]; then
+    ip "$fam" route replace table "$table" default dev "$WAN" 2>/dev/null || true
+  fi
+}
+route_lan() {
+  ip -4 rule del iif "$LAN" lookup "$table" 2>/dev/null || true
+  ip -4 rule add iif "$LAN" lookup "$table" pref "$table"
+  routes -4
+  [ "$ADDR6" = off ] && return
+  ip -6 rule del iif "$LAN" lookup "$table" 2>/dev/null || true
+  ip -6 rule add iif "$LAN" lookup "$table" pref "$table"
+  routes -6
+}
+unroute_lan() {
+  for f in -4 -6; do
+    while ip "$f" rule del lookup "$table" 2>/dev/null; do :; done
+    ip "$f" route flush table "$table" 2>/dev/null || true
+  done
+}
+
 down() {
   systemd && systemctl stop vroom-gw-dnsmasq 2>/dev/null || true
   [ -f "$pid" ] && kill "$(cat "$pid")" 2>/dev/null || true
   rm -f "$pid" "$leases"
+  unroute_lan
   for t in $(fams); do
     $t -D FORWARD -j VROOM-GW 2>/dev/null || true
     $t -t nat -D POSTROUTING -j VROOM-GW-OUT 2>/dev/null || true
@@ -146,6 +180,7 @@ up() {
     $t -I FORWARD 1 -j VROOM-GW
   done
   nat ipt "$ADDR"
+  route_lan
   [ "$ADDR6" = off ] || nat ip6t "$ADDR6"
 
   gw=${ADDR%/*} gw6=${ADDR6%/*}
@@ -212,6 +247,8 @@ unfwd() {
 status() {
   [ -f "$state" ] || { echo "down"; return; }
   . "$state"
+  # WAN's routes change (DHCP, another Wi-Fi, a VPN reconnect): follow.
+  route_lan
   if [ "$ADDR6" = off ]; then echo "LAN $LAN $ADDR -> WAN $WAN; IPv6 off"; else echo "LAN $LAN $ADDR $ADDR6 -> WAN $WAN"; fi
   for t in $(fams); do
     $t -t nat -S VROOM-GW-IN 2>/dev/null | grep DNAT | sed 's/^-A VROOM-GW-IN /fwd: /' || true
