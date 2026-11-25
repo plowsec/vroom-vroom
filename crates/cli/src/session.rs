@@ -259,6 +259,14 @@ impl Session {
                  save your work (SSH, vroom guest exec), then restart the VM."
             ));
         }
+        if let Some(who) = vroom_vmm::take_gpu_refused() {
+            let who = if who.is_empty() { "a guest program".to_string() } else { who };
+            self.note(&format!(
+                "3D stopped for {who}: the Mac's GPU refused its drawing, and it draws nothing until it restarts. \
+                 If {who} is the desktop (gnome-shell, Xwayland), the guest still runs but its screen won't change: \
+                 save your work (SSH, vroom guest exec), then restart the VM."
+            ));
+        }
     }
 
     /// Say so when the guest agent (clipboard, resize, shutdown) comes up.

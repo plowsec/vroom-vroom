@@ -19,6 +19,11 @@ static HELPERS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 pub(crate) fn note_helper(pid: u32) {
     HELPERS.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
 }
+/// A guest program whose 3D drawing the renderer refused since the last
+/// call (its context stays broken): its name.
+pub fn take_gpu_refused() -> Option<String> {
+    vroom_virtio::devices::gpu::take_refused()
+}
 pub use vroom_state as state;
 mod display;
 mod firmware;

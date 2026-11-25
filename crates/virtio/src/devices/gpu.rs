@@ -790,6 +790,16 @@ struct Pending {
     late: bool,
 }
 
+/// The guest program whose drawing the renderer last refused (its 3D
+/// context stays broken), until [`take_refused`] collects it.
+static REFUSED: Mutex<Option<String>> = Mutex::new(None);
+
+/// A guest program's 3D drawing was refused since the last call: its name
+/// ("gnome-shell": the whole desktop stops drawing).
+pub fn take_refused() -> Option<String> {
+    REFUSED.lock().unwrap_or_else(|p| p.into_inner()).take()
+}
+
 /// A fence that takes this long means a stuck guest driver: say so once.
 const FENCE_LATE: Duration = Duration::from_secs(5);
 
@@ -1190,6 +1200,7 @@ impl GpuHandler {
                              Set [display] gpu = \"virtio2d\" to get a usable desktop without 3D.",
                             hdr.ctx, who
                         );
+                        *REFUSED.lock().unwrap_or_else(|p| p.into_inner()) = Some(who);
                     }
                     (ERR_UNSPEC, vec![])
                 }
