@@ -369,8 +369,8 @@ pub struct HelperArgs<'a> {
 /// Why this VMM's GPU process ended, until [`take_gone`] collects it.
 static GONE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// The GPU process ended since the last call: why ("killed by signal 9",
-/// "exited with status 1"). A VMM has one GPU process.
+/// The GPU process ended since the last call: why ("was killed (out of
+/// memory?)", "crashed (signal 11)"). A VMM has one GPU process.
 pub fn take_gone() -> Option<String> {
     GONE.lock().unwrap_or_else(|p| p.into_inner()).take()
 }
@@ -378,10 +378,11 @@ pub fn take_gone() -> Option<String> {
 fn exit_why(st: std::process::ExitStatus) -> String {
     use std::os::unix::process::ExitStatusExt;
     match (st.code(), st.signal()) {
-        (_, Some(9)) => "killed (signal 9; macOS does that when memory runs out)".into(),
+        // What macOS sends a process it ends for memory.
+        (_, Some(9)) => "was killed (out of memory?)".into(),
         (_, Some(sig)) => format!("crashed (signal {sig})"),
-        (Some(c), _) => format!("exited with status {c}"),
-        _ => st.to_string(),
+        (Some(c), _) => format!("exited (status {c})"),
+        _ => format!("ended ({st})"),
     }
 }
 
@@ -507,7 +508,7 @@ impl Remote {
                 }
             }
         }
-        let why = why.unwrap_or_else(|| format!("its link broke: {e}"));
+        let why = why.unwrap_or_else(|| format!("stopped answering ({e})"));
         log::error!("gpu: the GPU process is gone ({why}): no more 3D for this VM until it restarts");
         *GONE.lock().unwrap_or_else(|p| p.into_inner()) = Some(why);
     }

@@ -214,6 +214,8 @@ struct Session {
     agent_sessions: u32,
     next_space_check: std::time::Instant,
     low_space: u64,
+    /// The GPU process ended (said once).
+    gpu_gone: bool,
     /// The window went away unasked (the app crashed): when. The VM keeps
     /// going for the app to come back; after `VIEWER_GRACE` it's suspended.
     viewer_lost: Option<std::time::Instant>,
@@ -254,18 +256,15 @@ impl Session {
     /// looks like a frozen desktop. Say so, and why.
     fn check_gpu(&mut self) {
         if let Some(why) = vroom_gpu3d::remote::take_gone() {
-            self.note(&format!(
-                "3D stopped: the GPU process {why}. The guest still runs but its screen won't change: \
-                 save your work (SSH, vroom guest exec), then restart the VM."
-            ));
+            self.gpu_gone = true;
+            self.note(&format!("3D stopped: the GPU process {why}. The guest runs on but its screen is frozen: restart the VM."));
         }
-        if let Some(who) = vroom_vmm::take_gpu_refused() {
-            let who = if who.is_empty() { "a guest program".to_string() } else { who };
-            self.note(&format!(
-                "3D stopped for {who}: the Mac's GPU refused its drawing, and it draws nothing until it restarts. \
-                 If {who} is the desktop (gnome-shell, Xwayland), the guest still runs but its screen won't change: \
-                 save your work (SSH, vroom guest exec), then restart the VM."
-            ));
+        // Once the GPU process is gone every drawing is refused: said above.
+        if let Some(who) = vroom_vmm::take_gpu_refused().filter(|_| !self.gpu_gone) {
+            let desktop = ["gnome-shell", "Xwayland", "kwin_wayland", "plasmashell", "mutter", "weston", "sway"];
+            let fix = if desktop.contains(&who.as_str()) { "the desktop is frozen: restart the VM" } else { "restart that app" };
+            let who = if who.is_empty() { "a guest app".to_string() } else { who };
+            self.note(&format!("3D stopped for {who}: the Mac's GPU refused its drawing; {fix}."));
         }
     }
 
@@ -471,6 +470,7 @@ pub fn run(o: RunOpts) -> Result<(), String> {
     let mut s = Session { vmm, state_dir: o.state_dir, agent_sessions: 0, viewer_lost: None,
         next_space_check: std::time::Instant::now(),
         low_space: std::env::var("VROOM_LOW_SPACE_MIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(LOW_SPACE, |m| m << 20),
+        gpu_gone: false,
     };
     s.vmm.viewer_status("running");
 
