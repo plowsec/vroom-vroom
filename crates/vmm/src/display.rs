@@ -75,6 +75,8 @@ struct Sticky {
     state: Option<String>,
     /// "guest agent connected (...)".
     agent: Option<String>,
+    /// "3D stopped: ..." (the GPU process ended).
+    gpu_gone: Option<String>,
     /// Host USB devices plugged in (once there is a USB controller).
     usb: Option<Vec<vroom_display::UsbPort>>,
     /// The network adapters.
@@ -205,6 +207,7 @@ impl ViewerTx {
         first.extend(st.mic.map(ToViewer::Mic));
         first.extend(st.camera.map(ToViewer::Camera));
         first.extend(st.agent.clone().map(ToViewer::Status));
+        first.extend(st.gpu_gone.clone().map(ToViewer::Status));
         first.extend(st.features.map(|features| ToViewer::Agent { features }));
         first.extend(st.state.clone().map(ToViewer::Status));
         first.extend(st.usb.clone().map(ToViewer::Usb));
@@ -233,6 +236,7 @@ impl ViewerTx {
                 st.state = Some(t.clone())
             }
             ToViewer::Status(t) if t.starts_with("guest agent connected") => st.agent = Some(t.clone()),
+            ToViewer::Status(t) if t.starts_with("3D stopped") => st.gpu_gone = Some(t.clone()),
             ToViewer::Usb(l) => st.usb = Some(l.clone()),
             ToViewer::Net { nat_ok, hotplug, ports } => st.net = Some((*nat_ok, *hotplug, ports.clone())),
             ToViewer::Agent { features } => st.features = Some(*features),

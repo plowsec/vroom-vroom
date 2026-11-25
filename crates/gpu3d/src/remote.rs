@@ -366,6 +366,25 @@ pub struct HelperArgs<'a> {
     pub shaders: &'a std::path::Path,
 }
 
+/// Why this VMM's GPU process ended, until [`take_gone`] collects it.
+static GONE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The GPU process ended since the last call: why ("killed by signal 9",
+/// "exited with status 1"). A VMM has one GPU process.
+pub fn take_gone() -> Option<String> {
+    GONE.lock().unwrap_or_else(|p| p.into_inner()).take()
+}
+
+fn exit_why(st: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (st.code(), st.signal()) {
+        (_, Some(9)) => "killed (signal 9; macOS does that when memory runs out)".into(),
+        (_, Some(sig)) => format!("crashed (signal {sig})"),
+        (Some(c), _) => format!("exited with status {c}"),
+        _ => st.to_string(),
+    }
+}
+
 impl Remote {
     /// Start the GPU process and wait until its renderer is up.
     pub fn spawn(a: &HelperArgs, mem: GuestMemory) -> std::io::Result<Remote> {
@@ -471,6 +490,28 @@ impl Remote {
         self.child.as_ref().map_or(0, |c| c.id())
     }
 
+    /// The link broke: the GPU process ended, or is ending. Say why (its
+    /// exit status, once it has one) and keep it for the session to show.
+    fn gone(&mut self, e: &std::io::Error) {
+        self.dead = true;
+        let mut why = None;
+        if let Some(c) = self.child.as_mut() {
+            for _ in 0..20 {
+                match c.try_wait() {
+                    Ok(Some(st)) => {
+                        why = Some(exit_why(st));
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                    Err(_) => break,
+                }
+            }
+        }
+        let why = why.unwrap_or_else(|| format!("its link broke: {e}"));
+        log::error!("gpu: the GPU process is gone ({why}): no more 3D for this VM until it restarts");
+        *GONE.lock().unwrap_or_else(|p| p.into_inner()) = Some(why);
+    }
+
     /// One call and its answer. None if the GPU process is gone.
     fn call(&mut self, op: Op, f: impl FnOnce(&mut Enc)) -> Option<Vec<u8>> {
         if self.dead {
@@ -483,8 +524,7 @@ impl Remote {
         match r {
             Ok(b) => Some(b),
             Err(e) => {
-                log::error!("gpu: the GPU process is gone ({e}): no more 3D for this VM until it restarts");
-                self.dead = true;
+                self.gone(&e);
                 None
             }
         }
@@ -538,8 +578,7 @@ impl Remote {
             }
             Ok(_) => None,
             Err(e) => {
-                log::error!("gpu: the GPU process is gone ({e}): no more 3D for this VM until it restarts");
-                self.dead = true;
+                self.gone(&e);
                 None
             }
         }
@@ -648,8 +687,7 @@ impl Remote {
                 Ok(b) if b.first() == Some(&1) => self.frame = Some(f),
                 Ok(_) => return None,
                 Err(e) => {
-                    log::error!("gpu: the GPU process is gone ({e}): no more 3D for this VM until it restarts");
-                    self.dead = true;
+                    self.gone(&e);
                     return None;
                 }
             }
@@ -938,6 +976,10 @@ impl Renderer3d for Remote {
         Some(self.events.as_raw_fd())
     }
 
+    fn dead(&self) -> bool {
+        self.dead
+    }
+
     fn poll(&mut self) -> Vec<FenceDone> {
         drain(self.events.as_raw_fd());
         let Some(b) = self.call(Op::Poll, |_| {}) else { return Vec::new() };
@@ -988,8 +1030,7 @@ impl Renderer3d for Remote {
         match r {
             Ok(b) => b.first() == Some(&1),
             Err(e) => {
-                log::error!("gpu: the GPU process is gone ({e}): no more 3D for this VM until it restarts");
-                self.dead = true;
+                self.gone(&e);
                 false
             }
         }

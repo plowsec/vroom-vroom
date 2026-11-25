@@ -1836,6 +1836,15 @@ impl GpuHandler {
 
     fn complete_fences(&mut self, ctx: &mut QueueCtx) {
         let Some(t) = &self.three_d else { return };
+        // No renderer any more: its fences never complete. Hand the
+        // commands back, or the guest's compositor waits on them forever
+        // (a frozen desktop in a guest that otherwise runs).
+        if t.r().dead() {
+            for p in self.pending.drain(..) {
+                ctx.add_used(p.q, p.head, p.len);
+            }
+            return;
+        }
         let done = t.r().poll();
         for d in done {
             self.pending.retain(|p| {

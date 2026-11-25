@@ -1654,6 +1654,11 @@ impl Console {
                 // rather than leaving a paused window that won't close.
                 self.win.set_suspend_error(suspend_why(raw).into());
             }
+            _ if t.starts_with("3D stopped") => {
+                // The screen stays as it was: without this, a hung guest.
+                self.toast_for(&t, Duration::from_secs(24 * 3600));
+                msg::send(Msg::Toast { text: format!("{}: {t}", self.name), kind: 2, action: String::new() });
+            }
             _ if t.starts_with("host disk almost full") => {
                 self.toast(&t);
                 msg::send(Msg::Toast { text: format!("{}: {t}", self.name), kind: 2, action: String::new() });

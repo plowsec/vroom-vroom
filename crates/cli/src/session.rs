@@ -250,6 +250,17 @@ impl Session {
         }
     }
 
+    /// The GPU process ended: the guest runs on but draws nothing, which
+    /// looks like a frozen desktop. Say so, and why.
+    fn check_gpu(&mut self) {
+        if let Some(why) = vroom_gpu3d::remote::take_gone() {
+            self.note(&format!(
+                "3D stopped: the GPU process {why}. The guest still runs but its screen won't change: \
+                 save your work (SSH, vroom guest exec), then restart the VM."
+            ));
+        }
+    }
+
     /// Say so when the guest agent (clipboard, resize, shutdown) comes up.
     fn check_agent(&mut self) {
         let st = self.vmm.agent().status();
@@ -505,6 +516,7 @@ pub fn run(o: RunOpts) -> Result<(), String> {
         }
         s.check_agent();
         s.check_space();
+        s.check_gpu();
         if s.viewer_lost.is_some_and(|t| t.elapsed() > VIEWER_GRACE) {
             // Nobody came back: save it rather than run unseen. If that
             // can't be done, it stays up for a window to come and say why.

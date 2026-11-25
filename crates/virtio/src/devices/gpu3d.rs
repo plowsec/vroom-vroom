@@ -170,6 +170,11 @@ pub trait Renderer3d: Send {
     fn poll_fd(&self) -> Option<RawFd>;
     /// Collect completed fences.
     fn poll(&mut self) -> Vec<FenceDone>;
+    /// The renderer is gone for good (its process ended): no fence will
+    /// ever complete.
+    fn dead(&self) -> bool {
+        false
+    }
     /// Drop every context and resource (device reset).
     fn reset(&mut self);
     /// The calling thread is done with the renderer (a GPU worker
