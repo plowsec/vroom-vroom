@@ -290,6 +290,13 @@ monitors = 2         # up to 4
 - Snapshots, suspend: work with GL and Vulkan apps running. Not saved: multisampled buffers, query results. OpenGL blobs and leftover Vulkan window memory block the save. `VKR_SNAPSHOT_LOST=1`: drop Vulkan state on save (testing).
 - `VROOM_NO_SURFACES=1`: no zero-copy display path.
 - Processes: `vroom gpu-helper`, plus a `vroom gpu-worker` per Vulkan or Direct3D app ([SECURITY.md](SECURITY.md#the-gpu-process)). A crash costs 3D (or that app), not the VM. Windows desktop frozen after one: Win+Ctrl+Shift+B.
+- Desktop frozen, `vroom guest exec` still answers: 3D stopped. The VM window says so ("3D stopped: …"); restart the VM. Cause, in the VM's log (`~/Library/Application Support/vroom/logs/*.log`, overwritten at its next start):
+
+  | Log line | Means |
+  |---|---|
+  | `the GPU process is gone (was killed (out of memory?))` | macOS ended it; GPU memory grew with the guest's apps (WebKit, browsers) |
+  | `the GPU process is gone (crashed (signal N))` | crash in the GL stack; `~/Library/Logs/DiagnosticReports/vroom-*` |
+  | `refused a command buffer from context N ("gnome-shell")` | the Mac's GL refused the desktop's drawing; that context stays dead |
 
 Numbers: [PERFORMANCE.md](PERFORMANCE.md).
 
