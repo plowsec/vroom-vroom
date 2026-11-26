@@ -2,6 +2,7 @@
 //! quit. `VROOM_SHOT_DO="act;act"` runs UI actions first ("newvm",
 //! "palette", "search:net", "select:1", "set:cpus=2", "wait:30" seconds,
 //! "until:/path" until that file is there,
+//! "clone;name:web-2;rename.ok" a clone under that name ("rename;…" a new name),
 //! "console:suspend" to a VM window, "wheel:1200,600,-800" the mouse
 //! wheel at a point, "monshot:2:out.png" a picture of a
 //! VM's second monitor window, "vmkey:57" a key to the guest (evdev
@@ -76,6 +77,13 @@ fn run(acts: Vec<String>, i: usize, out: PathBuf, delay: f64) {
         if let Some(secs) = a.strip_prefix("wait:").and_then(|s| s.parse::<f64>().ok()) {
             slint::Timer::single_shot(Duration::from_secs_f64(secs.max(0.0)), move || run(acts, n + 1, out, delay));
             return;
+        } else if let Some(name) = a.strip_prefix("name:") {
+            // The name in the Rename / Clone dialog ("rename" or "clone" first, "rename.ok" after).
+            TARGET.with(|t| {
+                if let Some(ui) = t.borrow().as_ref() {
+                    ui.set_rename_name(name.into());
+                }
+            });
         } else if let Some(p) = a.strip_prefix("until:") {
             // Something outside sets the pace: on when this file is there.
             if !std::path::Path::new(p).exists() {
