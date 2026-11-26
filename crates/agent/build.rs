@@ -27,11 +27,14 @@ fn main() {
         },
     };
     println!("cargo:rustc-env=VROOM_AGENT_VERSION={ver}");
-    // A new commit changes the version: watch HEAD and the branch it
-    // names. Only files that exist (cargo reruns every time otherwise).
-    let mut watch = vec![git(&["rev-parse", "--git-path", "HEAD"]), git(&["rev-parse", "--git-path", "packed-refs"])];
+    // A new commit changes the version: watch HEAD, its log (every move
+    // of HEAD adds a line) and the branch it names. Only paths that exist
+    // (cargo reruns every time otherwise).
+    let mut watch = vec![git(&["rev-parse", "--git-path", "HEAD"]), git(&["rev-parse", "--git-path", "packed-refs"]), git(&["rev-parse", "--git-path", "logs/HEAD"])];
     if let Some(r) = git(&["symbolic-ref", "-q", "HEAD"]) {
-        watch.push(git(&["rev-parse", "--git-path", &r]));
+        // A packed branch has no file until the next commit makes one:
+        // the folder it will be in then.
+        watch.push(git(&["rev-parse", "--git-path", &r]).and_then(|p| Path::new(&p).ancestors().find(|a| a.exists()).map(|a| a.to_string_lossy().into_owned())));
     }
     for p in watch.into_iter().flatten() {
         if Path::new(&p).exists() {
