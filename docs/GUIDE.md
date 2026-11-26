@@ -302,7 +302,7 @@ monitors = 2         # up to 4
   | `the GPU process is gone (crashed (signal N))` | crash in the GL stack; `~/Library/Logs/DiagnosticReports/vroom-*` |
   | `refused a command buffer from context N ("gnome-shell")` | the Mac's GL refused the desktop's drawing; that context stays dead |
   | `Illegal resource N` just before the line above, for several programs at once | the guest ran out of GPU resources (the cap was 4096 before 2026-11-26; now 1048576) |
-  | `gpu: N resources alive in the guest (app 5000, ...)` | no fault: who holds the guest's textures and buffers, logged at 8192 and each doubling. One app that keeps growing leaks them |
+  | `gpu: N resources alive in the guest (app 5000, ...)` | no fault: who holds the guest's textures and buffers, logged at 8192 and each doubling. One app that keeps growing leaks them. Every 20 s, every program: start with `RUST_LOG=warn,vroom_virtio::devices::gpu=info` |
   | `the renderer refused to make resource N` | the Mac's GL could not make a texture or buffer; the program that asked stops drawing |
 
 Numbers: [PERFORMANCE.md](PERFORMANCE.md).
