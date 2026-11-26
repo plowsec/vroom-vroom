@@ -1,6 +1,7 @@
 //! `VROOM_SHOT=out.png vroom-gui`: render the library window to a PNG and
 //! quit. `VROOM_SHOT_DO="act;act"` runs UI actions first ("newvm",
 //! "palette", "search:net", "select:1", "set:cpus=2", "wait:30" seconds,
+//! "until:/path" until that file is there,
 //! "console:suspend" to a VM window, "wheel:1200,600,-800" the mouse
 //! wheel at a point, "monshot:2:out.png" a picture of a
 //! VM's second monitor window, "vmkey:57" a key to the guest (evdev
@@ -75,6 +76,12 @@ fn run(acts: Vec<String>, i: usize, out: PathBuf, delay: f64) {
         if let Some(secs) = a.strip_prefix("wait:").and_then(|s| s.parse::<f64>().ok()) {
             slint::Timer::single_shot(Duration::from_secs_f64(secs.max(0.0)), move || run(acts, n + 1, out, delay));
             return;
+        } else if let Some(p) = a.strip_prefix("until:") {
+            // Something outside sets the pace: on when this file is there.
+            if !std::path::Path::new(p).exists() {
+                slint::Timer::single_shot(Duration::from_millis(300), move || run(acts, n, out, delay));
+                return;
+            }
         } else if let Some(c) = a.strip_prefix("console:") {
             crate::console::command_any(c);
         } else if let Some(k) = a.strip_prefix("vmkey:") {

@@ -104,6 +104,8 @@ const MAX_RESOURCE_BYTES: usize = 512 << 20;
 const MAX_RESOURCES: usize = 1 << 20;
 /// From this many on, the log says who holds them, at each doubling.
 const RESOURCES_NOTED: usize = 8192;
+/// With debug logging, the count is in the log this often.
+const COUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
 const MAX_BACKING_ENTRIES: u32 = 16384;
 const MAX_DIM: u32 = 16384;
 const MAX_SUBMIT: usize = 16 << 20;
@@ -560,6 +562,7 @@ impl Gpu {
             noted_at: RESOURCES_NOTED,
             full_said: false,
             create_said: false,
+            count_said: None,
             reading: None,
             surfaced: vec![false; self.sinks.len()],
             surface_at: vec![None; self.sinks.len()],
@@ -851,6 +854,8 @@ pub struct GpuHandler {
     /// The resource count the log next says something at (see
     /// `RESOURCES_NOTED`), and whether it said they ran out.
     noted_at: usize,
+    /// When the debug log last had the count.
+    count_said: Option<std::time::Instant>,
     full_said: bool,
     /// The log said the renderer refused to make a resource.
     create_said: bool,
@@ -1363,6 +1368,10 @@ impl GpuHandler {
         if n >= self.noted_at {
             self.noted_at = n.saturating_mul(2);
             log::warn!("gpu: {n} resources alive in the guest ({})", self.holders());
+        } else if log::log_enabled!(log::Level::Debug) && self.count_said.is_none_or(|t| t.elapsed() >= COUNT_EVERY) {
+            // Who grows, while it is still small: RUST_LOG=vroom_virtio=debug.
+            self.count_said = Some(std::time::Instant::now());
+            log::debug!("gpu: {n} resources alive in the guest ({})", self.holders());
         }
     }
 
