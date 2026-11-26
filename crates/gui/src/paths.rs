@@ -45,6 +45,34 @@ pub fn log_file(key: &str) -> PathBuf {
     data_dir().join("logs").join(format!("{key}.log"))
 }
 
+/// Past this a log starts anew, and what it held becomes `<name>.old.log`.
+const LOG_MAX: u64 = 8 << 20;
+
+/// Starts the line `open_log` writes where a run begins.
+pub const RUN_MARK: &str = "==== started ";
+
+/// A log's earlier part (see `open_log`).
+pub fn old_log(log: &Path) -> PathBuf {
+    log.with_extension("old.log")
+}
+
+/// A log file to write a run to. Earlier runs stay in it (a VM that
+/// restarted on its own still has what it said before), each after a line
+/// that says when it started. Past `LOG_MAX` it is put aside first, in
+/// place of the one put aside before.
+pub fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
+    use std::io::Write;
+    if let Some(d) = log.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    if std::fs::metadata(log).is_ok_and(|m| m.len() > LOG_MAX) {
+        let _ = std::fs::rename(log, old_log(log));
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+    let _ = writeln!(f, "{RUN_MARK}{} ====", crate::fmt::utc(crate::fmt::now()));
+    Ok(f)
+}
+
 /// A VM file moved: its pictures and log go with it to its new key.
 pub fn rekey(old: &str, new: &str) {
     if old == new {
@@ -53,6 +81,7 @@ pub fn rekey(old: &str, new: &str) {
     let _ = std::fs::remove_dir_all(thumbs_dir(new));
     let _ = std::fs::rename(thumbs_dir(old), thumbs_dir(new));
     let _ = std::fs::rename(log_file(old), log_file(new));
+    let _ = std::fs::rename(old_log(&log_file(old)), old_log(&log_file(new)));
 }
 
 /// Stable short id for a VM file: FNV-1a of its canonical path.

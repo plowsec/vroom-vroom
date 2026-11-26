@@ -693,8 +693,8 @@ fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control() && !hidden(*c)).take(160).collect()
 }
 
-/// The last `lines` non-empty lines of a log. Only its end is read: the
-/// VMM writes it and can make it any size.
+/// The last `lines` non-empty lines of a log's last run. Only its end is
+/// read: the VMM writes it and can make it any size.
 fn tail(p: &Path, lines: usize) -> String {
     let mut b = Vec::new();
     if let Ok(mut f) = std::fs::File::open(p) {
@@ -705,7 +705,8 @@ fn tail(p: &Path, lines: usize) -> String {
     }
     let s = String::from_utf8_lossy(&b);
     let v: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
-    v[v.len().saturating_sub(lines)..].join("\n")
+    let run = v.iter().rposition(|l| l.starts_with(crate::paths::RUN_MARK)).map_or(0, |i| i + 1);
+    v[run.max(v.len().saturating_sub(lines))..].join("\n")
 }
 
 /// The state a status line from the VMM puts the VM in.
@@ -787,11 +788,8 @@ pub fn start(path: &Path, cfg: &VmConfig, extra: &[String]) -> Result<String, St
         .unwrap_or_else(|| cfg.default_state_dir(path));
     let resuming = state_dir.join("suspend").join("manifest.json").is_file() && !extra.iter().any(|a| a == "--fresh");
     let log = crate::paths::log_file(&key);
-    if let Some(d) = log.parent() {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
-    // Keep the last run only: logs are for "why did it stop".
-    let logf = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+    // After the earlier runs' lines: "why did it stop" is often in them.
+    let logf = crate::paths::open_log(&log).map_err(|e| format!("{}: {e}", log.display()))?;
     let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
     // The child must inherit its end: clear close-on-exec.
     // SAFETY: fcntl on an fd we own.
@@ -2835,6 +2833,28 @@ mod tests {
         f.write_all(b"\nvroom: one\n\nvroom: two\n").unwrap();
         assert_eq!(tail(&p, 2), "vroom: one\nvroom: two");
         assert_eq!(tail(&t.path().join("nope"), 2), "");
+    }
+
+    #[test]
+    fn a_log_keeps_its_earlier_runs() {
+        use crate::paths::{old_log, open_log};
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("logs/vm.log");
+        writeln!(open_log(&p).unwrap(), "vroom: first run died").unwrap();
+        // The next start: the first run is still there, and what the
+        // window says of this run isn't taken from it.
+        let mut f = open_log(&p).unwrap();
+        assert_eq!(tail(&p, 4), "");
+        writeln!(f, "vroom: second run").unwrap();
+        assert_eq!(tail(&p, 4), "vroom: second run");
+        let all = std::fs::read_to_string(&p).unwrap();
+        assert!(all.contains("first run died\n==== started 2") && all.ends_with("Z ====\nvroom: second run\n"), "{all}");
+        // Too big: put aside, once.
+        f.set_len((8 << 20) + 1).unwrap();
+        drop(open_log(&p).unwrap());
+        assert!(std::fs::metadata(old_log(&p)).unwrap().len() > 8 << 20);
+        assert!(std::fs::metadata(&p).unwrap().len() < 100);
+        assert_eq!(old_log(&p), t.path().join("logs/vm.old.log"));
     }
 
     #[test]

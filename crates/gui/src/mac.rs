@@ -119,18 +119,14 @@ pub fn is_finder_arg(a: &str) -> bool {
 }
 
 /// Started from Finder or the Dock (so stderr goes nowhere): send it to a
-/// log file in the app's data dir instead, the last run only.
+/// log file in the app's data dir instead, after the earlier runs' lines.
 #[allow(unsafe_code)]
 pub fn log_to_file_if_detached() {
     if !stderr_is_dev_null() {
         return;
     }
     let p = crate::paths::data_dir().join("logs").join("vroom-gui.log");
-    let Some(dir) = p.parent() else { return };
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let Ok(f) = std::fs::File::create(&p) else { return };
+    let Ok(f) = crate::paths::open_log(&p) else { return };
     use std::os::fd::AsRawFd;
     // SAFETY: dup2 of a file we opened onto stderr; `f` closes its own fd.
     unsafe { libc::dup2(f.as_raw_fd(), 2) };

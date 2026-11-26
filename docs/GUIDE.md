@@ -26,7 +26,7 @@ scripts/build.sh [--release] # just vroom + vroom-gui, into target/debug (target
 - Contents: 3D (ANGLE, DXMT, virglrenderer), libusb, swtpm, guest tools with Windows 3D drivers, virtio-win drivers, WinFsp, UEFI firmware with and without Secure Boot. Another Mac needs no Homebrew. Pinned downloads: `scripts/fetch.sh` → `target/downloads/`.
 - Long builds rerun only when their inputs change.
 - Open a VM file with vroom (Open With, or drop on the Dock icon): starts it. Drop an ISO: New VM with it. Drop a `.vmwarevm`: import.
-- Logs: `~/Library/Application Support/vroom/logs/` (`vroom-gui.log`; each VM's last run: `⋯` → Show log).
+- Logs: `~/Library/Application Support/vroom/logs/` (`vroom-gui.log`; each VM's: `⋯` → Show log). Runs are appended, each after a `==== started <UTC> ====` line; past 8 MiB the file moves to `<name>.old.log` at the next start (one kept).
 - `Contents/MacOS/vroom`: the VMM, all commands.
 - Signed ad hoc: fine on the Mac that built it; other Macs block it until allowed in Privacy & Security. A rebuild may re-ask for camera and microphone.
 - `--sign="Apple Development: Name (TEAM)"`: your certificate instead; camera and microphone permissions survive rebuilds. Other Macs still need Developer ID + notarization.
@@ -290,7 +290,7 @@ monitors = 2         # up to 4
 - Snapshots, suspend: work with GL and Vulkan apps running. Not saved: multisampled buffers, query results. OpenGL blobs and leftover Vulkan window memory block the save. `VKR_SNAPSHOT_LOST=1`: drop Vulkan state on save (testing).
 - `VROOM_NO_SURFACES=1`: no zero-copy display path.
 - Processes: `vroom gpu-helper`, plus a `vroom gpu-worker` per Vulkan or Direct3D app ([SECURITY.md](SECURITY.md#the-gpu-process)). A crash costs 3D (or that app), not the VM. Windows desktop frozen after one: Win+Ctrl+Shift+B.
-- Desktop frozen, `vroom guest exec` still answers: 3D stopped. The VM window says so ("3D stopped: …"); restart the VM. Cause, in the VM's log (`~/Library/Application Support/vroom/logs/*.log`, overwritten at its next start):
+- Desktop frozen, `vroom guest exec` still answers: 3D stopped. The VM window says so ("3D stopped: …"); restart the VM. Cause, in the VM's log (`~/Library/Application Support/vroom/logs/*.log`, earlier runs kept):
 
   | Log line | Means |
   |---|---|
