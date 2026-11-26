@@ -314,31 +314,64 @@ mod mutter {
         Some(State { serial, logical, physical: crate::layout::mutter::physical(d.get(3)) })
     }
 
+    /// Where each logical monitor goes once they have `scales`. Placed in
+    /// logical pixels, a monitor takes less of the desktop at a larger
+    /// scale and the ones beside it must follow, or Mutter refuses the
+    /// lot ("Logical monitors not adjacent"): a row stays a row, a column
+    /// a column, anything else becomes a row from left to right.
+    fn placed(s: &State, scales: &[f64]) -> Vec<(i64, i64)> {
+        let at: Vec<(i64, i64)> = s.logical.iter().map(|l| (l.x, l.y)).collect();
+        // One screen (a VM's): it stays at the origin.
+        if at.len() <= 1 {
+            return vec![(0, 0); at.len()];
+        }
+        if s.physical || s.logical.iter().zip(scales).all(|(l, k)| (l.scale - k).abs() < 1e-6) {
+            return at;
+        }
+        let column = at.iter().all(|p| p.0 == at[0].0) && !at.iter().all(|p| p.1 == at[0].1);
+        let mut order: Vec<usize> = (0..at.len()).collect();
+        order.sort_by_key(|&i| if column { (at[i].1, at[i].0) } else { at[i] });
+        let (mut out, mut edge) = (at.clone(), 0i64);
+        for i in order {
+            let (l, k) = (&s.logical[i], if scales[i] > 0.0 { scales[i] } else { 1.0 });
+            let (w, h) = l.monitors.first().map_or((0, 0), |m| m.size);
+            // Turned a quarter: its width on the desktop is its height.
+            let (w, h) = if l.transform % 2 == 1 { (h, w) } else { (w, h) };
+            let along = ((if column { h } else { w }) as f64 / k).round() as i64;
+            out[i] = if column { (0, edge) } else { (edge, 0) };
+            edge += along;
+        }
+        out
+    }
+
     /// The ApplyMonitorsConfig arguments (busctl syntax) for `s` with every
     /// monitor at the allowed scale nearest `want`. None: nothing changes.
     pub fn config(s: &State, want: f64) -> Option<Vec<String>> {
         let mut a = vec!["uua(iiduba(ssa{sv}))a{sv}".to_string(), s.serial.to_string(), "1".into(), s.logical.len().to_string()];
-        let mut change = false;
+        let mut scales = Vec::new();
         for l in &s.logical {
             // Every monitor of a logical monitor must allow the scale.
-            let scale = l
-                .monitors
-                .first()?
-                .scales
-                .iter()
-                .copied()
-                .filter(|c| l.monitors.iter().all(|m| m.scales.iter().any(|x| (x - c).abs() < 1e-6)))
-                .min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs()))?;
-            change |= (scale - l.scale).abs() > 1e-6;
-            // One screen (a VM's): it stays at the origin.
-            let (x, y) = if s.logical.len() == 1 { (0, 0) } else { (l.x, l.y) };
+            scales.push(
+                l.monitors
+                    .first()?
+                    .scales
+                    .iter()
+                    .copied()
+                    .filter(|c| l.monitors.iter().all(|m| m.scales.iter().any(|x| (x - c).abs() < 1e-6)))
+                    .min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs()))?,
+            );
+        }
+        if s.logical.iter().zip(&scales).all(|(l, k)| (l.scale - k).abs() < 1e-6) {
+            return None;
+        }
+        for ((l, scale), (x, y)) in s.logical.iter().zip(&scales).zip(placed(s, &scales)) {
             a.extend([x.to_string(), y.to_string(), scale.to_string(), l.transform.to_string(), l.primary.to_string(), l.monitors.len().to_string()]);
             for m in &l.monitors {
                 a.extend([m.connector.clone(), m.mode.clone(), "0".into()]);
             }
         }
         a.push("0".into());
-        change.then_some(a)
+        Some(a)
     }
 
     /// ApplyMonitorsConfig arguments that leave only vroom's monitors
@@ -703,6 +736,34 @@ mod tests {
         let s = parse(&two(r#"{"layout-mode":{"type":"u","data":1}}"#)).unwrap();
         let a = only_config(&s).unwrap();
         assert_eq!(a[1..].join(" "), "9 1 2 0 0 2 0 true 1 Virtual-1 2560x1600@60 0 1280 0 2 0 false 1 Virtual-2 2560x1600@60 0 0");
+    }
+
+    /// Two monitors side by side (GNOME 50 on Ubuntu 26.04 said "Logical
+    /// monitors not adjacent" to 200%): the second one follows the first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_scale_keeps_monitors_side_by_side() {
+        use super::mutter::{config, parse};
+        let two = |mode: u32, second: &str| {
+            format!(
+                r#"{{"type":"x","data":[4,
+            [[["Virtual-1","u","u","u"],[["2560x1600@60",2560,1600,60.0,2.0,[1.0,2.0],{{"is-current":{{"type":"b","data":true}}}}]],{{}}],
+             [["Virtual-2","u","u","u"],[["2560x1600@60",2560,1600,60.0,2.0,[1.0,2.0],{{"is-current":{{"type":"b","data":true}}}}]],{{}}]],
+            [[0,0,1.0,0,true,[["Virtual-1","u","u","u"]],{{}}],
+             [{second},1.0,0,false,[["Virtual-2","u","u","u"]],{{}}]],
+            {{"layout-mode":{{"type":"u","data":{mode}}}}}]}}"#
+            )
+        };
+        let args = |mode, second| config(&parse(&two(mode, second)).unwrap(), 2.0).unwrap()[1..].join(" ");
+        // Logical pixels: 2560 wide at 2x is 1280 of the desktop.
+        assert_eq!(args(1, "2560,0"), "4 1 2 0 0 2 0 true 1 Virtual-1 2560x1600@60 0 1280 0 2 0 false 1 Virtual-2 2560x1600@60 0 0");
+        // One above the other stays so.
+        assert_eq!(args(1, "0,1600"), "4 1 2 0 0 2 0 true 1 Virtual-1 2560x1600@60 0 0 800 2 0 false 1 Virtual-2 2560x1600@60 0 0");
+        // Physical pixels: nothing moves.
+        assert_eq!(args(2, "2560,0"), "4 1 2 0 0 2 0 true 1 Virtual-1 2560x1600@60 0 2560 0 2 0 false 1 Virtual-2 2560x1600@60 0 0");
+        // Back to 1x, from a row at 2x.
+        let back = two(1, "1280,0").replace(",1.0,0,true", ",2.0,0,true").replace(",1.0,0,false", ",2.0,0,false");
+        assert_eq!(config(&parse(&back).unwrap(), 1.0).unwrap()[1..].join(" "), "4 1 2 0 0 1 0 true 1 Virtual-1 2560x1600@60 0 2560 0 1 0 false 1 Virtual-2 2560x1600@60 0 0");
     }
 
     #[test]
