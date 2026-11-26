@@ -262,6 +262,8 @@ monitors = 2         # up to 4
 
 - A window per monitor; the agent lines them up. Full screen spreads them over the Mac's screens.
 - Closing a window turns that monitor off ("Show all displays" brings it back).
+- Turned off in the guest's display settings (Linux): same as closing its window, after 5 s. It stays off over resizes, full screen and suspend; "Show all displays" brings it back.
+- Pointer lands beside the Mac's after a resize or full screen (GNOME): the firmware's 800x600 monitor is back on the guest's desktop. The agent takes it off; if it stays, update the guest tools and look in the guest: `journalctl -b _UID=$(id -u) | grep 'vroom_agent.*monitors'`.
 - Windows: one GPU per monitor, only the first does Direct3D. Needs viogpudo and viogpu3d installed. Before login only the first monitor has a pointer.
 - One UI scale for all. Coherence: first monitor only.
 
@@ -299,6 +301,9 @@ monitors = 2         # up to 4
   | `the GPU process is gone (was killed (out of memory?))` | macOS ended it; GPU memory grew with the guest's apps (WebKit, browsers) |
   | `the GPU process is gone (crashed (signal N))` | crash in the GL stack; `~/Library/Logs/DiagnosticReports/vroom-*` |
   | `refused a command buffer from context N ("gnome-shell")` | the Mac's GL refused the desktop's drawing; that context stays dead |
+  | `Illegal resource N` just before the line above, for several programs at once | the guest ran out of GPU resources (the cap was 4096 before 2026-11-26; now 1048576) |
+  | `gpu: N resources alive in the guest (app 5000, ...)` | no fault: who holds the guest's textures and buffers, logged at 8192 and each doubling. One app that keeps growing leaks them |
+  | `the renderer refused to make resource N` | the Mac's GL could not make a texture or buffer; the program that asked stops drawing |
 
 Numbers: [PERFORMANCE.md](PERFORMANCE.md).
 

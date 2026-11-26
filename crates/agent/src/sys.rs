@@ -137,20 +137,25 @@ pub fn single_display() {
     if !crate::scale::wayland() {
         return;
     }
-    let keep = || match crate::scale::only_ours() {
+    // `starting`: the compositor may not answer yet, which is no news.
+    let keep = |starting: bool| match crate::scale::only_ours() {
         Ok(true) => {
             log::info!("monitors: ours is the desktop now");
             true
         }
         Ok(false) => true,
-        Err(e) => {
+        Err(e) if starting => {
             log::debug!("monitors: {e}");
+            false
+        }
+        Err(e) => {
+            log::warn!("monitors: the firmware's monitor may still be on the desktop (the pointer is then off to the side of the host's): {e}");
             false
         }
     };
     std::thread::spawn(move || {
         let mut tries = 0;
-        while !keep() {
+        while !keep(true) {
             tries += 1;
             if tries == 30 {
                 log::info!("monitors: the compositor never said what it had");
@@ -160,7 +165,7 @@ pub fn single_display() {
         }
         loop {
             if let Err(e) = crate::scale::on_monitors_changed(|| {
-                keep();
+                keep(false);
             }) {
                 log::debug!("monitors: {e}");
             }
