@@ -794,53 +794,58 @@ export component ConsoleWindow inherits Window {
         }
     }
 
-    // Full screen: the same bar floats in from the top edge.
-    float := Rectangle {
+    // Full screen: the same bar floats in from the top edge. The mouse
+    // keeps it out from the top edge down to a little under it (no gap
+    // on the way to it), and over its buttons: they are inside this
+    // area, which then still has the mouse (under them it would lose it).
+    float-ta := TouchArea {
         x: (root.width - self.width) / 2;
-        y: root.float-out ? 10px : -self.height - 12px;
+        y: root.float-out ? 0px : -self.height - 2px;
         animate y { duration: 240ms; easing: ease-out; }
         width: min(root.width - 20px, float-bar.preferred-width);
-        height: 42px;
-        border-radius: 21px;
-        background: #1c1c1ee6;
-        border-width: 1px;
-        border-color: #ffffff24;
+        height: 10px + float.height + 8px;
         // It lies over the guest screen: going back to it is going over
         // the screen again.
-        float-ta := TouchArea {
-            changed has-hover => { root.pointer-over(!self.has-hover && screen-ta.has-hover); }
-        }
-        float-bar := VmBar {
-            padding-left: 10px;
-            padding-right: 8px;
-            vm-name: root.vm-name;
-            os: root.os;
-            state: root.state;
-            windows-guest: root.windows-guest;
-            captured: root.captured;
-            fullscreen: root.fullscreen;
-            mic-on: root.mic-on;
-            camera-on: root.camera-on;
-            monitors: root.monitors;
-            wide: false;
-            usb-shown: root.usb-shown;
-            usb-count: root.usb-count;
-            usb-open: root.usb-open;
-            usb-at(x, y) => {
-                root.usb-x = x;
-                root.usb-y = y;
+        changed has-hover => { root.pointer-over(!self.has-hover && screen-ta.has-hover); }
+        float := Rectangle {
+            y: 10px;
+            height: 42px;
+            border-radius: 21px;
+            background: #1c1c1ee6;
+            border-width: 1px;
+            border-color: #ffffff24;
+            float-bar := VmBar {
+                padding-left: 10px;
+                padding-right: 8px;
+                vm-name: root.vm-name;
+                os: root.os;
+                state: root.state;
+                windows-guest: root.windows-guest;
+                captured: root.captured;
+                fullscreen: root.fullscreen;
+                mic-on: root.mic-on;
+                camera-on: root.camera-on;
+                monitors: root.monitors;
+                wide: false;
+                usb-shown: root.usb-shown;
+                usb-count: root.usb-count;
+                usb-open: root.usb-open;
+                usb-at(x, y) => {
+                    root.usb-x = x;
+                    root.usb-y = y;
+                }
+                net-shown: root.net-shown;
+                net-off: root.net-off;
+                net-open: root.net-open;
+                net-at(x, y) => {
+                    root.net-x = x;
+                    root.net-y = y;
+                }
+                coherence-why: root.coherence-why;
+                tools: root.tools;
+                tools-tip: root.tools-tip;
+                act(a) => { root.act(a); }
             }
-            net-shown: root.net-shown;
-            net-off: root.net-off;
-            net-open: root.net-open;
-            net-at(x, y) => {
-                root.net-x = x;
-                root.net-y = y;
-            }
-            coherence-why: root.coherence-why;
-            tools: root.tools;
-            tools-tip: root.tools-tip;
-            act(a) => { root.act(a); }
         }
     }
 

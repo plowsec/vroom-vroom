@@ -2704,6 +2704,37 @@ mod tests {
         assert!(s.status[0].len() <= MAX_STATUS_LEN);
     }
 
+    /// Full screen: the floating bar stays out while the mouse is on it,
+    /// buttons included, and on the way down to it from the top edge.
+    #[test]
+    fn the_full_screen_bar_stays_under_the_mouse() {
+        use slint::platform::WindowEvent as Ev;
+        i_slint_backend_testing::init_no_event_loop();
+        let w = ConsoleWindow::new().unwrap();
+        w.set_state(VmState::Running);
+        w.set_mode_w(1280);
+        w.set_mode_h(800);
+        w.set_fullscreen(true);
+        w.show().unwrap();
+        w.window().set_size(slint::LogicalSize::new(1280.0, 800.0));
+        let at = |x: f32, y: f32| {
+            w.window().dispatch_event(Ev::PointerMoved { position: slint::LogicalPosition::new(x, y) });
+            // Past the slide in or out.
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+            w.get_screen_covered()
+        };
+        assert!(!at(640.0, 400.0), "out without the mouse near the top");
+        assert!(at(640.0, 2.0), "the top edge brings it out");
+        for y in 3..50 {
+            assert!(at(640.0, y as f32), "gone at y={y}, on the way to it");
+        }
+        // Along the bar: name, buttons, the gaps between them.
+        for x in (500..780).step_by(3) {
+            assert!(at(x as f32, 31.0), "gone at x={x}, over the bar");
+        }
+        assert!(!at(640.0, 400.0), "stays out after the mouse left");
+    }
+
     #[test]
     fn guest_sizes() {
         // Retina, HiDPI: every pixel, 2x.
