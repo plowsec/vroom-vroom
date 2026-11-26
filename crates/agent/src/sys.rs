@@ -1,7 +1,34 @@
 //! OS actions: clock, power.
 
+/// A clock this close to the host's is left alone. Setting it would move
+/// it by the message's way here at best, and a clock NTP keeps then
+/// counts as unsynchronized until NTP's next answer (Linux, `timedatectl`:
+/// "System clock synchronized: no").
+const CLOSE: f64 = 0.1;
+
+/// Seconds the clock is behind `secs`.`nanos` (negative: ahead), when
+/// that is more than `CLOSE`.
+fn clock_off(now: std::time::SystemTime, secs: u64, nanos: u32) -> Option<f64> {
+    let now = now.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let off = secs as f64 + nanos as f64 * 1e-9 - now;
+    (off.abs() > CLOSE).then_some(off)
+}
+
+/// The host's time (the guest was stopped: suspended, or the host
+/// slept): the clock is set to it unless it has it already.
+pub fn sync_time(secs: u64, nanos: u32) {
+    let Some(off) = clock_off(std::time::SystemTime::now(), secs, nanos) else {
+        log::debug!("clock: the host's already");
+        return;
+    };
+    match set_time(secs, nanos) {
+        Ok(()) => log::info!("clock: set to the host's, it was {off:+.3} s off"),
+        Err(e) => log::warn!("clock: {off:+.3} s off the host's, and setting it failed (need privileges?): {e}"),
+    }
+}
+
 #[cfg(unix)]
-pub fn set_time(secs: u64, nanos: u32) -> std::io::Result<()> {
+fn set_time(secs: u64, nanos: u32) -> std::io::Result<()> {
     let ts = libc::timespec { tv_sec: secs as _, tv_nsec: nanos as _ };
     // SAFETY: valid timespec pointer; kernel checks privileges.
     let rc = unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) };
@@ -13,7 +40,7 @@ pub fn set_time(secs: u64, nanos: u32) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-pub fn set_time(secs: u64, nanos: u32) -> std::io::Result<()> {
+fn set_time(secs: u64, nanos: u32) -> std::io::Result<()> {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::SystemInformation::SetSystemTime;
     // FILETIME: 100ns ticks since 1601-01-01.
@@ -337,4 +364,26 @@ pub fn display_alive() -> Option<bool> {
     }
     std::env::var_os("DISPLAY")?;
     Some(x11rb::connect(None).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn a_clock_that_is_right_is_left_alone() {
+        let now = UNIX_EPOCH + Duration::new(1_800_000_000, 500_000_000);
+        // The message's way here; NTP's own error.
+        assert_eq!(clock_off(now, 1_800_000_000, 500_000_000), None);
+        assert_eq!(clock_off(now, 1_800_000_000, 460_000_000), None);
+        assert_eq!(clock_off(now, 1_800_000_000, 590_000_000), None);
+        // The host slept an hour; the guest's clock is ahead.
+        let behind = clock_off(now, 1_800_003_600, 500_000_000).unwrap();
+        assert!((behind - 3600.0).abs() < 1e-3, "{behind}");
+        let ahead = clock_off(now, 1_799_999_999, 0).unwrap();
+        assert!((ahead + 1.5).abs() < 1e-3, "{ahead}");
+        // No date at all is a long way off, not a panic.
+        assert!(clock_off(now, u64::MAX, 999_999_999).is_some());
+    }
 }

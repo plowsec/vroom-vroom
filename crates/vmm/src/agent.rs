@@ -171,6 +171,45 @@ pub struct AgentStatus {
 }
 
 const POLL: Duration = Duration::from_millis(250);
+
+/// The host's wall clock next to its uptime clock. The guest's counter
+/// follows the uptime clock, which stands still while the host sleeps:
+/// the guest's wall clock is then behind by as long as that lasted, and
+/// the guest can't tell (NTP finds out at its next poll, up to half an
+/// hour later; without a network, never).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HostClock {
+    wall: SystemTime,
+    up: Instant,
+}
+
+/// The wall clock this far from where the uptime clock puts it: the host
+/// slept, or its clock was set. Less is NTP at work on the host.
+const CLOCK_JUMP: f64 = 1.0;
+
+impl HostClock {
+    pub(crate) fn now() -> HostClock {
+        HostClock { wall: SystemTime::now(), up: Instant::now() }
+    }
+
+    /// Seconds the wall clock went ahead of the uptime clock since the
+    /// last look (negative: it was set back), when that is a jump.
+    pub(crate) fn jumped(&mut self) -> Option<f64> {
+        let now = HostClock::now();
+        let by = clock_jump(self.wall, now.wall, now.up.saturating_duration_since(self.up));
+        *self = now;
+        by
+    }
+}
+
+fn clock_jump(wall0: SystemTime, wall1: SystemTime, up: Duration) -> Option<f64> {
+    let wall = match wall1.duration_since(wall0) {
+        Ok(d) => d.as_secs_f64(),
+        Err(e) => -e.duration().as_secs_f64(),
+    };
+    let by = wall - up.as_secs_f64();
+    (by.abs() >= CLOCK_JUMP).then_some(by)
+}
 /// How long Windows gets to show something once its 3D display is back
 /// on, and how often we turn it off and on again when it doesn't.
 const REVIVE_WAIT: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(15) };
@@ -331,6 +370,7 @@ struct Service {
     /// Files on their way, and word from the threads sending ours.
     xfers: Vec<Xfer>,
     sent: (Sender<Sent>, Receiver<Sent>),
+    host_clock: HostClock,
 }
 
 /// A drag of files out of the guest (see `AgentCmd::DragOut`).
@@ -379,18 +419,31 @@ pub const WINDOWS_MAX_PIXELS: u64 = (16 << 20) / 4;
 pub fn spawn(stream: UnixStream, policy: ClipPolicy, clip: Option<Box<dyn ClipboardProvider>>, screen: Screen) -> std::io::Result<Agent> {
     let (tx, rx) = mpsc::channel();
     let status = Arc::new(Mutex::new(AgentStatus::default()));
+    let svc = service(stream, policy, clip, screen, rx, status.clone())?;
+    std::thread::Builder::new().name("agent".into()).spawn(move || svc.run())?;
+    Ok(Agent { tx, status, unavailable: None })
+}
+
+fn service(
+    stream: UnixStream,
+    policy: ClipPolicy,
+    clip: Option<Box<dyn ClipboardProvider>>,
+    screen: Screen,
+    rx: Receiver<AgentCmd>,
+    status: Arc<Mutex<AgentStatus>>,
+) -> std::io::Result<Service> {
     stream.set_read_timeout(Some(POLL))?;
     // Room for dragged files' data too; clipboard text is held to the
     // policy's size where it is taken.
     let max = (policy.max_bytes as usize).max(vroom_proto::DROP_CHUNK + 64).max(2 * vroom_proto::EXEC_OUT_MAX as usize + 64) + 64;
     let out = Arc::new(Mutex::new(stream.try_clone()?));
-    let svc = Service {
+    Ok(Service {
         stream,
         out,
         policy,
         clip,
         rx,
-        status: status.clone(),
+        status,
         dec: Decoder::new(max),
         focus: false,
         guest_clip: None,
@@ -412,9 +465,8 @@ pub fn spawn(stream: UnixStream, policy: ClipPolicy, clip: Option<Box<dyn Clipbo
         exec_ids: 0,
         xfers: Vec::new(),
         sent: mpsc::channel(),
-    };
-    std::thread::Builder::new().name("agent".into()).spawn(move || svc.run())?;
-    Ok(Agent { tx, status, unavailable: None })
+        host_clock: HostClock::now(),
+    })
 }
 
 impl Service {
@@ -466,6 +518,7 @@ impl Service {
                 g.tick();
             }
             self.revive_tick();
+            self.clock_tick();
             self.exec_tick();
             self.file_tick();
             self.send_mode();
@@ -684,6 +737,24 @@ impl Service {
         self.mode_sent = Some(n);
         for m in self.mode.clone() {
             self.send(&m);
+        }
+    }
+
+    /// The host slept or its clock was set (see `HostClock`): the guest's
+    /// clock follows.
+    fn clock_tick(&mut self) {
+        let Some(by) = self.host_clock.jumped() else { return };
+        let (connected, features) = {
+            let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            (s.connected, s.features)
+        };
+        let can = connected && features & features::TIME_SYNC != 0;
+        log::info!(
+            "host clock: {by:+.1} s against its uptime (it slept, or its clock was set): {}",
+            if can { "setting the guest's" } else { "no guest agent to set the guest's" }
+        );
+        if can {
+            self.sync_time();
         }
     }
 
@@ -1685,6 +1756,47 @@ mod tests {
             let (r, got) = forward(&bad);
             assert!(r.is_err(), "{bad:?}");
             assert!(got.len() < bad.len() || matches!(bad.last(), Some(Message::UpdateData { .. })), "{bad:?} {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_host_that_slept_is_a_clock_jump() {
+        let t = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let s = Duration::from_secs;
+        // The usual tick; NTP moving the host's clock a little.
+        assert_eq!(clock_jump(t, t + Duration::from_millis(250), Duration::from_millis(250)), None);
+        assert_eq!(clock_jump(t, t + Duration::from_millis(900), Duration::from_millis(250)), None);
+        // An hour asleep: the uptime clock stood still.
+        assert_eq!(clock_jump(t, t + s(3600), Duration::ZERO), Some(3600.0));
+        // The service's thread held up, awake: no jump.
+        assert_eq!(clock_jump(t, t + s(30), s(30)), None);
+        // The host's clock set back.
+        assert_eq!(clock_jump(t, t - s(120), s(1)), Some(-121.0));
+        assert_eq!(HostClock::now().jumped(), None);
+    }
+
+    #[test]
+    fn a_clock_jump_sets_the_guests_clock() {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let status = Arc::new(Mutex::new(AgentStatus::default()));
+        let (_tx, rx) = mpsc::channel();
+        let mut d = Decoder::new(1 << 20);
+        let mut svc = service(host, Default::default(), None, Screen::default(), rx, status.clone()).unwrap();
+        // An hour ago by the wall clock, just now by the uptime clock.
+        let asleep = |svc: &mut Service| svc.host_clock = HostClock { wall: SystemTime::now() - Duration::from_secs(3600), up: Instant::now() };
+        // Nobody in the guest to set it.
+        asleep(&mut svc);
+        svc.clock_tick();
+        assert_eq!(read_msgs(&mut guest, &mut d), []);
+        *status.lock().unwrap() = AgentStatus { connected: true, features: features::TIME_SYNC, ..Default::default() };
+        svc.clock_tick();
+        assert_eq!(read_msgs(&mut guest, &mut d), [], "no jump since the last look");
+        asleep(&mut svc);
+        svc.clock_tick();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        match read_msgs(&mut guest, &mut d)[..] {
+            [Message::TimeSync { unix_secs, .. }] => assert!(unix_secs.abs_diff(now) <= 2, "{unix_secs} against {now}"),
+            ref other => panic!("{other:?}"),
         }
     }
 }

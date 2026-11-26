@@ -505,11 +505,7 @@ fn handle(m: Message, role: Role, w: &mut dyn Write, clip: &mut dyn clip::Clip, 
             // Don't bounce it straight back.
             *last = Some(t);
         }
-        Message::TimeSync { unix_secs, nanos } => {
-            if let Err(e) = sys::set_time(unix_secs, nanos) {
-                log::warn!("time sync failed (need privileges?): {e}");
-            }
-        }
+        Message::TimeSync { unix_secs, nanos } => sys::sync_time(unix_secs, nanos),
         Message::Shutdown { reboot } => sys::shutdown(reboot),
         Message::UsbShare { tag, label, on } if system => shares::usb_share(&tag, &label, on),
         Message::SetResolution { width, height } => {

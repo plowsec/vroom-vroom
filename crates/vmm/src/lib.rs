@@ -169,6 +169,8 @@ pub struct Vmm {
     screens: Vec<Arc<display::FbSink>>,
     /// Captured right after build; reset = restore these.
     pristine_devices: Vec<Vec<u8>>,
+    /// The host's clocks when the VM was paused (see `agent::HostClock`).
+    paused_clock: Option<agent::HostClock>,
     /// None when the backend can't save its irqchip (KVM for now).
     pristine_irqchip: Option<IrqChipState>,
     boot: machine::BootImage,
@@ -491,6 +493,7 @@ impl Vmm {
             display: m.display,
             screens: m.screens,
             pristine_devices: Vec::new(),
+            paused_clock: None,
             pristine_irqchip: None,
             boot: m.boot,
             state: RunState::Paused,
@@ -995,6 +998,7 @@ impl Vmm {
             let halted = self.shared.halted_at.load(std::sync::atomic::Ordering::SeqCst);
             *still = Some(if halted != 0 { halted - 1 } else { self.vm.clock() });
         }
+        self.paused_clock = Some(agent::HostClock::now());
         self.state = RunState::Paused;
         Ok(())
     }
@@ -1002,6 +1006,11 @@ impl Vmm {
     pub fn resume(&mut self) -> Result<()> {
         if self.state != RunState::Paused {
             return Ok(());
+        }
+        // The host slept while the VM was paused: what the agent service
+        // sent when it woke is old by the time the guest reads it.
+        if self.paused_clock.take().is_some_and(|mut c| c.jumped().is_some()) {
+            self.agent.send(agent::AgentCmd::SyncTime);
         }
         #[cfg(feature = "research")]
         self.research_devices_ran();

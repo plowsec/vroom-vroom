@@ -76,9 +76,7 @@ impl Default for RealSystem {
 
 impl System for RealSystem {
     fn set_time(&mut self, secs: u64, nanos: u32) {
-        if let Err(e) = crate::sys::set_time(secs, nanos) {
-            log::warn!("time sync failed: {e}");
-        }
+        crate::sys::sync_time(secs, nanos);
     }
     fn shutdown(&mut self, reboot: bool) {
         crate::sys::shutdown(reboot);

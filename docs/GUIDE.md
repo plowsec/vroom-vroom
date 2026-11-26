@@ -133,6 +133,8 @@ Boots (NVMe) without virtio drivers: no network, basic display, clock off by you
 
 Agent: clipboard, resize with the window, UI scale, time sync, clean shutdown, drag and drop, Coherence, USB disks' files. Ready-made VMs have it. Built by `scripts/make-guest-tools.sh` (`app.sh` runs it). `vroom guest-tools info`: the app's version.
 
+Clock: the agent sets the guest's to the Mac's when it connects (boot, resume from a suspend) and when the Mac wakes from sleep (the guest's clock stands still meanwhile). A clock within 0.1 s is left alone. Guest side, `journalctl -u vroom-agent`: `clock: set to the host's, it was +3600.000 s off`; VM log: `host clock: +3600.0 s against its uptime`.
+
 VM window's box icon:
 
 | State | Click does |
