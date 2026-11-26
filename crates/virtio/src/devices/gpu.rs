@@ -96,7 +96,14 @@ const CAPSET_NEPTUNE: u32 = 7;
 const BLOB_FLAG_MAPPABLE: u32 = 1;
 
 const MAX_RESOURCE_BYTES: usize = 512 << 20;
-const MAX_RESOURCES: usize = 4096;
+/// Resources alive at once. Far above what a desktop holds: at 4096 a
+/// GNOME session with WebKitGTK apps got there in two hours, and every
+/// program that drew next (gnome-shell too) lost its context for good,
+/// a frozen desktop. Each costs a table entry here; what it holds is the
+/// GPU process's.
+const MAX_RESOURCES: usize = 1 << 20;
+/// From this many on, the log says who holds them, at each doubling.
+const RESOURCES_NOTED: usize = 8192;
 const MAX_BACKING_ENTRIES: u32 = 16384;
 const MAX_DIM: u32 = 16384;
 const MAX_SUBMIT: usize = 16 << 20;
@@ -534,6 +541,9 @@ impl Gpu {
             pending: Vec::new(),
             ctx_info: HashMap::new(),
             submit_refused: Default::default(),
+            noted_at: RESOURCES_NOTED,
+            full_said: false,
+            create_said: false,
             reading: None,
             surfaced: vec![false; self.sinks.len()],
             surface_at: vec![None; self.sinks.len()],
@@ -822,6 +832,12 @@ pub struct GpuHandler {
     /// virglrenderer marks such a context broken for good, so the guest
     /// draws nothing from then on: say so once, and only once.
     submit_refused: std::collections::HashSet<u32>,
+    /// The resource count the log next says something at (see
+    /// `RESOURCES_NOTED`), and whether it said they ran out.
+    noted_at: usize,
+    full_said: bool,
+    /// The log said the renderer refused to make a resource.
+    create_said: bool,
     /// A GL scanout on its way back from the GPU, and where it lands.
     reading: Option<Reading>,
     /// Scanouts whose last frame went into an IOSurface: the next one
@@ -1288,16 +1304,50 @@ impl GpuHandler {
             return ERR_INVALID_PARAMETER;
         }
         let bytes = w as usize * h as usize * 4;
-        if self.resource_count() >= MAX_RESOURCES || self.used_bytes + bytes > MAX_RESOURCE_BYTES {
+        if !self.room() || self.used_bytes + bytes > MAX_RESOURCE_BYTES {
             return ERR_OUT_OF_MEMORY;
         }
         self.used_bytes += bytes;
         self.resources.insert(id, Resource { format, width: w, height: h, pixels: vec![0u8; bytes], backing: vec![] });
+        self.count_noted();
         OK_NODATA
     }
 
     fn resource_count(&self) -> usize {
         self.resources.len() + self.res3d.len()
+    }
+
+    /// The contexts that hold the most resources, for the log.
+    fn holders(&self) -> String {
+        let mut v: Vec<(usize, String)> = self
+            .ctx_info
+            .values()
+            .map(|c| (c.attached.len(), String::from_utf8_lossy(&c.name).trim_end_matches('\0').to_string()))
+            .collect();
+        v.sort_by(|a, b| b.cmp(a));
+        v.iter().take(5).map(|(n, who)| format!("{who} {n}")).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Room for one more resource? Refusing one is the end of the program
+    /// that asked (its context breaks on the first use), so say it.
+    fn room(&mut self) -> bool {
+        let ok = self.resource_count() < MAX_RESOURCES;
+        if !ok && !std::mem::replace(&mut self.full_said, true) {
+            log::warn!(
+                "gpu: {MAX_RESOURCES} resources alive, the most kept: new ones are refused and the programs that asked stop drawing. Held by: {}",
+                self.holders()
+            );
+        }
+        ok
+    }
+
+    /// A resource was made: the log follows a count that keeps growing.
+    fn count_noted(&mut self) {
+        let n = self.resource_count();
+        if n >= self.noted_at {
+            self.noted_at = n.saturating_mul(2);
+            log::warn!("gpu: {n} resources alive in the guest ({})", self.holders());
+        }
     }
 
     fn create_3d(&mut self, r: &mut Reader, t: &ThreeD) -> (u32, Vec<u8>) {
@@ -1327,16 +1377,26 @@ impl GpuHandler {
     }
 
     fn create_tex(&mut self, id: u32, a: &Create3d, t: &ThreeD) -> u32 {
-        if !self.id_free(id) || self.resource_count() >= MAX_RESOURCES {
-            log::debug!("gpu3d: create res {} refused: id taken or too many resources", id);
+        if !self.id_free(id) {
+            log::debug!("gpu3d: create res {} refused: id taken", id);
             return ERR_INVALID_PARAMETER;
         }
+        if !self.room() {
+            return ERR_OUT_OF_MEMORY;
+        }
         if !t.r().create_3d(id, a) {
-            log::debug!("gpu3d: create res {} refused by the renderer", id);
+            // Its context breaks on the first use: not a quiet thing.
+            if !std::mem::replace(&mut self.create_said, true) {
+                log::warn!(
+                    "gpu3d: the renderer refused to make resource {id} ({}x{}, target {}, format {}); more of these are not logged",
+                    a.width, a.height, a.target, a.format
+                );
+            }
             return ERR_UNSPEC;
         }
         log::debug!("gpu3d: res {} created in the renderer, {}x{} target {} fmt {}", id, a.width, a.height, a.target, a.format);
         self.res3d.insert(id, Res3d { tex: Some((a.format, a.width, a.height)), create: Some(*a), ..Default::default() });
+        self.count_noted();
         OK_NODATA
     }
 
@@ -1375,7 +1435,7 @@ impl GpuHandler {
         else {
             return bad;
         };
-        if !self.id_free(id) || self.resource_count() >= MAX_RESOURCES || size == 0 {
+        if !self.id_free(id) || size == 0 || !self.room() {
             return bad;
         }
         let needs_ctx = matches!(blob_mem, BLOB_MEM_HOST3D | BLOB_MEM_HOST3D_GUEST);
@@ -1406,6 +1466,7 @@ impl GpuHandler {
         }
         let guest = if blob.mem == BLOB_MEM_GUEST { entries } else { Vec::new() };
         self.res3d.insert(blob.resource, Res3d { guest, blob: true, made: Some(blob), ..Default::default() });
+        self.count_noted();
         OK_NODATA
     }
 
@@ -2810,6 +2871,30 @@ mod tests {
         let mut h = gpu.handler();
         assert_eq!(run(&mut h, RESOURCE_CREATE_2D, 0, &[5, 2, 64, 32]), OK_NODATA);
         assert!(h.resources.contains_key(&5));
+    }
+
+    /// More resources than a desktop holds after hours (4096 used to be
+    /// the most: the 4097th was refused, and the context that used it was
+    /// dead for good, gnome-shell's too).
+    #[test]
+    fn a_long_session_s_resources_are_all_made() {
+        let log = Arc::new(Mutex::new(vec![]));
+        let (gpu, _ctl) = Gpu::new(64, 64, Arc::new(Rec::default()));
+        let gpu = gpu.with_3d(ThreeD::new(Box::new(FakeGl(log.clone())), Arc::new(NoMap), 0));
+        let mut h = gpu.handler();
+        let mut name = [0u32; 18];
+        (name[0], name[1], name[2]) = (3, CAPSET_VIRGL2, u32::from_le_bytes(*b"app\0"));
+        assert_eq!(run(&mut h, CTX_CREATE, 1, &name), OK_NODATA);
+        for id in 1..=20_000u32 {
+            assert_eq!(run(&mut h, RESOURCE_CREATE_3D, 0, &[id, 2, 2, 2, 8, 4, 1, 1, 0, 0, 0, 0]), OK_NODATA, "resource {id}");
+            assert_eq!(run(&mut h, CTX_ATTACH_RESOURCE, 1, &[id, 0]), OK_NODATA, "resource {id}");
+        }
+        assert_eq!(h.resource_count(), 20_000);
+        // The log said who holds them as they grew, and where it looks next.
+        assert_eq!(h.noted_at, 2 * 16384);
+        assert_eq!(h.holders(), "app 20000");
+        assert_eq!(run(&mut h, RESOURCE_UNREF, 0, &[7, 0]), OK_NODATA);
+        assert_eq!(h.holders(), "app 19999");
     }
 
     #[test]
