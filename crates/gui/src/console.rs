@@ -43,6 +43,10 @@ pub use netmenu::{live_of as net_live_of, mode_text as net_mode_text, set_mode a
 
 const CLIP_POLL: Duration = Duration::from_millis(500);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(300);
+/// A monitor after the first that shows nothing this long, next to a
+/// first one that does, was turned off in the guest (a mode change is
+/// dark for a moment only).
+const GUEST_OFF: Duration = Duration::from_secs(5);
 const THUMB_EVERY: Duration = Duration::from_secs(2);
 const THUMB_SAVE_EVERY: Duration = Duration::from_secs(60);
 /// Scroll distance (logical px) per wheel click sent to the guest.
@@ -353,6 +357,20 @@ struct Extra {
     pointer: Option<Pointer>,
     /// Closed by the user: the monitor is off until "Show all displays".
     closed: bool,
+    /// The guest showed something on it since we last turned it on.
+    lit: bool,
+    /// Since when it shows nothing.
+    dark_since: Option<Instant>,
+}
+
+/// Did the guest turn this monitor off itself (its display settings)? It
+/// showed something, and has been dark for a while next to a first
+/// monitor that shows a desktop with its agent up (not a guest that
+/// blanked its screens, restarts or shuts down). Then it is off for us
+/// too, like a closed window: left plugged in, the guest's answer to the
+/// next resize (full screen is one) turns it on again.
+fn guest_turned_off(lit: bool, dark_for: Option<Duration>, desktop: bool) -> bool {
+    lit && desktop && dark_for.is_some_and(|d| d >= GUEST_OFF)
 }
 
 /// Files dragged from the guest out of the window (see dragout.rs).
@@ -1744,6 +1762,7 @@ impl Console {
             let (width, height, scale) = guest_size(sz.width, sz.height, sf, self.hidpi);
             self.io.borrow_mut().send(ToVmm::HeadResize { head: i as u32 + 1, width, height, scale });
         }
+        self.extras_guest_off(now);
         for e in self.extra.iter().flatten() {
             e.win.set_paused(self.state == VmState::Paused);
         }
@@ -2331,8 +2350,11 @@ impl Console {
             e.win.set_mode_w(0);
             e.win.set_mode_h(0);
             e.win.set_frame(slint::Image::default());
+            e.dark_since.get_or_insert_with(Instant::now);
             return;
         }
+        e.lit = true;
+        e.dark_since = None;
         let win = e.win.clone_strong();
         if let Some(img) = paint(fb, head, mode, full || e.mode != mode, damage, &mut e.img, &|| win.set_frame(slint::Image::default())) {
             e.win.set_frame(img);
@@ -2354,7 +2376,17 @@ impl Console {
         let bar = self.win.get_bar_height();
         win.window().set_size(slint::LogicalSize::new(sz.width as f32 / sf, (sz.height as f32 / sf - bar).max(200.0)));
         win.show()?;
-        let mut e = Extra { win, img: None, mode: (0, 0), pending_resize: Some(Instant::now() + RESIZE_DEBOUNCE), over: false, pointer: None, closed: false };
+        let mut e = Extra {
+            win,
+            img: None,
+            mode: (0, 0),
+            pending_resize: Some(Instant::now() + RESIZE_DEBOUNCE),
+            over: false,
+            pointer: None,
+            closed: false,
+            lit: false,
+            dark_since: None,
+        };
         if self.win.window().is_fullscreen() {
             self.fullscreen_on_other_screen(&mut e, head);
         }
@@ -2383,6 +2415,7 @@ impl Console {
         for &h in heads {
             if let Some(e) = self.extra.get_mut(h.wrapping_sub(1)).and_then(Option::as_mut) {
                 e.closed = false;
+                (e.lit, e.dark_since) = (false, None);
                 let _ = e.win.show();
                 e.pending_resize = Some(Instant::now());
             }
@@ -2391,12 +2424,39 @@ impl Console {
 
     /// Its window closed: the guest loses that monitor.
     fn close_extra(&mut self, head: usize) {
+        self.extra_off(head, &format!("Display {} is off. \"Show all displays\" on the bar brings it back.", head + 1));
+    }
+
+    fn extra_off(&mut self, head: usize, toast: &str) {
         let Some(e) = self.extra.get_mut(head.wrapping_sub(1)).and_then(Option::as_mut) else { return };
         e.closed = true;
         e.pending_resize = None;
+        if e.win.window().is_fullscreen() {
+            e.win.window().set_fullscreen(false);
+        }
         let _ = e.win.hide();
         self.io.borrow_mut().send(ToVmm::HeadResize { head: head as u32, width: 0, height: 0, scale: 0 });
-        self.toast(&format!("Display {} is off. \"Show all displays\" on the bar brings it back.", head + 1));
+        self.toast(toast);
+    }
+
+    /// Monitors the guest turned off itself (see `guest_turned_off`):
+    /// their windows go, as if closed.
+    fn extras_guest_off(&mut self, now: Instant) {
+        let desktop = self.state == VmState::Running && self.mode != (0, 0) && self.features != 0;
+        let mut off = Vec::new();
+        for (i, e) in self.extra.iter_mut().enumerate() {
+            let Some(e) = e.as_mut().filter(|e| !e.closed) else { continue };
+            if !desktop {
+                // Dark with the rest: not the guest's display settings.
+                (e.lit, e.dark_since) = (false, None);
+            } else if guest_turned_off(e.lit, e.dark_since.map(|t| now.duration_since(t)), desktop) {
+                off.push(i + 1);
+            }
+        }
+        for head in off {
+            log::info!("{}: display {} was turned off in the guest", self.name, head + 1);
+            self.extra_off(head, &format!("Display {} was turned off in the guest. \"Show all displays\" on the bar brings it back.", head + 1));
+        }
     }
 
     /// "Show all displays": closed monitor windows come back (the guest
@@ -2407,6 +2467,7 @@ impl Console {
             match e {
                 Some(e) => {
                     if std::mem::replace(&mut e.closed, false) {
+                        (e.lit, e.dark_since) = (false, None);
                         let _ = e.win.show();
                         e.pending_resize = Some(Instant::now());
                     }
@@ -2428,7 +2489,8 @@ impl Console {
     fn extras_fullscreen(&mut self, fs: bool) {
         for i in 0..self.extra.len() {
             let Some(mut e) = self.extra[i].take() else { continue };
-            if fs && !e.closed {
+            // A monitor that shows nothing takes no screen of the Mac's.
+            if fs && !e.closed && e.mode != (0, 0) {
                 self.fullscreen_on_other_screen(&mut e, i + 1);
             } else if !fs && e.win.window().is_fullscreen() {
                 e.win.window().set_fullscreen(false);
@@ -2731,6 +2793,16 @@ mod tests {
             assert!(at(x as f32, 31.0), "gone at x={x}, over the bar");
         }
         assert!(!at(640.0, 400.0), "stays out after the mouse left");
+    }
+
+    #[test]
+    fn a_monitor_turned_off_in_the_guest() {
+        let s = Duration::from_secs;
+        assert!(guest_turned_off(true, Some(GUEST_OFF), true));
+        assert!(!guest_turned_off(true, Some(s(1)), true), "a mode change is dark for a moment");
+        assert!(!guest_turned_off(true, None, true), "it shows something");
+        assert!(!guest_turned_off(false, Some(s(60)), true), "never shown since we turned it on: the guest is still getting there");
+        assert!(!guest_turned_off(true, Some(s(60)), false), "the first monitor is dark too, or no agent: blanked, restarting");
     }
 
     #[test]

@@ -279,9 +279,10 @@ pub mod mutter {
         pub modes: Vec<(String, u32, u32)>,
     }
 
-    /// GetCurrentState (busctl --json=short): serial, monitors, and the
-    /// first logical monitor's scale.
-    pub fn parse(json: &str) -> Option<(u64, Vec<Mon>, f64)> {
+    /// GetCurrentState (busctl --json=short): serial, monitors, the
+    /// first logical monitor's scale, and whether positions are in
+    /// physical pixels (see [`physical`]).
+    pub fn parse(json: &str) -> Option<(u64, Vec<Mon>, f64, bool)> {
         let v: Value = serde_json::from_str(json).ok()?;
         let d = v.get("data")?.as_array()?;
         let serial = d.first()?.as_u64()?;
@@ -295,18 +296,51 @@ pub mod mutter {
             mons.push(Mon { connector, modes });
         }
         let scale = d.get(2)?.as_array()?.first().and_then(|l| l.get(2)?.as_f64()).unwrap_or(1.0);
-        Some((serial, mons, scale))
+        Some((serial, mons, scale, physical(d.get(3))))
+    }
+
+    /// GetCurrentState's properties: does Mutter place monitors in physical
+    /// pixels (`layout-mode` 2: GNOME up to 46 unless fractional scaling
+    /// is on) or in logical ones (1: the mode divided by the scale)? A
+    /// place in the wrong unit leaves a gap or an overlap at 2x, and
+    /// Mutter refuses the whole config ("Logical monitors not adjacent").
+    pub fn physical(props: Option<&Value>) -> bool {
+        props.and_then(|p| p.get("layout-mode")?.get("data")?.as_u64()) == Some(2)
+    }
+
+    /// Mutter refuses a config made from a state it has changed since
+    /// ("Access denied"): the scale, the layout and the firmware's monitor
+    /// going each change it, and its own answer to a resize does. Look
+    /// again and retry.
+    pub fn stale(err: &str) -> bool {
+        err.contains("Access denied")
+    }
+
+    /// `f` (read the state, apply a config made from it) until Mutter
+    /// takes it, a few times.
+    pub fn fresh<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        let mut tries = 0;
+        loop {
+            match f() {
+                Err(e) if tries < 4 && stale(&e.to_string()) => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(150 * tries));
+                }
+                r => return r,
+            }
+        }
     }
 
     /// ApplyMonitorsConfig arguments (busctl syntax). Positions are in
-    /// logical pixels: divided by the scale.
-    pub fn config(serial: u64, mons: &[Mon], scale: f64, monitors: &[Option<Monitor>]) -> Option<Vec<String>> {
+    /// logical pixels (divided by the scale) unless Mutter's are
+    /// `physical`.
+    pub fn config(serial: u64, mons: &[Mon], scale: f64, physical: bool, monitors: &[Option<Monitor>]) -> Option<Vec<String>> {
         let mut logical = Vec::new();
         for m in mons {
             let Some(head) = super::virtual_index(&m.connector) else { continue };
             let Some(want) = monitors.get(head).copied().flatten() else { continue };
             let mode = m.modes.iter().find(|x| (x.1, x.2) == (want.width, want.height)).or(m.modes.first())?;
-            let k = if scale > 0.0 { scale } else { 1.0 };
+            let k = if scale > 0.0 && !physical { scale } else { 1.0 };
             logical.push(vec![
                 ((want.x as f64) / k).round().to_string(),
                 ((want.y as f64) / k).round().to_string(),
@@ -340,11 +374,14 @@ pub mod mutter {
             }
             Ok(String::from_utf8_lossy(&o.stdout).into_owned())
         };
-        let (serial, mons, scale) = parse(&busctl(&["GetCurrentState"])?).ok_or_else(|| io::Error::other("unexpected DisplayConfig state"))?;
-        let args = config(serial, &mons, scale, monitors).ok_or_else(|| io::Error::other("no Virtual-N monitors"))?;
-        let mut call = vec!["ApplyMonitorsConfig"];
-        call.extend(args.iter().map(String::as_str));
-        busctl(&call).map(|_| ())
+        fresh(|| {
+            let (serial, mons, scale, physical) =
+                parse(&busctl(&["GetCurrentState"])?).ok_or_else(|| io::Error::other("unexpected DisplayConfig state"))?;
+            let args = config(serial, &mons, scale, physical, monitors).ok_or_else(|| io::Error::other("no Virtual-N monitors"))?;
+            let mut call = vec!["ApplyMonitorsConfig"];
+            call.extend(args.iter().map(String::as_str));
+            busctl(&call).map(|_| ())
+        })
     }
 }
 
@@ -400,10 +437,19 @@ Virtual-3 disconnected (normal left inverted right x axis y axis)
             [[["Virtual-1","u","u","u"],[["1280x800@60",1280,800,60.0,1.0,[1.0,2.0],{}]],{}],
              [["Virtual-2","u","u","u"],[["1024x768@60",1024,768,60.0,1.0,[1.0],{}],["800x600@60",800,600,60.0,1.0,[1.0],{}]],{}]],
             [[0,0,2.0,0,true,[["Virtual-1","u","u","u"]],{}]],{}]}"#;
-        let (serial, mons, scale) = mutter::parse(j).unwrap();
-        assert_eq!((serial, mons.len(), scale), (7, 2, 2.0));
-        let a = mutter::config(serial, &mons, scale, &[mon(0, 1280, 800), mon(1280, 800, 600)]).unwrap();
+        let (serial, mons, scale, physical) = mutter::parse(j).unwrap();
+        assert_eq!((serial, mons.len(), scale, physical), (7, 2, 2.0, false));
+        let a = mutter::config(serial, &mons, scale, false, &[mon(0, 1280, 800), mon(1280, 800, 600)]).unwrap();
         assert_eq!(a[1..].join(" "), "7 1 2 0 0 2 0 true 1 Virtual-1 1280x800@60 0 640 0 2 0 false 1 Virtual-2 800x600@60 0 0");
-        assert_eq!(mutter::config(serial, &mons, scale, &[None, None]), None);
+        assert_eq!(mutter::config(serial, &mons, scale, false, &[None, None]), None);
+        // GNOME 46 at 2x places monitors in physical pixels: the second
+        // one starts where the first one's mode ends, not at half of it
+        // (which Mutter refused: "Logical monitors not adjacent").
+        let j = j.replace("],{}]}", r#"],{"layout-mode":{"type":"u","data":2}}]}"#);
+        let (serial, mons, scale, physical) = mutter::parse(&j).unwrap();
+        assert!(physical);
+        let a = mutter::config(serial, &mons, scale, physical, &[mon(0, 1280, 800), mon(1280, 800, 600)]).unwrap();
+        assert_eq!(a[1..].join(" "), "7 1 2 0 0 2 0 true 1 Virtual-1 1280x800@60 0 1280 0 2 0 false 1 Virtual-2 800x600@60 0 0");
+        assert!(mutter::stale("Call failed: Access denied") && !mutter::stale("Call failed: Logical monitors not adjacent"));
     }
 }

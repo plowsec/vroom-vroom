@@ -265,6 +265,8 @@ mod mutter {
     pub struct State {
         pub serial: u64,
         pub logical: Vec<Logical>,
+        /// Monitors are placed in physical pixels, not logical ones.
+        pub physical: bool,
     }
 
     fn busctl(args: &[&str]) -> io::Result<String> {
@@ -309,7 +311,7 @@ mod mutter {
                 monitors: current.iter().filter(|c| names.contains(&c.connector.as_str())).cloned().collect(),
             });
         }
-        Some(State { serial, logical })
+        Some(State { serial, logical, physical: crate::layout::mutter::physical(d.get(3)) })
     }
 
     /// The ApplyMonitorsConfig arguments (busctl syntax) for `s` with every
@@ -358,8 +360,9 @@ mod mutter {
             for m in mons {
                 a.extend([m.connector.clone(), m.mode.clone(), "0".into()]);
             }
-            // Logical pixels: the mode divided by the scale.
-            let k = if l.scale > 0.0 { l.scale } else { 1.0 };
+            // Logical pixels (the mode divided by the scale) unless
+            // Mutter places monitors in physical ones.
+            let k = if l.scale > 0.0 && !s.physical { l.scale } else { 1.0 };
             x += (mons.first().map_or(0, |m| m.size.0) as f64 / k).round() as i64;
         }
         a.push("0".into());
@@ -370,15 +373,17 @@ mod mutter {
     /// changed anything; an error while none of ours is there yet (the
     /// compositor may still be coming up).
     pub fn only_ours() -> io::Result<bool> {
-        let s = state()?;
-        if !s.logical.iter().flat_map(|l| &l.monitors).any(|m| crate::layout::virtual_index(&m.connector).is_some()) {
-            return Err(io::Error::other("no Virtual-N monitor on the desktop"));
-        }
-        let Some(args) = only_config(&s) else { return Ok(false) };
-        let mut call = vec!["ApplyMonitorsConfig"];
-        call.extend(args.iter().map(String::as_str));
-        busctl(&call)?;
-        Ok(true)
+        crate::layout::mutter::fresh(|| {
+            let s = state()?;
+            if !s.logical.iter().flat_map(|l| &l.monitors).any(|m| crate::layout::virtual_index(&m.connector).is_some()) {
+                return Err(io::Error::other("no Virtual-N monitor on the desktop"));
+            }
+            let Some(args) = only_config(&s) else { return Ok(false) };
+            let mut call = vec!["ApplyMonitorsConfig"];
+            call.extend(args.iter().map(String::as_str));
+            busctl(&call)?;
+            Ok(true)
+        })
     }
 
     /// `busctl monitor` prints a line per MonitorsChanged signal.
@@ -423,13 +428,15 @@ mod mutter {
             Ok((l.scale * 100.0).round() as u32)
         }
         fn set(&mut self, v: u32) -> io::Result<()> {
-            let s = state()?;
-            let Some(args) = config(&s, v as f64 / 100.0) else { return Ok(()) };
-            let mut call = vec!["ApplyMonitorsConfig"];
-            call.extend(args.iter().map(String::as_str));
-            busctl(&call)?;
-            log::info!("scale: monitors at {}x", args[6]);
-            Ok(())
+            crate::layout::mutter::fresh(|| {
+                let s = state()?;
+                let Some(args) = config(&s, v as f64 / 100.0) else { return Ok(()) };
+                let mut call = vec!["ApplyMonitorsConfig"];
+                call.extend(args.iter().map(String::as_str));
+                busctl(&call)?;
+                log::info!("scale: monitors at {}x", args[6]);
+                Ok(())
+            })
         }
         fn for_percent(&self, percent: u32) -> u32 {
             percent
@@ -675,6 +682,27 @@ mod tests {
         // None of ours (no GPU at all): the caller leaves the screen be.
         let none = one.replace("Virtual-1", "Unknown-1");
         assert_eq!(only_config(&parse(&none).unwrap()), None);
+        // Two of ours at 2x next to the firmware's: side by side in the
+        // unit Mutter places monitors in.
+        let two = |props: &str| {
+            format!(
+                r#"{{"type":"x","data":[9,
+            [[["Virtual-1","u","u","u"],[["2560x1600@60",2560,1600,60.0,2.0,[1.0,2.0],{{"is-current":{{"type":"b","data":true}}}}]],{{}}],
+             [["Virtual-2","u","u","u"],[["2560x1600@60",2560,1600,60.0,2.0,[1.0,2.0],{{"is-current":{{"type":"b","data":true}}}}]],{{}}],
+             [["None-1","u","u","u"],[["800x600@60",800,600,60.0,1.0,[1.0],{{"is-current":{{"type":"b","data":true}}}}]],{{}}]],
+            [[0,0,2.0,0,true,[["Virtual-1","u","u","u"]],{{}}],
+             [2560,0,2.0,0,false,[["Virtual-2","u","u","u"]],{{}}],
+             [5120,0,1.0,0,false,[["None-1","u","u","u"]],{{}}]],
+            {props}]}}"#
+            )
+        };
+        let s = parse(&two(r#"{"layout-mode":{"type":"u","data":2}}"#)).unwrap();
+        assert!(s.physical);
+        let a = only_config(&s).unwrap();
+        assert_eq!(a[1..].join(" "), "9 1 2 0 0 2 0 true 1 Virtual-1 2560x1600@60 0 2560 0 2 0 false 1 Virtual-2 2560x1600@60 0 0");
+        let s = parse(&two(r#"{"layout-mode":{"type":"u","data":1}}"#)).unwrap();
+        let a = only_config(&s).unwrap();
+        assert_eq!(a[1..].join(" "), "9 1 2 0 0 2 0 true 1 Virtual-1 2560x1600@60 0 1280 0 2 0 false 1 Virtual-2 2560x1600@60 0 0");
     }
 
     #[test]

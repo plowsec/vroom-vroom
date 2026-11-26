@@ -168,6 +168,22 @@ struct Head {
     on: bool,
 }
 
+/// The monitors after the first once a snapshot is back, from what each
+/// scanout showed. One the guest showed keeps its mode. One that was dark
+/// while the first showed was off (its window closed, or turned off in
+/// the guest): it stays unplugged, or the guest's next look at its
+/// monitors (any resize) turns it on again.
+fn restored_heads(more: &mut [Head], modes: &[(u32, u32)]) {
+    let first = modes.first().is_some_and(|m| m.0 != 0);
+    for (m, &(w, h)) in more.iter_mut().zip(modes.iter().skip(1)) {
+        if w != 0 {
+            (m.width, m.height) = (w, h);
+        } else if first {
+            m.on = false;
+        }
+    }
+}
+
 /// Display size the host wants; read by GET_DISPLAY_INFO. Scanout 0's
 /// size is `width` x `height`; the others are in `more`.
 struct Shared {
@@ -2707,11 +2723,7 @@ impl VirtioDevice for Gpu {
         // a picture restored, keep its mode: a viewer that wants another
         // size asks, which raises the event the normal way.
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        for (m, &(w, h)) in s.more.iter_mut().zip(modes.iter().skip(1)) {
-            if w != 0 {
-                (m.width, m.height) = (w, h);
-            }
-        }
+        restored_heads(&mut s.more, &modes);
         match shown {
             Some((w, h)) => (s.width, s.height) = (w, h),
             None => {
@@ -2871,6 +2883,24 @@ mod tests {
         let mut h = gpu.handler();
         assert_eq!(run(&mut h, RESOURCE_CREATE_2D, 0, &[5, 2, 64, 32]), OK_NODATA);
         assert!(h.resources.contains_key(&5));
+    }
+
+    #[test]
+    fn a_monitor_that_was_off_stays_off_after_a_restore() {
+        let on = Head { width: 1280, height: 800, on: true };
+        // Both showed: both keep their modes.
+        let mut more = [on];
+        restored_heads(&mut more, &[(1920, 1080), (1024, 768)]);
+        assert_eq!(more, [Head { width: 1024, height: 768, on: true }]);
+        // The second was dark next to a desktop: unplugged.
+        let mut more = [on, on];
+        restored_heads(&mut more, &[(1920, 1080), (0, 0), (800, 600)]);
+        assert_eq!(more, [Head { on: false, ..on }, Head { width: 800, height: 600, on: true }]);
+        // Nothing showed at all (a blanked screen, a guest still booting):
+        // as it was.
+        let mut more = [on];
+        restored_heads(&mut more, &[(0, 0), (0, 0)]);
+        assert_eq!(more, [on]);
     }
 
     /// More resources than a desktop holds after hours (4096 used to be
