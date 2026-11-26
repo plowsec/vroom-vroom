@@ -2,6 +2,7 @@
 //! quit. `VROOM_SHOT_DO="act;act"` runs UI actions first ("newvm",
 //! "palette", "search:net", "select:1", "set:cpus=2", "wait:30" seconds,
 //! "until:/path" until that file is there,
+//! "follow:/path" the actions appended to that file, a line each, until "quit",
 //! "clone;name:web-2;rename.ok" a clone under that name ("rename;…" a new name),
 //! "console:suspend" to a VM window, "wheel:1200,600,-800" the mouse
 //! wheel at a point, "monshot:2:out.png" a picture of a
@@ -27,6 +28,8 @@ use crate::msg::{self, Msg};
 
 thread_local! {
     pub static TARGET: std::cell::RefCell<Option<crate::AppWindow>> = const { std::cell::RefCell::new(None) };
+    /// Lines of a "follow:" file already run.
+    static FOLLOWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub fn schedule(out: PathBuf) {
@@ -84,6 +87,22 @@ fn run(acts: Vec<String>, i: usize, out: PathBuf, delay: f64) {
                     ui.set_rename_name(name.into());
                 }
             });
+        } else if let Some(p) = a.strip_prefix("follow:") {
+            // Actions as something outside appends them to this file, one
+            // a line, for as long as we run ("quit" ends it).
+            let lines: Vec<String> = std::fs::read_to_string(p).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+            let seen = FOLLOWED.with(|f| f.replace(lines.len().max(f.get())));
+            if let Some(new) = lines.get(seen..).filter(|n| !n.is_empty()) {
+                if new[0] == "quit" {
+                    continue;
+                }
+                let mut acts = acts.clone();
+                acts.splice(n..n, [new[0].clone()]);
+                FOLLOWED.with(|f| f.set(seen + 1));
+                return run(acts, n, out, delay);
+            }
+            slint::Timer::single_shot(Duration::from_millis(300), move || run(acts, n, out, delay));
+            return;
         } else if let Some(p) = a.strip_prefix("until:") {
             // Something outside sets the pace: on when this file is there.
             if !std::path::Path::new(p).exists() {

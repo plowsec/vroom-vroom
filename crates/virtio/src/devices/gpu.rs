@@ -104,7 +104,7 @@ const MAX_RESOURCE_BYTES: usize = 512 << 20;
 const MAX_RESOURCES: usize = 1 << 20;
 /// From this many on, the log says who holds them, at each doubling.
 const RESOURCES_NOTED: usize = 8192;
-/// With debug logging, the count is in the log this often.
+/// With info logging, the count is in the log this often.
 const COUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
 const MAX_BACKING_ENTRIES: u32 = 16384;
 const MAX_DIM: u32 = 16384;
@@ -1340,13 +1340,18 @@ impl GpuHandler {
 
     /// The contexts that hold the most resources, for the log.
     fn holders(&self) -> String {
+        self.held_by(5)
+    }
+
+    /// The `most` contexts that hold the most resources, with their ids.
+    fn held_by(&self, most: usize) -> String {
         let mut v: Vec<(usize, String)> = self
             .ctx_info
             .values()
             .map(|c| (c.attached.len(), String::from_utf8_lossy(&c.name).trim_end_matches('\0').to_string()))
             .collect();
         v.sort_by(|a, b| b.cmp(a));
-        v.iter().take(5).map(|(n, who)| format!("{who} {n}")).collect::<Vec<_>>().join(", ")
+        v.iter().take(most).filter(|(n, _)| *n > 0 || most <= 5).map(|(n, who)| format!("{who} {n}")).collect::<Vec<_>>().join(", ")
     }
 
     /// Room for one more resource? Refusing one is the end of the program
@@ -1368,10 +1373,10 @@ impl GpuHandler {
         if n >= self.noted_at {
             self.noted_at = n.saturating_mul(2);
             log::warn!("gpu: {n} resources alive in the guest ({})", self.holders());
-        } else if log::log_enabled!(log::Level::Debug) && self.count_said.is_none_or(|t| t.elapsed() >= COUNT_EVERY) {
-            // Who grows, while it is still small: RUST_LOG=vroom_virtio=debug.
+        } else if log::log_enabled!(log::Level::Info) && self.count_said.is_none_or(|t| t.elapsed() >= COUNT_EVERY) {
+            // Who grows, while it is still small: RUST_LOG=warn,vroom_virtio::devices::gpu=info.
             self.count_said = Some(std::time::Instant::now());
-            log::debug!("gpu: {n} resources alive in the guest ({})", self.holders());
+            log::info!("gpu: {n} resources alive in the guest ({})", self.held_by(usize::MAX));
         }
     }
 
