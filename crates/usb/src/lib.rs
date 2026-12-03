@@ -44,6 +44,9 @@ pub struct Selector {
     pub vendor: u16,
     pub product: u16,
     pub serial: Option<String>,
+    /// Take what re-enumerates on the device's port under another id
+    /// right after it left (a mode switch the guest did).
+    pub follow: bool,
 }
 
 /// The helper: serve the VMM on `sock` (its stdin) for the device `sel`.

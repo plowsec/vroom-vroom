@@ -302,6 +302,7 @@ Off unless `[[usb]]` is listed or a device is connected from the VM window.
 Helper treats the VMM as hostile:
 
 - Opens only the device on its command line (vendor, product, serial if given), chosen by VMM config before the sandbox. Protocol can't name another device, list devices, or change the address.
+- Exception: the device re-enumerates under another id on the same port within 15 s (mode switch, firmware load, DFU): the helper takes that. Only a non-hub device no host driver holds and not captured for root; never captured.
 - Requests checked: ≤1 MiB per transfer, ≤64 in flight; endpoints only of the guest-selected configuration and alternate settings, with the descriptor-given type. Isochronous: ≤128 packets, none larger than the endpoint's per-interval max.
 - Configuration, interface, halt changes via libusb's own calls; SET_ADDRESS refused; hubs never opened.
 - Malformed message ends the connection.
@@ -372,6 +373,7 @@ Who can ask:
 - Socket `/var/run/vroom/netd.sock`: root-owned, 0660, group `group` (`staff`: the Mac's users).
 - Caller identity from the kernel (`getpeereid`; Linux `SO_PEERCRED`), not from the request.
 - USB: members of `[usb] group` only (default `admin`: users who could sudo the same), off unless `[usb] enabled`.
+- USB driver CD: before the helper starts, netd ejects optical, read-only, external disks of the requested device (the raw node must be the device number IOKit gave for it). No other disk operation.
 
 Requests:
 

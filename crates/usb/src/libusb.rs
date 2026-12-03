@@ -650,12 +650,25 @@ impl Drop for UsbDevice {
     }
 }
 
+/// How long after the device leaves we take whatever comes back on its
+/// port: a mode switch (a Wi-Fi dongle's driver CD ejected), a firmware
+/// load or DFU re-enumerates it under another id in a few seconds.
+const FOLLOW_FOR: Duration = Duration::from_secs(15);
+
 #[derive(Debug)]
 /// Finds the device in libusb's list (by vendor and product, and by its
-/// place on the bus when a serial number picks one of several).
+/// place on the bus when a serial number picks one of several). Once we
+/// had it, also what re-enumerates on its port right after it left
+/// (`FOLLOW_FOR`), whatever its id.
 pub struct LibusbOpener {
     sel: Selector,
     at: Option<(u8, Vec<u8>)>,
+    /// The id of the device we have open, or had last.
+    cur: (u16, u16),
+    /// We have the device open (`open` gave one out since it left).
+    had: bool,
+    /// Where and when the device we had left.
+    left: Option<((u8, Vec<u8>), Instant)>,
     /// The device turned out unusable (see `UsbDevice::refused`).
     refused: Arc<AtomicBool>,
     /// Said why we can't open it (once).
@@ -666,7 +679,17 @@ impl LibusbOpener {
     /// Loads libusb: fails if it isn't installed.
     pub fn new(sel: Selector) -> Result<LibusbOpener, String> {
         usb()?;
-        Ok(LibusbOpener { sel, at: None, refused: Arc::new(AtomicBool::new(false)), told: false })
+        let cur = (sel.vendor, sel.product);
+        Ok(LibusbOpener { sel, at: None, cur, had: false, left: None, refused: Arc::new(AtomicBool::new(false)), told: false })
+    }
+
+    /// The port the device left, while we still follow it there.
+    fn following(&mut self, now: Instant) -> Option<&(u8, Vec<u8>)> {
+        if self.left.as_ref().is_some_and(|(_, t)| now.duration_since(*t) > FOLLOW_FOR) {
+            log::info!("usb: {:04x}:{:04x} didn't come back on its port", self.cur.0, self.cur.1);
+            self.left = None;
+        }
+        self.left.as_ref().map(|(at, _)| at)
     }
 
     /// The host lists the device, but we couldn't open it: say why, once.
@@ -736,21 +759,33 @@ impl Opener for LibusbOpener {
         if self.refused.load(Ordering::Relaxed) {
             return None;
         }
+        let now = Instant::now();
+        if std::mem::take(&mut self.had) {
+            self.left = self.at.clone().map(|at| (at, now));
+        }
         // What the host lists (registry / sysfs, no device opened). A
         // serial number picks the device by where that says it is.
-        let listed: Vec<crate::list::HostDevice> = crate::list::list()
-            .into_iter()
+        let all = crate::list::list();
+        let listed: Vec<&crate::list::HostDevice> = all
+            .iter()
             .filter(|d| d.vendor == self.sel.vendor && d.product == self.sel.product && d.class != 9)
             .filter(|d| self.sel.serial.is_none() || d.serial == self.sel.serial)
             .collect();
         let wanted: Option<Vec<(u8, Vec<u8>)>> = self.sel.serial.as_ref().map(|_| listed.iter().map(|d| (d.bus, d.ports.clone())).collect());
+        // Back on its port under another id: only as something any user
+        // could open (no macOS driver on it, not captured), so a root
+        // helper never takes a keyboard or disk plugged in there instead.
+        let follow = if self.sel.follow { self.following(now).cloned() } else { None };
+        let back = follow.as_ref().and_then(|at| all.iter().find(|d| (d.bus, &d.ports) == (at.0, &at.1))).filter(|d| follows(d));
         let list = DevList::get(u)?;
         for d in list.devices() {
             let Some((desc, bus, ports)) = list.info(d) else { continue };
-            if desc.vendor != self.sel.vendor || desc.product != self.sel.product || desc.class == 9 {
+            let ours = desc.vendor == self.sel.vendor && desc.product == self.sel.product;
+            let returned = back.is_some_and(|b| (b.bus, &b.ports, b.vendor, b.product) == (bus, &ports, desc.vendor, desc.product));
+            if !(ours || returned) || desc.class == 9 {
                 continue;
             }
-            if wanted.as_ref().is_some_and(|w| !w.contains(&(bus, ports.clone()))) {
+            if ours && !returned && wanted.as_ref().is_some_and(|w| !w.contains(&(bus, ports.clone()))) {
                 continue;
             }
             let mut h = std::ptr::null_mut();
@@ -774,7 +809,19 @@ impl Opener for LibusbOpener {
                 5 => Speed::SuperPlus,
                 _ => Speed::Full,
             };
+            if returned && (desc.vendor, desc.product) != self.cur {
+                log::info!(
+                    "usb: {:04x}:{:04x} came back on its port as {:04x}:{:04x}, following it",
+                    self.cur.0,
+                    self.cur.1,
+                    desc.vendor,
+                    desc.product
+                );
+            }
             self.at = Some((bus, ports));
+            self.cur = (desc.vendor, desc.product);
+            self.had = true;
+            self.left = None;
             let shared = Arc::new(Shared { inflight: Mutex::new(HashMap::new()), sink: sink.clone(), gone: AtomicBool::new(false) });
             let mut dev = UsbDevice {
                 u,
@@ -787,7 +834,7 @@ impl Opener for LibusbOpener {
                 refused: self.refused.clone(),
             };
             // SAFETY: geteuid has no preconditions.
-            if cfg!(target_os = "macos") && (captured || held) && unsafe { libc::geteuid() } == 0 {
+            if cfg!(target_os = "macos") && !returned && (captured || held) && unsafe { libc::geteuid() } == 0 {
                 dev.capture();
             }
             self.told = false;
@@ -795,6 +842,7 @@ impl Opener for LibusbOpener {
         }
         // libusb leaves out what it can't open (macOS: a device captured
         // for root).
+        let listed: Vec<crate::list::HostDevice> = listed.into_iter().cloned().collect();
         self.tell(&listed);
         None
     }
@@ -803,8 +851,14 @@ impl Opener for LibusbOpener {
         let (Ok(u), Some(at)) = (usb(), self.at.as_ref()) else { return false };
         let Some(list) = DevList::get(u) else { return true };
         let found = list.devices().any(|d| {
-            list.info(d).is_some_and(|(desc, bus, ports)| desc.vendor == self.sel.vendor && desc.product == self.sel.product && (bus, &ports) == (at.0, &at.1))
+            list.info(d).is_some_and(|(desc, bus, ports)| (desc.vendor, desc.product) == self.cur && (bus, &ports) == (at.0, &at.1))
         });
         found
     }
+}
+
+/// A device back on the port ours left that we may take: not a hub, no
+/// host driver holding it, not captured for root.
+fn follows(d: &crate::list::HostDevice) -> bool {
+    d.class != 9 && d.claimed_by.is_empty() && !d.captured
 }

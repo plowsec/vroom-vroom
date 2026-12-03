@@ -247,6 +247,8 @@ impl Spawn for Exec {
         #[allow(unsafe_code)]
         let euid = unsafe { libc::geteuid() };
         secure_path(&self.exe, euid).map_err(io::Error::other)?;
+        #[cfg(target_os = "macos")]
+        eject_driver_cd(dev);
         let mut c;
         #[cfg(target_os = "macos")]
         {
@@ -281,6 +283,64 @@ impl Spawn for Exec {
     }
 }
 
+/// A Wi-Fi or modem dongle that comes up as a driver CD (Realtek
+/// `0bda:1a2b`...) switches to its real mode when the CD is ejected.
+/// macOS 15.3+ gives USB storage only to a program the user allowed
+/// (Removable Volumes, asked in a dialog: never for a daemon), so the VM
+/// can't have the CD to eject it itself. We eject it here instead (raw
+/// disk, Full Disk Access) and wait for it to go; the device comes back
+/// under its real id, which the VM file names too.
+#[cfg(target_os = "macos")]
+fn eject_driver_cd(dev: &Device) {
+    let cds: Vec<_> =
+        vroom_usb::list::disks(dev.0, dev.1, dev.2.as_deref()).into_iter().filter(|d| d.cd && !d.writable && !d.internal).collect();
+    let mut ejected = false;
+    for d in &cds {
+        match eject(d) {
+            Ok(()) => {
+                log::info!("usb: {:04x}:{:04x}: ejected its CD /dev/{}, it comes back in its real mode", dev.0, dev.1, d.bsd);
+                ejected = true;
+            }
+            Err(e) => log::warn!("usb: {:04x}:{:04x}: eject /dev/{}: {e}", dev.0, dev.1, d.bsd),
+        }
+    }
+    if !ejected {
+        return;
+    }
+    // Gone before the helper looks, or it takes the CD mid-switch.
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(5) {
+        if !vroom_usb::list::list().iter().any(|d| d.vendor == dev.0 && d.product == dev.1 && (dev.2.is_none() || d.serial == dev.2)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    log::warn!("usb: {:04x}:{:04x} is still there after its CD was ejected", dev.0, dev.1);
+}
+
+/// DKIOCEJECT on the raw disk, once it is sure to be the one IOKit named.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn eject(d: &vroom_usb::list::HostDisk) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    const DKIOCEJECT: libc::c_ulong = 0x2000_6415; // _IO('d', 21)
+    if !vroom_usb::list::bsd_disk_ok(&d.bsd) {
+        return Err(io::Error::other("not a whole disk"));
+    }
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(format!("/dev/r{}", d.bsd))?;
+    let rdev = f.metadata()?.rdev();
+    // macOS dev_t: major in the top byte, minor below.
+    if ((rdev >> 24) & 0xff, rdev & 0xff_ffff) != (u64::from(d.major), u64::from(d.minor)) {
+        return Err(io::Error::other("another disk took its name"));
+    }
+    // SAFETY: f is an open raw disk; DKIOCEJECT takes no argument.
+    if unsafe { libc::ioctl(f.as_raw_fd(), DKIOCEJECT) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// `vroom-netd usb-host --id V:P [--serial S] [--libusb PATH]`: the helper
 /// itself, serving on stdin.
 pub fn host_main(args: &[String]) -> Result<(), String> {
@@ -307,7 +367,10 @@ pub fn host_main(args: &[String]) -> Result<(), String> {
     // process uses stdin.
     #[allow(unsafe_code)]
     let sock = unsafe { UnixStream::from_raw_fd(0) };
-    let sel = vroom_usb::Selector { vendor, product, serial };
+    // No following: we eject a driver CD ourselves, and the VM file names
+    // the switched device too (its own helper, no root needed). Following
+    // here would race that helper for it.
+    let sel = vroom_usb::Selector { vendor, product, serial, follow: false };
     let lockdown = || -> io::Result<()> {
         // macOS: netd started us under sandbox-exec already.
         #[cfg(target_os = "linux")]

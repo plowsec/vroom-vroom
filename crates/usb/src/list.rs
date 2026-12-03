@@ -79,6 +79,9 @@ pub struct HostDisk {
     pub removable: bool,
     pub ejectable: bool,
     pub writable: bool,
+    /// Optical media (CD, DVD): what a Wi-Fi or modem dongle's driver CD
+    /// says it is.
+    pub cd: bool,
     /// The device says it is inside the computer (never a USB stick).
     pub internal: bool,
     /// Every BSD name on it: the disk, its partitions, and the disks
@@ -304,6 +307,12 @@ mod mac {
         }
     }
 
+    /// A CD or DVD medium.
+    fn optical(entry: u32) -> bool {
+        // SAFETY: entry is live; the class names are valid C strings.
+        unsafe { IOObjectConformsTo(entry, c"IOCDMedia".as_ptr()) != 0 || IOObjectConformsTo(entry, c"IODVDMedia".as_ptr()) != 0 }
+    }
+
     fn children(entry: u32) -> Vec<Io> {
         let mut out = Vec::new();
         let mut it = 0u32;
@@ -353,6 +362,7 @@ mod mac {
                             removable: flag(c.0, "Removable"),
                             ejectable: flag(c.0, "Ejectable"),
                             writable: flag(c.0, "Writable"),
+                            cd: optical(c.0),
                             internal,
                             parts: vec![bsd],
                         });
@@ -394,6 +404,7 @@ mod mac {
                 removable: flag(m.0, "Removable"),
                 ejectable: flag(m.0, "Ejectable"),
                 writable: flag(m.0, "Writable"),
+                cd: optical(m.0),
                 internal: false,
                 parts: vec![bsd.to_string()],
             }];

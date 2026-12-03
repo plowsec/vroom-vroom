@@ -53,10 +53,11 @@ fn line(d: &HostDevice) -> String {
         for k in vroom_usb::list::disks(d.vendor, d.product, d.serial.as_deref()) {
             let on: Vec<String> = mounts.iter().filter(|(dev, _)| k.parts.contains(dev)).map(|(_, p)| p.display().to_string()).collect();
             s += &format!(
-                "\n           disk /dev/{} ({} MB{}){}",
+                "\n           disk /dev/{} ({} MB{}{}){}",
                 k.bsd,
                 k.bytes / 1_000_000,
                 if k.removable || k.ejectable { ", removable" } else { "" },
+                if k.cd { ", CD" } else { "" },
                 if on.is_empty() { String::new() } else { format!(", mounted at {}", on.join(", ")) }
             );
         }
@@ -113,7 +114,7 @@ pub fn host(a: HostArgs) -> Result<(), String> {
     // SAFETY: fd 0 is the socket our parent set up for us; nobody else in
     // this process uses stdin.
     let sock = unsafe { std::os::unix::net::UnixStream::from_raw_fd(0) };
-    let sel = vroom_usb::Selector { vendor, product, serial: a.serial };
+    let sel = vroom_usb::Selector { vendor, product, serial: a.serial, follow: true };
     let lockdown = || -> std::io::Result<()> {
         // macOS: the VMM started us under sandbox-exec already.
         #[cfg(target_os = "linux")]

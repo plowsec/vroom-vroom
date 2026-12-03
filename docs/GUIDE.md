@@ -452,11 +452,22 @@ id = "1209:000a"
 - Bar's USB button: connect a Mac device for this run. "Always connect to this VM": saved to the file.
 - Each device: own sandboxed `vroom usb-host` ([SECURITY.md](SECURITY.md#usb-devices)).
 - Suspend and revert replug devices; run-only ones are handed back on suspend.
+- Device re-enumerates as another id on its port (Wi-Fi dongle's driver CD ejected by `usb_modeswitch`, firmware load, DFU): followed for 15 s, if no macOS driver holds the new one. Logged `came back on its port as`.
 
 ### Devices macOS uses
 
 - HID, disks, audio, webcams, USB Ethernet, common serial chips: held by macOS drivers. Taking them needs the root helper: menu "Set up (asks for your password)".
-- USB disks as raw device, macOS 15.3+: also Full Disk Access for `/usr/local/libexec/vroom/vroom-netd` (again after each update). Usually [USB disks](#usb-disks) is what you want.
+- USB storage as the USB device, macOS 15.3+: refused. macOS asks the Removable Volumes permission of vroom-netd, a daemon can't answer the dialog (`log show --predicate 'process == "tccd"'`: `forwardMessage error`). Full Disk Access doesn't count. Use [USB disks](#usb-disks).
+- Driver CD (Wi-Fi/LTE dongle that shows up as a CD, `vroom usb list`: `, CD`; e.g. Realtek `0bda:1a2b`): netd ejects the CD on the Mac, the dongle comes back under its real id. List both ids:
+
+  ```toml
+  [[usb]]
+  id = "0bda:1a2b"   # driver CD: ejected
+  [[usb]]
+  id = "0b05:1bd2"   # the dongle after the switch (ASUS USB-BE92 Nano)
+  ```
+
+  Needs Full Disk Access for `/usr/local/libexec/vroom/vroom-netd` (raw disk), again after an update signed by another certificate. Log: `ejected its CD`.
 - Device left taken by an older vroom: replug, or `vroom usb reset 18a5:0302`.
 
 ### USB disks
