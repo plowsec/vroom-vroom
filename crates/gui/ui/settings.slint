@@ -260,6 +260,48 @@ component NetCard inherits SubCard {
                 toggled(v) => { Bus.set(root.k + ".loopback", v ? "true" : "false"); }
             }
         }
+        // host_ports: only these of this Mac's 127.0.0.1 ports (the toggle above opens them all).
+        for p[j] in root.net.host-ports: HorizontalLayout {
+            spacing: 6px;
+            Field {
+                width: 84px;
+                text: p;
+                prefix: "port";
+                mono: true;
+                input-type: number;
+                enabled: !root.locked;
+                committed(t) => { Bus.set(root.k + ".hp." + j, t); }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.net.loopback ? "this Mac's localhost: all open anyway" : "of this Mac's localhost, at the guest's gateway";
+                font-size: Theme.fs-xs;
+                color: Theme.text-3;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            IconButton {
+                icon: Icons.x;
+                tip: "Remove";
+                size: 28px;
+                y: (parent.height - self.height) / 2;
+                enabled: !root.locked;
+                clicked => { Bus.act(root.k + ".hp." + j + ".remove"); }
+            }
+        }
+        if !root.net.loopback: HorizontalLayout {
+            alignment: start;
+            Button {
+                small: true;
+                kind: "ghost";
+                text: "Mac port";
+                tip: "One port of this Mac's 127.0.0.1 the guest reaches at its gateway address (a local model server), nothing else of localhost";
+                icon: Icons.plus;
+                has-icon: true;
+                enabled: !root.locked;
+                clicked => { Bus.act(root.k + ".hp.add"); }
+            }
+        }
         Row {
             label: "Internet only";
             tip: "Block your local network: the guest reaches the internet only.";
@@ -341,14 +383,34 @@ component GatewayCard inherits SubCard {
     in property <bool> editable;
     Row {
         label: "Out";
-        tip: "Where the served network's traffic leaves: an adapter, or an interface the guest makes (a VPN's).";
+        hint: root.gw.wan-about;
+        tip: "Where the served network's traffic leaves: an adapter, or one of the guest's own interfaces (a USB Wi-Fi dongle, a VPN's).";
         key: "gateway.wan";
         Select {
             width: 210px;
+            popup-width: 360px;
             options: root.gw.wan-options;
+            notes: root.gw.wan-notes;
             current: root.gw.wan-index;
             enabled: root.editable;
             selected(i) => { Bus.set("gateway.wan", i); }
+        }
+    }
+    if root.gw.wan-missing != "": HorizontalLayout {
+        spacing: 8px;
+        Icon {
+            source: Icons.warning;
+            width: 14px;
+            height: 14px;
+            y: 1px;
+            tint: Theme.amber;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.gw.wan-missing;
+            font-size: Theme.fs-sm;
+            color: Theme.amber;
+            wrap: word-wrap;
         }
     }
     if root.gw.wan-index == root.gw.wan-options.length - 1: Row {
@@ -506,7 +568,7 @@ component GatewayCard inherits SubCard {
                 }
                 if !root.gw.busy: StatusDot {
                     y: (parent.height - self.height) / 2;
-                    tint: root.gw.error != "" ? Theme.amber : root.gw.up ? Theme.green : Theme.text-3;
+                    tint: root.gw.error != "" || root.gw.wan-missing != "" ? Theme.amber : root.gw.up ? Theme.green : Theme.text-3;
                 }
             }
             Text {

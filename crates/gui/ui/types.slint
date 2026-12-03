@@ -46,6 +46,8 @@ export struct NetRow {
     iface-index: int,
     network: string,
     forwards: [ForwardRow],
+    // NAT: this Mac's 127.0.0.1 ports the guest reaches (host_ports).
+    host-ports: [string],
     loopback: bool,
     block-private: bool,
     mac: string,
@@ -74,10 +76,16 @@ export struct GwTo6Row {
 export struct GatewayRow {
     on: bool,
     windows: bool,
-    // The adapters, then "Other interface".
+    // The adapters, the guest's own interfaces, then "Other interface";
+    // a line under each (what it is in the guest: Wi-Fi, USB ids, MAC).
     wan-options: [string],
+    wan-notes: [string],
     wan-index: int,
     wan-iface: string,
+    // The way out in the guest ("Wi-Fi · USB 0bda:8179 · rtl8xxxu · MAC").
+    wan-about: string,
+    // The interface set isn't in the guest: why nothing goes out.
+    wan-missing: string,
     lan-options: [string],
     lan-index: int,
     ipv6: bool,

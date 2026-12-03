@@ -121,7 +121,7 @@ forward = [{ port = 4444, to = "10.77.0.120" }, { proto = "udp", port = 53, to =
 
 - The app runs `vroom-gw` in the guest when its agent connects, and again on every change. LAN `10.77.0.1/24` (Windows: `192.168.137.1/24`).
 - Linux guest: installs `dnsmasq-base` if missing (needs WAN up). LAN traffic uses a routing table of WAN's routes (table 7277): another NIC's default route doesn't take it.
-- App: Out lists the guest's own interfaces while it runs (`vroom-gw status`, `iface:` lines).
+- App: Out lists the guest's own interfaces while it runs (`vroom-gw status`: `iface: NAME MAC [kind=wifi|ether|tunnel] [driver=X] [usb=VID:PID] [product=X]`, spaces as `%20`). Set one the guest hasn't: a warning.
 - `vroom run` alone doesn't apply it: [PENTEST.md](PENTEST.md#by-hand).
 
 ## `[display]`

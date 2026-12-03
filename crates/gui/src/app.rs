@@ -329,7 +329,6 @@ impl App {
                 for v in &mut self.vms {
                     v.refresh_state();
                 }
-                self.last_settings = None;
                 self.push_all();
             }
             Msg::ImportProgress(pct) => {
@@ -541,7 +540,10 @@ impl App {
     }
 
     fn push_settings(&mut self) {
-        let st = self.settings();
+        let mut st = self.settings();
+        if let Some(old) = self.last_settings.as_ref().filter(|o| o.config_path == st.config_path) {
+            st.keep(old);
+        }
         if self.last_settings.as_ref() != Some(&st) {
             self.ui.set_settings(st.clone());
             self.last_settings = Some(st);
@@ -655,6 +657,7 @@ impl App {
                         })
                         .collect(),
                 ),
+                host_ports: model(n.host_ports.iter().map(|p| s(p.to_string())).collect()),
                 loopback: n.allow_host_loopback,
                 block_private: n.block_private,
                 mac: s(n.mac.clone().unwrap_or_default()),
@@ -901,7 +904,7 @@ impl App {
             hw: any || hit(&format!("processor cpu cpus core memory ram nested virtualization hypervisor hyper-v hyperv wsl wsl2 docker kvm guest system os {}", st.sum_hw.to_lowercase())),
             display: any || hit("display screen gpu 3d 2d graphics vulkan opengl angle apple driver resolution width height size monitor retina hidpi scale scaling sharp blurry video decode decoding h264 hevc videotoolbox"),
             storage: any || hit("storage disk disks iso cdrom installer drive nvme virtio bus sync write safety readonly read-only compact image qcow2 space"),
-            net: any || hit("network net nat bridged host-only hostonly port forward forwarding ssh mac address interface internet lan localhost loopback adapter gateway router vpn wan out"),
+            net: any || hit("network net nat bridged host-only hostonly port forward forwarding ssh mac address interface internet lan localhost loopback adapter gateway router vpn wan out dongle wifi wi-fi host_ports"),
             share: any || hit("shared folders share folder virtiofs mount files tag"),
             usb: any || hit("usb devices device passthrough serial adapter security key phone dongle"),
             sound: any || hit("sound audio speakers music output microphone mic input camera webcam video call"),
@@ -1014,8 +1017,12 @@ impl App {
                 false
             }
         };
-        // Push even on error: the UI shows the value that really applies.
-        self.last_settings = None;
+        // Not saved (refused, the same value): rows built anew, so a field
+        // shows the value that really applies, not what was typed. Saved:
+        // the rows that changed are set in place (see `Keep`).
+        if !saved {
+            self.last_settings = None;
+        }
         self.push_all();
         saved
     }
@@ -1145,6 +1152,8 @@ impl App {
                         "Reaching this Mac's localhost applies when the VM next starts (its sandbox allows it only then).".into()
                     } else if want.kind == vroom_display::NetKind::Nat && want.forwards != p.live.forwards {
                         "Port forward changes apply when the VM next starts.".into()
+                    } else if n.mode == NetKind::Nat && started.is_some_and(|o| o.host_ports != n.host_ports) {
+                        "Mac port changes apply when the VM next starts.".into()
                     } else if started.is_some_and(|o| mac(o) != mac(n)) {
                         "The new MAC address applies when the VM next starts.".into()
                     } else {
@@ -1246,7 +1255,7 @@ impl App {
             self.set_saved("gateway.wan", v);
         } else if let Some(name) = names.get(i - n) {
             self.gw_other = None;
-            self.set_saved("gateway.wan_iface", name);
+            self.set_saved("gateway.wan_iface", &name.name);
         } else {
             self.gw_other = Some(key);
             self.set_saved("gateway.wan", &n.to_string());
@@ -2567,31 +2576,33 @@ fn vm_addresses() -> HashMap<String, Vec<String>> {
     out
 }
 
-/// The gateway card: the file's `[gateway]`, and what the guest said.
-/// The guest's interfaces that aren't one of its adapters (by MAC), from
-/// its last gateway status, and the one set now.
-fn gw_names(c: &VmConfig, key: &str, running: bool) -> Vec<String> {
+/// The Out list's guest interfaces: the guest's own (not one of its
+/// adapters, by MAC), from its last gateway status, then the one set now
+/// if the guest hasn't it (only its name known).
+fn gw_names(c: &VmConfig, key: &str, running: bool) -> Vec<crate::gateway::Iface> {
     use vroom_config::GatewayWan;
-    let macs: Vec<String> = c
-        .nets
-        .iter()
-        .enumerate()
-        .filter_map(|(i, n)| n.mac_of(&c.identity, &c.name, i).ok())
-        .map(|m| vroom_config::format_mac(&m).to_lowercase())
-        .collect();
-    let mut names: Vec<String> = if running {
-        crate::gateway::live(key).ifaces.into_iter().filter(|(_, m)| !macs.contains(m)).map(|(n, _)| n).collect()
-    } else {
-        Vec::new()
-    };
+    let macs = adapter_macs(c);
+    let mut names: Vec<crate::gateway::Iface> =
+        if running { crate::gateway::live(key).ifaces.into_iter().filter(|i| !macs.contains(&i.mac)).collect() } else { Vec::new() };
     if let Some(GatewayWan::Interface(i)) = c.gateway.as_ref().map(|g| &g.wan) {
-        if !i.is_empty() && !names.contains(i) {
-            names.push(i.clone());
+        if !i.is_empty() && !names.iter().any(|n| &n.name == i) {
+            names.push(crate::gateway::Iface { name: i.clone(), ..Default::default() });
         }
     }
     names
 }
 
+/// The VM's adapters' MACs, lowercase, in `[[net]]` order.
+fn adapter_macs(c: &VmConfig) -> Vec<String> {
+    c.nets
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| n.mac_of(&c.identity, &c.name, i).ok())
+        .map(|m| vroom_config::format_mac(&m).to_lowercase())
+        .collect()
+}
+
+/// The gateway card: the file's `[gateway]`, and what the guest said.
 fn gateway_row(c: &VmConfig, key: &str, running: bool, other: bool) -> GatewayRow {
     use vroom_config::GatewayWan;
     let windows = c.guest_os() == GuestOs::Windows;
@@ -2609,19 +2620,56 @@ fn gateway_row(c: &VmConfig, key: &str, running: bool, other: bool) -> GatewayRo
             s(format!("Adapter {} · {}{on}", i + 1, mode_name(n.mode)))
         })
         .collect();
+    let now = if running { crate::gateway::live(key) } else { Default::default() };
+    // Each adapter's name in the guest, as it last said.
+    let in_guest: Vec<Option<&crate::gateway::Iface>> = adapter_macs(c).iter().map(|m| now.ifaces.iter().find(|i| &i.mac == m)).collect();
     let names = gw_names(c, key, running);
     let mut wan_options = labels.clone();
-    wan_options.extend(names.iter().map(|n| s(format!("Guest · {n}"))));
+    wan_options.extend(names.iter().map(|n| s(format!("Guest · {}", n.name))));
     wan_options.push(s("Other interface"));
+    let mut wan_notes: Vec<SharedString> = in_guest.iter().map(|i| s(i.map(|i| format!("{} in the guest", i.name)).unwrap_or_default())).collect();
+    wan_notes.extend(names.iter().map(|n| {
+        s(if now.ifaces.is_empty() || now.ifaces.iter().any(|i| i.name == n.name) { n.about() } else { "Not in the guest now".to_string() })
+    }));
+    wan_notes.push(s("A name typed in: one the guest makes later (a VPN's)"));
     let Some(g) = &c.gateway else {
-        return GatewayRow { windows, wan_options: model(wan_options), lan_options: model(labels), live: running, ..Default::default() };
+        return GatewayRow {
+            windows,
+            wan_options: model(wan_options),
+            wan_notes: model(wan_notes),
+            lan_options: model(labels),
+            live: running,
+            ..Default::default()
+        };
     };
     let (wan_index, wan_iface) = match &g.wan {
         GatewayWan::Adapter(n) => (*n as i32 - 1, String::new()),
-        GatewayWan::Interface(i) => match names.iter().position(|n| n == i) {
+        GatewayWan::Interface(i) => match names.iter().position(|n| &n.name == i) {
             Some(p) if !other => ((c.nets.len() + p) as i32, i.clone()),
             _ => ((c.nets.len() + names.len()) as i32, i.clone()),
         },
+    };
+    // What the way out is in the guest, and whether it's there.
+    let (wan_about, wan_missing) = match &g.wan {
+        GatewayWan::Adapter(n) => {
+            let i = (*n as usize).checked_sub(1).and_then(|n| in_guest.get(n).copied().flatten());
+            (i.map(|i| format!("{} · {}", i.name, i.about())).unwrap_or_default(), String::new())
+        }
+        GatewayWan::Interface(want) if crate::gateway::wan_missing(want, &now.ifaces) => {
+            let macs = adapter_macs(c);
+            let there: Vec<String> = now
+                .ifaces
+                .iter()
+                .filter(|i| !macs.contains(&i.mac))
+                .map(|i| match i.short() {
+                    d if d.is_empty() => i.name.clone(),
+                    d => format!("{} ({d})", i.name),
+                })
+                .collect();
+            let there = if there.is_empty() { "only its adapters".to_string() } else { there.join(", ") };
+            (String::new(), format!("{want} isn't in the guest (unplugged? not up yet?): nothing goes out until it is. The guest has: {there}."))
+        }
+        GatewayWan::Interface(want) => (now.ifaces.iter().find(|i| &i.name == want).map(|i| i.about()).unwrap_or_default(), String::new()),
     };
     let forwards: Vec<GwForwardRow> = g
         .forwards
@@ -2629,7 +2677,6 @@ fn gateway_row(c: &VmConfig, key: &str, running: bool, other: bool) -> GatewayRo
         .map(|f| GwForwardRow { proto: (f.proto == "udp") as i32, port: s(f.port.to_string()), to: s(&f.to) })
         .collect();
     let to6: Vec<GwTo6Row> = g.to6.iter().map(|t| GwTo6Row { port: s(t.port.to_string()), to: s(&t.to) }).collect();
-    let now = if running { crate::gateway::live(key) } else { Default::default() };
     let state = match (now.up, now.summary.as_str()) {
         (None, _) if now.busy => "Asking the guest…".to_string(),
         (None, _) => "Not checked yet".to_string(),
@@ -2641,8 +2688,11 @@ fn gateway_row(c: &VmConfig, key: &str, running: bool, other: bool) -> GatewayRo
         on: true,
         windows,
         wan_options: model(wan_options),
+        wan_notes: model(wan_notes),
         wan_index,
         wan_iface: s(wan_iface),
+        wan_about: s(wan_about),
+        wan_missing: s(wan_missing),
         lan_options: model(labels),
         lan_index: g.lan as i32 - 1,
         ipv6: g.ipv6,
@@ -2655,6 +2705,81 @@ fn gateway_row(c: &VmConfig, key: &str, running: bool, other: bool) -> GatewayRo
         error: s(now.error),
         guests: model(now.guests.into_iter().map(s).collect()),
     }
+}
+
+/// Settings pushed again keep the models the UI has. Slint tells models
+/// apart by pointer: a new one rebuilds its rows, and a field half typed
+/// in one of them went back to the file's value at every tick (a port
+/// forward's port). Rows that changed are set in place instead.
+trait Keep: Clone + PartialEq + 'static {
+    /// Take `old`'s models (updated to this one's rows).
+    fn keep(&mut self, _old: &Self) {}
+}
+
+impl Keep for SharedString {}
+impl Keep for DiskRow {}
+impl Keep for ShareRow {}
+impl Keep for UsbRow {}
+impl Keep for UsbHostRow {}
+impl Keep for ForwardRow {}
+impl Keep for GwForwardRow {}
+impl Keep for GwTo6Row {}
+
+impl Keep for NetRow {
+    fn keep(&mut self, old: &Self) {
+        keep_model(&mut self.forwards, &old.forwards);
+        keep_model(&mut self.host_ports, &old.host_ports);
+    }
+}
+
+impl Keep for GatewayRow {
+    fn keep(&mut self, old: &Self) {
+        keep_model(&mut self.wan_options, &old.wan_options);
+        keep_model(&mut self.wan_notes, &old.wan_notes);
+        keep_model(&mut self.lan_options, &old.lan_options);
+        keep_model(&mut self.forwards, &old.forwards);
+        keep_model(&mut self.to6, &old.to6);
+        keep_model(&mut self.guests, &old.guests);
+    }
+}
+
+impl Keep for VmSettings {
+    fn keep(&mut self, old: &Self) {
+        keep_model(&mut self.disks, &old.disks);
+        keep_model(&mut self.nets, &old.nets);
+        keep_model(&mut self.shares, &old.shares);
+        keep_model(&mut self.usb, &old.usb);
+        keep_model(&mut self.usb_host, &old.usb_host);
+        keep_model(&mut self.warnings, &old.warnings);
+        keep_model(&mut self.warn_short, &old.warn_short);
+        self.gateway.keep(&old.gateway);
+    }
+}
+
+/// `new`'s rows into `old`'s model, changed ones only; then `new` is `old`.
+fn keep_model<T: Keep>(new: &mut ModelRc<T>, old: &ModelRc<T>) {
+    let Some(m) = old.as_any().downcast_ref::<VecModel<T>>() else { return };
+    let rows: Vec<T> = new
+        .iter()
+        .enumerate()
+        .map(|(i, mut r)| {
+            if let Some(o) = m.row_data(i) {
+                r.keep(&o);
+            }
+            r
+        })
+        .collect();
+    for (i, r) in rows.iter().enumerate() {
+        match m.row_data(i) {
+            Some(o) if o == *r => {}
+            Some(_) => m.set_row_data(i, r.clone()),
+            None => m.push(r.clone()),
+        }
+    }
+    while m.row_count() > rows.len() {
+        m.remove(m.row_count() - 1);
+    }
+    *new = old.clone();
 }
 
 fn mode_name(k: NetKind) -> &'static str {
@@ -3064,6 +3189,45 @@ mod tests {
         a.update(Msg::Set("cpus".into(), "3".into()));
         let now = std::fs::read_to_string(&file).unwrap();
         assert!(now.contains("memory_mib = 8192 # by hand") && now.contains("cpus = 3"), "{now}");
+    }
+
+    /// Ticks and refreshes keep the UI's rows (a field typed in stays);
+    /// a saved change goes in the same rows; a refused one shows the file's.
+    #[test]
+    fn port_forward_rows_outlive_ticks() {
+        let (t, mut a) = app(&["a"]);
+        let file = t.path().join("a.toml");
+        act(&mut a, "net.0.fwd.add");
+        act(&mut a, "net.0.hp.add");
+        let first = a.ui.get_settings();
+        let row = |a: &App| a.ui.get_settings().nets.row_data(0).unwrap();
+        let fwd = row(&a).forwards;
+        assert_eq!(fwd.row_count(), 1);
+        assert_eq!(row(&a).host_ports.row_data(0).unwrap(), "8000");
+        a.tick();
+        a.update(Msg::Refresh);
+        a.tick();
+        assert!(a.ui.get_settings().nets == first.nets, "the same model: Slint keeps its rows");
+        assert!(row(&a).forwards == fwd && row(&a).host_ports == first.nets.row_data(0).unwrap().host_ports);
+        a.update(Msg::Set("net.0.fwd.0.host".into(), "2300".into()));
+        a.update(Msg::Set("net.0.hp.0".into(), "11434".into()));
+        assert!(a.ui.get_settings().nets == first.nets && row(&a).forwards == fwd);
+        assert_eq!(fwd.row_data(0).unwrap().host, "2300");
+        assert_eq!(row(&a).host_ports.row_data(0).unwrap(), "11434");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("host_port = 2300") && text.contains("host_ports = [11434]"), "{text}");
+        // Refused: built anew, with what the file says.
+        a.update(Msg::Set("net.0.fwd.0.host".into(), "x".into()));
+        assert!(a.ui.get_settings().nets != first.nets);
+        assert_eq!(row(&a).forwards.row_data(0).unwrap().host, "2300");
+        // Rows added and removed in place.
+        let nets = a.ui.get_settings().nets;
+        act(&mut a, "net.0.fwd.add");
+        assert_eq!(row(&a).forwards.row_count(), 2);
+        act(&mut a, "net.0.fwd.0.remove");
+        assert!(a.ui.get_settings().nets == nets);
+        assert_eq!(row(&a).forwards.row_count(), 1);
+        assert_ne!(row(&a).forwards.row_data(0).unwrap().host, "2300");
     }
 
     #[test]

@@ -525,6 +525,10 @@ export component Field inherits Rectangle {
 
 export component Select inherits Rectangle {
     in property <[string]> options;
+    // A smaller second line under each option in the list (optional).
+    in property <[string]> notes;
+    // The list this wide at least, right-aligned when wider than the box.
+    in property <length> popup-width: 0px;
     in-out property <int> current;
     in property <bool> enabled: true;
     in property <string> empty-text: "None";
@@ -562,9 +566,9 @@ export component Select inherits Rectangle {
         clicked => { popup.show(); }
     }
     popup := PopupWindow {
-        x: 0;
+        x: root.popup-width > root.width ? root.width - root.popup-width : 0;
         y: root.height + 4px;
-        width: max(root.width, 160px);
+        width: max(root.width, 160px, root.popup-width);
         Rectangle {
             background: Theme.popup;
             border-radius: Theme.r-lg;
@@ -575,20 +579,32 @@ export component Select inherits Rectangle {
             drop-shadow-offset-y: 4px;
             VerticalLayout {
                 padding: 4px;
-                for o[i] in root.options: Rectangle {
-                    height: 30px;
+                for o[i] in root.options: opt := Rectangle {
+                    property <string> note: i < root.notes.length ? root.notes[i] : "";
+                    height: self.note != "" ? 42px : 30px;
                     border-radius: Theme.r-sm;
                     background: ita.has-hover ? Theme.selected : transparent;
                     HorizontalLayout {
                         padding-left: 10px;
                         padding-right: 10px;
-                        Text {
+                        spacing: 6px;
+                        VerticalLayout {
                             horizontal-stretch: 1;
-                            text: o;
-                            vertical-alignment: center;
-                            font-size: Theme.fs-md;
-                            color: Theme.text;
-                            font-weight: i == root.current ? 600 : 400;
+                            alignment: center;
+                            Text {
+                                text: o;
+                                vertical-alignment: center;
+                                font-size: Theme.fs-md;
+                                color: Theme.text;
+                                font-weight: i == root.current ? 600 : 400;
+                                overflow: elide;
+                            }
+                            if opt.note != "": Text {
+                                text: opt.note;
+                                font-size: Theme.fs-xs;
+                                color: Theme.text-3;
+                                overflow: elide;
+                            }
                         }
                         if i == root.current: Icon {
                             source: Icons.check;

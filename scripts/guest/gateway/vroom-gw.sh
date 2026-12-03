@@ -5,7 +5,7 @@
 #                                     NAT66); DHCP, RA, DHCPv6, DNS on LAN
 #   vroom-gw fwd tcp|udp PORT IP[:PORT]|IP6|[IP6]:PORT   WAN:PORT -> LAN
 #   vroom-gw unfwd tcp|udp PORT       both families
-#   vroom-gw status                   and this guest's interfaces (iface: NAME MAC)
+#   vroom-gw status                   and this guest's interfaces (iface: NAME MAC [KEY=VALUE]...)
 #   vroom-gw down
 #
 # WAN: the way out (bridged NIC, NAT NIC, a VPN's tun0/ppp0). LAN: the
@@ -260,14 +260,28 @@ status() {
 }
 
 # The app's "way out" list: every interface but lo, with its MAC (- for
-# none: tun, ppp).
+# none: tun, ppp), then KEY=VALUE words: kind (wifi, ether, tunnel), driver,
+# usb VID:PID and product (spaces as %20) for a USB device.
 ifaces() {
   for d in /sys/class/net/*; do
     n=${d##*/}
     [ "$n" = lo ] && continue
     m=$(cat "$d/address" 2>/dev/null || true)
     case $m in ''|00:00:00:00:00:00) m=- ;; esac
-    echo "iface: $n $m"
+    if [ -e "$d/wireless" ] || [ -e "$d/phy80211" ]; then k=wifi
+    elif [ "$(cat "$d/type" 2>/dev/null)" = 1 ]; then k=ether
+    else k=tunnel; fi
+    x="kind=$k"
+    drv=$(readlink "$d/device/driver" 2>/dev/null || true)
+    [ -z "$drv" ] || x="$x driver=${drv##*/}"
+    # The interface's device is a USB interface (1-1:1.0); the USB device above it has the ids.
+    u=$(readlink -f "$d/device/.." 2>/dev/null || true)
+    if [ -n "$u" ] && [ -f "$u/idVendor" ] && [ -f "$u/idProduct" ]; then
+      x="$x usb=$(cat "$u/idVendor"):$(cat "$u/idProduct")"
+      p=$(tr -d '\t\r\n' 2>/dev/null <"$u/product" | sed 's/%/%25/g; s/ /%20/g' || true)
+      [ -z "$p" ] || x="$x product=$p"
+    fi
+    echo "iface: $n $m $x"
   done
 }
 

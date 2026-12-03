@@ -172,6 +172,13 @@ pub fn set(c: &mut VmConfig, key: &str, v: &str, default_iface: Option<&str>) ->
                 _ => return Err(format!("unknown setting {key}")),
             }
         }
+        // NAT: one of this Mac's loopback ports the guest reaches (host_ports).
+        ["net", i, "hp", j] => {
+            let i = idx(&mut c.nets, i, "adapter")?;
+            let n = &mut c.nets[i];
+            let j = idx(&mut n.host_ports, j, "Mac port")?;
+            n.host_ports[j] = num(v, "port")?;
+        }
         ["net", i, f] => {
             let i = idx(&mut c.nets, i, "adapter")?;
             let n = &mut c.nets[i];
@@ -325,6 +332,18 @@ pub fn act(c: &mut VmConfig, key: &str) -> Result<(), String> {
             let n = &mut c.nets[i];
             let j = idx(&mut n.port_forwards, j, "port forward")?;
             n.port_forwards.remove(j);
+        }
+        ["net", i, "hp", "add"] => {
+            let i = idx(&mut c.nets, i, "adapter")?;
+            let n = &mut c.nets[i];
+            let port = (8000..=u16::MAX).find(|p| !n.host_ports.contains(p)).ok_or("no free port")?;
+            n.host_ports.push(port);
+        }
+        ["net", i, "hp", j, "remove"] => {
+            let i = idx(&mut c.nets, i, "adapter")?;
+            let n = &mut c.nets[i];
+            let j = idx(&mut n.host_ports, j, "Mac port")?;
+            n.host_ports.remove(j);
         }
         ["net", i, "mac", "random"] => {
             let i = idx(&mut c.nets, i, "adapter")?;
@@ -511,12 +530,16 @@ fn merge_table(dst: &mut Table, old: &Table, new: &Table, depth: usize, end: usi
             (Some(Item::Value(dv)), _, n) => {
                 // Keep the user's inline style and the comment after it.
                 if let Ok(mut nv) = n.clone().into_value() {
+                    one_line(&mut nv);
                     *nv.decor_mut() = dv.decor().clone();
                     *dv = nv;
                 }
             }
             _ => {
                 let mut item = n.clone();
+                if let Some(v) = item.as_value_mut() {
+                    one_line(v);
+                }
                 if depth > 0 {
                     // Nested lists (port forwards) read better inline.
                     if item.is_array_of_tables() || item.is_table() {
@@ -529,6 +552,16 @@ fn merge_table(dst: &mut Table, old: &Table, new: &Table, depth: usize, end: usi
                 }
                 dst.insert(&k, item);
             }
+        }
+    }
+}
+
+/// A list of numbers or strings on one line (`host_ports = [8000, 11434]`):
+/// the serializer puts each on its own.
+fn one_line(v: &mut toml_edit::Value) {
+    if let toml_edit::Value::Array(a) = v {
+        if a.iter().all(|x| !x.is_array() && !x.is_inline_table()) {
+            a.fmt();
         }
     }
 }
@@ -666,6 +699,24 @@ port_forwards = [{ host_port = 2222, guest_port = 22 }]
         assert_eq!((g.forwards.len(), g.forwards[0].port, g.ipv6), (1, 4445, false), "{t}");
         let (t, _) = edit_file(&t, |c| set(c, "gateway.on", "false", None).unwrap());
         assert!(!t.contains("gateway"), "{t}");
+    }
+
+    #[test]
+    fn host_ports_from_the_nat_card() {
+        let file = "name = \"n\"\n[boot]\ntype = \"uefi\"\nvars = \"v.fd\"\n\n[[net]]\nmode = \"nat\"\n";
+        let (t, _) = edit_file(file, |c| act(c, "net.0.hp.add").unwrap());
+        let (t, _) = edit_file(&t, |c| act(c, "net.0.hp.add").unwrap());
+        let (t, c) = edit_file(&t, |c| set(c, "net.0.hp.0", " 11434 ", None).unwrap());
+        assert_eq!(c.nets[0].host_ports, [11434, 8001]);
+        assert!(t.contains("host_ports = [11434, 8001]"), "{t}");
+        let (t, c) = edit_file(&t, |c| act(c, "net.0.hp.1.remove").unwrap());
+        assert_eq!(c.nets[0].host_ports, [11434], "{t}");
+        let (t, _) = edit_file(&t, |c| act(c, "net.0.hp.0.remove").unwrap());
+        assert!(!t.contains("host_ports"), "{t}");
+        let mut c = c;
+        assert!(set(&mut c, "net.0.hp.0", "port", None).is_err() && set(&mut c, "net.0.hp.1", "1", None).is_err());
+        set(&mut c, "net.0.hp.0", "0", None).unwrap();
+        assert!(c.validate().is_err(), "port 0");
     }
 
     fn has_all(text: &str, want: &[&str]) {

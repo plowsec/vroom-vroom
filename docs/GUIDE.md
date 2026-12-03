@@ -434,7 +434,8 @@ sc stop VroomShare_host & sc start VroomShare_host
 ## Network adapters
 
 - Bar's network button, per adapter: plug/unplug cable, switch NAT / Bridged / Host-only live (same MAC, re-DHCP). Saved to the file.
-- Settings: new adapters hot-plug on UEFI VMs. Port forwards, MAC changes, NAT on a VM started without it: next start.
+- Settings: new adapters hot-plug on UEFI VMs. Port forwards, Mac ports, MAC changes, NAT on a VM started without it: next start.
+- NAT → Mac port: one host `127.0.0.1` port the guest reaches at its gateway (`host_ports`); nothing else of localhost.
 - Details: [NETWORKING.md](NETWORKING.md#changing-adapters-while-the-vm-runs).
 
 ## USB devices

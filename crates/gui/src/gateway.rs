@@ -33,8 +33,61 @@ pub struct Live {
     pub summary: String,
     /// LAN guests: "10.77.0.120 02:..:.. kali".
     pub guests: Vec<String>,
-    /// The guest's interfaces: (name, MAC or "-"), for the way-out list.
-    pub ifaces: Vec<(String, String)>,
+    /// The guest's interfaces, for the way-out list.
+    pub ifaces: Vec<Iface>,
+}
+
+/// One of the guest's interfaces: an `iface:` line of its status.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Iface {
+    pub name: String,
+    /// Lowercase; "-": none (tun, ppp).
+    pub mac: String,
+    /// "wifi", "ether", "tunnel"; empty: not said (Windows).
+    pub kind: String,
+    /// "rtl8xxxu", "virtio_net".
+    pub driver: String,
+    /// A USB device's "VID:PID", and its product name.
+    pub usb: String,
+    pub product: String,
+}
+
+impl Iface {
+    /// "Wi-Fi · USB 0bda:8179 802.11n NIC · rtl8xxxu · a0:ad:9f:73:eb:05".
+    pub fn about(&self) -> String {
+        let mut a: Vec<String> = Vec::new();
+        match self.kind.as_str() {
+            "" => {}
+            "wifi" => a.push("Wi-Fi".into()),
+            "ether" => a.push("Ethernet".into()),
+            k => a.push(k.into()),
+        }
+        if !self.usb.is_empty() {
+            a.push(format!("USB {}{}", self.usb, if self.product.is_empty() { String::new() } else { format!(" {}", self.product) }));
+        }
+        if !self.driver.is_empty() {
+            a.push(self.driver.clone());
+        }
+        if self.mac != "-" && !self.mac.is_empty() {
+            a.push(self.mac.clone());
+        }
+        a.join(" · ")
+    }
+
+    /// "Wi-Fi, USB 0bda:8179": enough to tell it from the others.
+    pub fn short(&self) -> String {
+        let kind = match self.kind.as_str() {
+            "wifi" => "Wi-Fi",
+            "ether" => "Ethernet",
+            k => k,
+        };
+        match (kind, self.usb.as_str()) {
+            ("", "") => String::new(),
+            (k, "") => k.into(),
+            ("", u) => format!("USB {u}"),
+            (k, u) => format!("{k}, USB {u}"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -150,7 +203,7 @@ fn worker(key: String, path: PathBuf, mut want: Want) {
     }
 }
 
-type Status = (bool, String, Vec<String>, Vec<(String, String)>);
+type Status = (bool, String, Vec<String>, Vec<Iface>);
 
 fn once(path: &Path, want: Want) -> Result<Status, String> {
     let cfg = VmConfig::load_raw(path).map_err(|e| e.to_string())?;
@@ -244,13 +297,7 @@ fn parse_status(out: &str) -> Status {
             _ => lines[0].to_string(),
         }
     };
-    // "iface: NAME MAC": the name may hold spaces (Windows: "Wi-Fi 2").
-    let ifaces = lines
-        .iter()
-        .filter_map(|l| l.strip_prefix("iface: ")?.rsplit_once(' '))
-        .map(|(n, m)| (n.trim().to_string(), m.to_lowercase()))
-        .filter(|(n, _)| !n.is_empty())
-        .collect();
+    let ifaces = lines.iter().filter_map(|l| parse_iface(l)).collect();
     let mut guests: Vec<String> = Vec::new();
     for l in &lines {
         let Some(g) = l.strip_prefix("lease: ").or_else(|| l.strip_prefix("neigh6: ")) else { continue };
@@ -260,6 +307,69 @@ fn parse_status(out: &str) -> Status {
         }
     }
     (up, summary, guests, ifaces)
+}
+
+/// "iface: NAME MAC [KEY=VALUE]...": the name may hold spaces (Windows:
+/// "Wi-Fi 2"); the words after the MAC are optional (older scripts,
+/// Windows), unknown keys are skipped, values have spaces as %20.
+fn parse_iface(l: &str) -> Option<Iface> {
+    let mut rest = l.strip_prefix("iface: ")?.trim_end();
+    let mut i = Iface::default();
+    while let Some((head, last)) = rest.rsplit_once(' ') {
+        let Some((k, v)) = last.split_once('=') else { break };
+        if k.is_empty() || !k.bytes().all(|b| b.is_ascii_lowercase()) {
+            break;
+        }
+        let v = unpercent(v);
+        match k {
+            "kind" => i.kind = v,
+            "driver" => i.driver = v,
+            "usb" => i.usb = v.to_lowercase(),
+            "product" => i.product = v,
+            _ => {}
+        }
+        rest = head.trim_end();
+    }
+    let (n, m) = rest.rsplit_once(' ')?;
+    i.name = n.trim().to_string();
+    i.mac = m.to_lowercase();
+    (!i.name.is_empty()).then_some(i)
+}
+
+/// "802.11n%20NIC" -> "802.11n NIC".
+fn unpercent(v: &str) -> String {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut j = 0;
+    while j < b.len() {
+        let hex = (b[j] == b'%')
+            .then(|| b.get(j + 1..j + 3))
+            .flatten()
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        match hex {
+            Some(c) => {
+                out.push(c);
+                j += 3;
+            }
+            None => {
+                out.push(b[j]);
+                j += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The way out set as a guest interface that the guest, as last asked,
+/// doesn't have (a USB dongle unplugged, another one in, a VPN not up):
+/// why nothing goes out. `tun+`: any of tun0, tun1...
+pub fn wan_missing(want: &str, ifaces: &[Iface]) -> bool {
+    let here = |i: &Iface| match want.strip_suffix('+') {
+        Some(p) => i.name.starts_with(p),
+        None => i.name == want,
+    };
+    !want.is_empty() && !ifaces.is_empty() && !ifaces.iter().any(here)
 }
 
 /// A running guest, through its VM's control socket.
@@ -392,11 +502,40 @@ mod tests {
         let (up, sum, g, i) = parse_status("down\niface: enp0s7 02:00:00:00:00:07\niface: wlx00c0ca123456 00:C0:CA:12:34:56\niface: tun0 -\n");
         assert_eq!((up, sum.as_str(), g.len()), (false, "", 0));
         let want = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
-        assert_eq!(i, want(&[("enp0s7", "02:00:00:00:00:07"), ("wlx00c0ca123456", "00:c0:ca:12:34:56"), ("tun0", "-")]));
+        let names = |i: &[Iface]| i.iter().map(|i| (i.name.clone(), i.mac.clone())).collect::<Vec<_>>();
+        assert_eq!(names(&i), want(&[("enp0s7", "02:00:00:00:00:07"), ("wlx00c0ca123456", "00:c0:ca:12:34:56"), ("tun0", "-")]));
+        assert!(i.iter().all(|i| i.kind.is_empty() && i.usb.is_empty()), "old lines: no details");
         let (up, sum, g, i) = parse_status("WAN CustomerVPN\r\nLAN Ethernet 3\r\nlease: 192.168.137.50 02:00:00:00:00:05\r\niface: Wi-Fi 2 3c:7c:3f:00:00:01\r\n");
-        assert_eq!(i, want(&[("Wi-Fi 2", "3c:7c:3f:00:00:01")]));
+        assert_eq!(names(&i), want(&[("Wi-Fi 2", "3c:7c:3f:00:00:01")]));
         assert!(up);
         assert_eq!(sum, "LAN Ethernet 3 -> WAN CustomerVPN");
         assert_eq!(g, vec!["192.168.137.50 02:00:00:00:00:05"]);
+    }
+
+    #[test]
+    fn interface_details() {
+        let (_, _, _, i) = parse_status(
+            "down\niface: enp0s1 02:00:00:00:00:01 kind=ether driver=virtio_net\niface: tun0 - kind=tunnel\n\
+             iface: wlxa0ad9f73eb05 a0:ad:9f:73:eb:05 kind=wifi driver=rtl8xxxu usb=0BDA:8179 product=802.11n%20NIC%20100%25 later=x\n\
+             iface: Wi-Fi 2  3c:7c:3f:00:00:01  kind=wifi\niface: x=y -\n",
+        );
+        assert_eq!(i.len(), 5);
+        let w = &i[2];
+        assert_eq!((w.name.as_str(), w.mac.as_str(), w.kind.as_str(), w.driver.as_str()), ("wlxa0ad9f73eb05", "a0:ad:9f:73:eb:05", "wifi", "rtl8xxxu"));
+        assert_eq!((w.usb.as_str(), w.product.as_str()), ("0bda:8179", "802.11n NIC 100%"));
+        assert_eq!(w.about(), "Wi-Fi · USB 0bda:8179 802.11n NIC 100% · rtl8xxxu · a0:ad:9f:73:eb:05");
+        assert_eq!(w.short(), "Wi-Fi, USB 0bda:8179");
+        assert_eq!((i[1].mac.as_str(), i[1].about().as_str()), ("-", "tunnel"));
+        assert_eq!(i[0].about(), "Ethernet · virtio_net · 02:00:00:00:00:01");
+        assert_eq!((i[3].name.as_str(), i[3].mac.as_str(), i[3].kind.as_str()), ("Wi-Fi 2", "3c:7c:3f:00:00:01", "wifi"));
+        // A name with "=" in it is still a name: only words after the MAC are details.
+        assert_eq!((i[4].name.as_str(), i[4].mac.as_str()), ("x=y", "-"));
+        assert_eq!((unpercent("a%2"), unpercent("%+1"), unpercent("%e2%80%94")), ("a%2".into(), "%+1".into(), "—".into()));
+        // The dongle set as the way out isn't plugged in.
+        assert!(wan_missing("wlx00c0ca123456", &i));
+        assert!(!wan_missing("wlxa0ad9f73eb05", &i));
+        assert!(!wan_missing("tun+", &i) && wan_missing("ppp+", &i));
+        // Not asked yet: nothing to say.
+        assert!(!wan_missing("wlx00c0ca123456", &[]));
     }
 }
