@@ -14,13 +14,15 @@
 //! it in target/.
 //!
 //! Here: finding that folder, the version of the agent in it, the update
-//! a running agent takes (`bundle`), and ready-made VMs (`ready`).
+//! a running agent takes (`bundle`), ready-made VMs (`ready`), and
+//! Android VMs from Google's Cuttlefish images (`android`).
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
 
 pub use vroom_proto::version::Version;
 
+pub mod android;
 pub mod bundle;
 pub mod ready;
 pub mod seed;

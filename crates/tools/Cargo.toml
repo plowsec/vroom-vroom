@@ -11,6 +11,8 @@ vroom-proto.workspace = true
 vroom-config.workspace = true
 vroom-block.workspace = true
 sha2 = "0.10"
+flate2.workspace = true
+crc32fast.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
