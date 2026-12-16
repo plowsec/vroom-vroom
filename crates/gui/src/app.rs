@@ -715,7 +715,7 @@ impl App {
                 String::new(),
                 String::new(),
             ),
-            Boot::Kernel { kernel, initrd, cmdline } => (
+            Boot::Kernel { kernel, initrd, cmdline, .. } => (
                 true,
                 String::new(),
                 String::new(),

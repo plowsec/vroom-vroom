@@ -4,6 +4,7 @@
 
 pub mod acpi;
 pub mod aarch64;
+pub mod bootconfig;
 mod image;
 pub mod smbios;
 pub mod x86_64;

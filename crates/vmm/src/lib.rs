@@ -5,6 +5,7 @@
 //! through [`Vmm`] in-process or through the control socket.
 
 pub mod agent;
+mod android;
 mod audio;
 mod balloon;
 mod camera;
@@ -1283,7 +1284,7 @@ mod tests {
         let mut forged = base();
         forged.shares[0] = vroom_config::Share { path: "/".into(), tag: "work".into(), readonly: false };
         forged.shares.push(vroom_config::Share { path: "/home/me/.ssh".into(), tag: "x".into(), readonly: false });
-        forged.boot = vroom_config::Boot::Kernel { kernel: "/etc/passwd".into(), initrd: None, cmdline: String::new() };
+        forged.boot = vroom_config::Boot::Kernel { kernel: "/etc/passwd".into(), initrd: None, cmdline: String::new(), bootconfig: None };
         forged.usb.push(vroom_config::Usb { id: "05ac:1234".into(), serial: None, name: None, mode: Default::default(), readonly: false });
         let (c, gone) = restore_hardware(now.clone(), &forged).unwrap();
         assert_eq!(c.shares, now.shares);

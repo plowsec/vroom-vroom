@@ -30,7 +30,7 @@ use vroom_virtio::{pci::VirtioPci, VirtioDevice};
 
 use crate::agent::{self, Agent, ClipboardProvider};
 use crate::disks::DiskSet;
-use crate::display::{DisplayServer, FbSink, InputPipes, ViewerTx};
+use crate::display::{DisplayServer, FbSink, InputPipes, TouchPipe, ViewerTx};
 use crate::hotplug::{self, Hotplug};
 use crate::irq::{GicMsi, SpiLine};
 use crate::psci::CpuTable;
@@ -657,6 +657,74 @@ fn read_file(p: &std::path::Path, what: &str, max: u64) -> Result<Vec<u8>> {
     std::fs::read(p).map_err(|e| Error::Setup(format!("{what} {}: {e}", p.display())))
 }
 
+const NO_ANDROID_AGENT: &str = "Android has no vroom guest agent";
+
+/// `[[share]]` folders (and a resumed VM's gone ones, empty, in place).
+fn add_shares(board: &mut Board, config: &VmConfig, env: &BuildEnv) -> Result<()> {
+    let mut shares = config.shares.iter();
+    for i in 0..config.shares.len() + env.gone_shares.len() {
+        let fs = match env.gone_shares.iter().find(|(at, _)| *at == i) {
+            Some((_, s)) => Fs::removable(&s.tag).map(|(fs, _)| fs),
+            None => match shares.next() {
+                Some(s) => Fs::new(&s.tag, s.path.clone(), s.readonly),
+                None => break,
+            },
+        };
+        board.add_virtio(Box::new(fs.map_err(|e| Error::Setup(e.to_string()))?))?;
+    }
+    Ok(())
+}
+
+/// virtio disks in order, then one NVMe controller for the NVMe ones.
+fn add_disks(board: &mut Board, config: &VmConfig, disks: &DiskSet) -> Result<()> {
+    let ident = &config.identity;
+    let mut nvme_ns = Vec::new();
+    for (d, vd) in config.disks.iter().zip(&disks.disks) {
+        let i = vd.index;
+        let img: Arc<dyn vroom_block::DiskImage> = vd.image.clone();
+        match d.bus {
+            DiskBus::Virtio => {
+                let id = format!("vd{}", (b'a' + i as u8) as char);
+                let serial = format!("{}{i:04}", ident.disk_serial);
+                // A queue per vCPU: completions interrupt the vCPU that asked.
+                let queues = config.cpus.min(vroom_virtio::devices::block::MAX_QUEUES as u32) as u16;
+                board.add_virtio(Box::new(Block::new(&id, img).with_serial(&serial).with_queues(queues)))?;
+            }
+            DiskBus::Nvme => nvme_ns.push(Namespace {
+                disk: img,
+                read_only: d.readonly,
+                block_size: if d.cdrom { 2048 } else { 512 },
+            }),
+        }
+    }
+    if !nvme_ns.is_empty() {
+        let mem2 = board.mem.clone();
+        let (model, prefix, fw) = (ident.disk_model.clone(), ident.disk_serial.clone(), ident.disk_firmware.clone());
+        let ids = vendor_ids(&ident.nvme_pci_id)?;
+        board.add_pci(move |slot, intx, msi| {
+            let serial = format!("{prefix}{slot:04}");
+            Nvme::new(slot, nvme_ns, mem2, intx, msi).with_ids(&model, &serial, &fw).with_pci_ids(ids).into_shared()
+        })?;
+    }
+    Ok(())
+}
+
+/// The memory balloon, its control thread started.
+fn balloon(vm: &Arc<dyn Vm>, mem: &GuestMemory, ram_size: u64) -> vroom_virtio::devices::balloon::Balloon {
+    let ram: Vec<(u64, u64)> = mem.regions().map(|r| (r.start().raw(), r.len())).collect();
+    let (vm2, mem2) = (vm.clone(), mem.clone());
+    let release: vroom_virtio::devices::balloon::Release = Arc::new(move |gpa, len| match vm2.release_memory(&mem2, gpa, len) {
+        Ok(done) => done,
+        Err(e) => {
+            log::warn!("balloon: {e}");
+            false
+        }
+    });
+    let (dev, control) = vroom_virtio::devices::balloon::Balloon::new(ram, vroom_memory::page_size() as u64, release);
+    crate::balloon::start(control, ram_size);
+    dev
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build(
     config: &VmConfig,
@@ -724,49 +792,19 @@ pub(crate) fn build(
         let frame = crate::irq::V2mFrame::new(vm.clone());
         board.reg.add_bus_only(layout::GIC_MSI_BASE, info.msi_size, frame)?;
     }
-    board.add_virtio(Box::new(Rng::new()))?;
-    let audio = match config.sound_device() {
-        Some(dev) => Some(sound_card(&mut board, config, dev, ui.as_ref())?),
-        None => None,
-    };
-    let mut shares = config.shares.iter();
-    for i in 0..config.shares.len() + env.gone_shares.len() {
-        let fs = match env.gone_shares.iter().find(|(at, _)| *at == i) {
-            Some((_, s)) => Fs::removable(&s.tag).map(|(fs, _)| fs),
-            None => match shares.next() {
-                Some(s) => Fs::new(&s.tag, s.path.clone(), s.readonly),
-                None => break,
-            },
+    // Android: Cuttlefish's QEMU order (GPU, consoles, disks, rng,
+    // input, balloon, network), then what it hasn't. Other guests: as
+    // ever (their saved state depends on it).
+    let android = config.guest_os() == GuestOs::Android;
+    let mut audio = None;
+    if !android {
+        board.add_virtio(Box::new(Rng::new()))?;
+        audio = match config.sound_device() {
+            Some(dev) => Some(sound_card(&mut board, config, dev, ui.as_ref())?),
+            None => None,
         };
-        board.add_virtio(Box::new(fs.map_err(|e| Error::Setup(e.to_string()))?))?;
-    }
-    let mut nvme_ns = Vec::new();
-    for (d, vd) in config.disks.iter().zip(&disks.disks) {
-        let i = vd.index;
-        let img: Arc<dyn vroom_block::DiskImage> = vd.image.clone();
-        match d.bus {
-            DiskBus::Virtio => {
-                let id = format!("vd{}", (b'a' + i as u8) as char);
-                let serial = format!("{}{i:04}", ident.disk_serial);
-                // A queue per vCPU: completions interrupt the vCPU that asked.
-                let queues = config.cpus.min(vroom_virtio::devices::block::MAX_QUEUES as u32) as u16;
-                board.add_virtio(Box::new(Block::new(&id, img).with_serial(&serial).with_queues(queues)))?;
-            }
-            DiskBus::Nvme => nvme_ns.push(Namespace {
-                disk: img,
-                read_only: d.readonly,
-                block_size: if d.cdrom { 2048 } else { 512 },
-            }),
-        }
-    }
-    if !nvme_ns.is_empty() {
-        let mem2 = mem.clone();
-        let (model, prefix, fw) = (ident.disk_model.clone(), ident.disk_serial.clone(), ident.disk_firmware.clone());
-        let ids = vendor_ids(&ident.nvme_pci_id)?;
-        board.add_pci(move |slot, intx, msi| {
-            let serial = format!("{prefix}{slot:04}");
-            Nvme::new(slot, nvme_ns, mem2, intx, msi).with_ids(&model, &serial, &fw).with_pci_ids(ids).into_shared()
-        })?;
+        add_shares(&mut board, config, env)?;
+        add_disks(&mut board, config, disks)?;
     }
 
     // Display. UEFI always gets ramfb (firmware / installer screen);
@@ -817,6 +855,12 @@ pub(crate) fn build(
             }
         }
     }
+    if android {
+        // hvc0.. (kernel log, logcat...): see android::HVC.
+        board.add_virtio(Box::new(Console::with_ports(crate::android::hvc_ports(&env.state_dir)?)?))?;
+        add_disks(&mut board, config, disks)?;
+        board.add_virtio(Box::new(Rng::new()))?;
+    }
     // Hardware video decoding: a V4L2 decoder whose work happens in the
     // video helper (VideoToolbox, sandboxed on its own).
     // Encoding: a second device, a V4L2 encoder, and a helper of its own.
@@ -843,7 +887,8 @@ pub(crate) fn build(
     } else {
         None
     };
-    if (screen.is_some() && board.use_pci) || !config.usb.is_empty() || camera.is_some() {
+    // Android takes virtio-input on PCI too: no USB controller for it.
+    if (screen.is_some() && board.use_pci && !android) || !config.usb.is_empty() || camera.is_some() {
         let mut helpers = Vec::new();
         let mut links = Vec::new();
         for u in &config.usb {
@@ -877,31 +922,50 @@ pub(crate) fn build(
         }
     }
     if screen.is_some() {
-        if board.use_pci {
-            input = Some(InputPipes { kbd: None, tablet: None, usb: xhci });
+        if android {
+            // The pointer is a finger (Cuttlefish's touchscreen name: its
+            // idc makes it a touchscreen whatever Android guesses).
+            let (kbd_host, kbd_dev) = UnixDatagram::pair()?;
+            let (touch_host, touch_dev) = UnixDatagram::pair()?;
+            let (m, v) = (&ident.usb_manufacturer, ident.usb_vendor_id);
+            board.add_virtio(Box::new(Input::new(InputKind::Keyboard, kbd_dev).with_ids(&format!("{m} Keyboard"), v)))?;
+            board.add_virtio(Box::new(Input::new(InputKind::Touchscreen, touch_dev).with_ids(crate::android::TOUCH_NAME, v)))?;
+            input = Some(InputPipes { kbd: Some(kbd_host), touch: Some(TouchPipe::new(touch_host)), ..InputPipes::none() });
+        } else if board.use_pci {
+            input = Some(InputPipes { usb: xhci, ..InputPipes::none() });
         } else {
             let (kbd_host, kbd_dev) = UnixDatagram::pair()?;
             let (tab_host, tab_dev) = UnixDatagram::pair()?;
             let (m, v) = (&ident.usb_manufacturer, ident.usb_vendor_id);
             board.add_virtio(Box::new(Input::new(InputKind::Keyboard, kbd_dev).with_ids(&format!("{m} Keyboard"), v)))?;
             board.add_virtio(Box::new(Input::new(InputKind::Tablet, tab_dev).with_ids(&format!("{m} Tablet"), v)))?;
-            input = Some(InputPipes { kbd: Some(kbd_host), tablet: Some(tab_host), usb: None });
+            input = Some(InputPipes { kbd: Some(kbd_host), tablet: Some(tab_host), ..InputPipes::none() });
         }
     }
+    if android && config.balloon {
+        board.add_virtio(Box::new(balloon(&vm, &mem, ram_size)))?;
+    }
 
-    // Guest agent channel: /dev/virtio-ports/<agent_port> in the guest.
-    let (host_end, dev_end) = UnixStream::pair()?;
-    board.add_virtio(Box::new(Console::new(vec![(ident.agent_port.clone(), dev_end)])?))?;
-    let clipboard = match &ui {
-        Some(ds) => Some(ds.clipboard()),
-        None => clipboard,
-    };
-    let max_pixels = if config.guest_os() == GuestOs::Windows { agent::WINDOWS_MAX_PIXELS } else { 0 };
     let viewer = ui.as_ref().map(|d| d.tx());
-    let screen_ctl = agent::Screen { heads, max_pixels, gpu3d: config.display.gpu == Gpu::Virtio3d, viewer: viewer.clone() };
-    let agent = agent::spawn(host_end, config.clipboard.clone(), clipboard, screen_ctl)?;
-    // A clone's first boot: its guest takes a name and machine ID of its own.
-    crate::reidentify::start(&env.state_dir, config.guest_os(), agent.clone());
+    let agent = if android {
+        // No vroom agent in Android: no port, and nothing waits for one
+        // (`vroom guest` says so; the display keeps its size).
+        Agent::unavailable(NO_ANDROID_AGENT)
+    } else {
+        // Guest agent channel: /dev/virtio-ports/<agent_port> in the guest.
+        let (host_end, dev_end) = UnixStream::pair()?;
+        board.add_virtio(Box::new(Console::new(vec![(ident.agent_port.clone(), dev_end)])?))?;
+        let clipboard = match &ui {
+            Some(ds) => Some(ds.clipboard()),
+            None => clipboard,
+        };
+        let max_pixels = if config.guest_os() == GuestOs::Windows { agent::WINDOWS_MAX_PIXELS } else { 0 };
+        let screen_ctl = agent::Screen { heads, max_pixels, gpu3d: config.display.gpu == Gpu::Virtio3d, viewer: viewer.clone() };
+        let agent = agent::spawn(host_end, config.clipboard.clone(), clipboard, screen_ctl)?;
+        // A clone's first boot: its guest takes a name and machine ID of its own.
+        crate::reidentify::start(&env.state_dir, config.guest_os(), agent.clone());
+        agent
+    };
     // `vroom guest exec` reaches the guest agent through it.
     match user_socket(&env.state_dir, "ctl", crate::control::CONTROL_FILE) {
         Ok(l) => crate::control::serve(l, agent.clone())?,
@@ -936,6 +1000,13 @@ pub(crate) fn build(
             None => board.add_virtio(Box::new(dev))?,
         }
         nets.push(p.net);
+    }
+    if android {
+        audio = match config.sound_device() {
+            Some(dev) => Some(sound_card(&mut board, config, dev, ui.as_ref())?),
+            None => None,
+        };
+        add_shares(&mut board, config, env)?;
     }
     // Removable shares for USB disks' files (no hotplug: there from the
     // start; a resumed VM has as many as it was saved with).
@@ -999,18 +1070,8 @@ pub(crate) fn build(
     for fs in usb_files {
         board.add_virtio(Box::new(fs))?;
     }
-    if config.balloon {
-        let ram: Vec<(u64, u64)> = mem.regions().map(|r| (r.start().raw(), r.len())).collect();
-        let (vm2, mem2) = (vm.clone(), mem.clone());
-        let release: vroom_virtio::devices::balloon::Release = Arc::new(move |gpa, len| match vm2.release_memory(&mem2, gpa, len) {
-            Ok(done) => done,
-            Err(e) => {
-                log::warn!("balloon: {e}");
-                false
-            }
-        });
-        let (dev, control) = vroom_virtio::devices::balloon::Balloon::new(ram, vroom_memory::page_size() as u64, release);
-        crate::balloon::start(control, ram_size);
+    if config.balloon && !android {
+        let dev = balloon(&vm, &mem, ram_size);
         if board.use_pci {
             board.after_ports.push(Box::new(dev));
         } else if let Err(e) = board.add_virtio(Box::new(dev)) {
@@ -1047,17 +1108,25 @@ pub(crate) fn build(
         model: ident.dt_model.clone(),
     };
     let boot = match &config.boot {
-        Boot::Kernel { kernel, initrd, cmdline } => {
+        Boot::Kernel { kernel, initrd, cmdline, bootconfig } => {
             let kernel = read_file(kernel, "kernel", 1 << 30)?;
-            let initrd = match initrd {
+            let mut initrd = match initrd {
                 Some(p) => Some(read_file(p, "initrd", ram_size / 2)?),
                 None => None,
             };
+            let mut cmdline = cmdline.clone();
+            if let Some(p) = bootconfig {
+                // The config said it needs an initrd.
+                let Some(i) = initrd.as_mut() else { return Err(Error::Setup("boot.bootconfig needs an initrd".into())) };
+                let text = read_file(p, "bootconfig", crate::android::BOOTCONFIG_MAX)?;
+                vroom_arch::bootconfig::append(i, &text).map_err(|e| Error::Setup(format!("{}: {e}", p.display())))?;
+                cmdline = crate::android::cmdline_with_bootconfig(&cmdline);
+            }
             BootImage::Kernel {
                 kernel,
                 initrd,
                 ram: (layout::RAM_BASE, ram_size),
-                fdt_cfg: fdt_base(fdt_devices, cmdline.clone()),
+                fdt_cfg: fdt_base(fdt_devices, cmdline),
             }
         }
         Boot::Uefi { firmware, vars, secure_boot } => {

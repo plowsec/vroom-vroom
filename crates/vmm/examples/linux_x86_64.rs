@@ -187,7 +187,7 @@ mod native {
         }
         let mut config = VmConfig::from_toml("name='native-vmm-linux'\ncpus=1\nmemory_mib=512\nballoon=false\n[clipboard]\nhost_to_guest=false\nguest_to_host=false\n[boot]\ntype='kernel'\nkernel='unused'\n")
             .map_err(|e| e.to_string())?;
-        config.boot = Boot::Kernel { kernel: args[1].as_str().into(), initrd: Some(args[2].as_str().into()), cmdline: CMDLINE.into() };
+        config.boot = Boot::Kernel { kernel: args[1].as_str().into(), initrd: Some(args[2].as_str().into()), cmdline: CMDLINE.into(), bootconfig: None };
         let hv = vroom_hv::default_hypervisor().map_err(|e| e.to_string())?;
         let mut vm = Vmm::start(config, hv, VmmOptions {
             serial_out: Box::new(SerialSink(evidence.clone())), start: StartMode::BootPaused,

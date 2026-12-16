@@ -64,7 +64,7 @@ pub(crate) fn prepare(config: &VmConfig, hv: &dyn Hypervisor, opts: &VmmOptions)
     {
         return Err(unsupported("requires a Linux guest, default identity/transport and stdio serial output"));
     }
-    let Boot::Kernel { kernel, initrd: Some(initrd), cmdline } = &config.boot else {
+    let Boot::Kernel { kernel, initrd: Some(initrd), cmdline, bootconfig: None } = &config.boot else {
         return Err(unsupported("requires direct Linux kernel boot with an initramfs; firmware is unavailable"));
     };
     if cmdline != CMDLINE {

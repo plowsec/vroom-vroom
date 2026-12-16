@@ -445,6 +445,9 @@ pub enum GuestOs {
     Alpine,
     Linux,
     Other,
+    /// Android (Cuttlefish images): direct kernel boot on PCI, hvc
+    /// consoles, a touchscreen. Never guessed for a VM: set it.
+    Android,
 }
 
 impl GuestOs {
@@ -460,11 +463,13 @@ impl GuestOs {
             GuestOs::Alpine => "Alpine",
             GuestOs::Linux => "Linux",
             GuestOs::Other => "Other",
+            GuestOs::Android => "Android",
         }
     }
 
+    /// A Linux distribution (Android's userland isn't one).
     pub fn is_linux(self) -> bool {
-        !matches!(self, GuestOs::Windows | GuestOs::Other)
+        !matches!(self, GuestOs::Windows | GuestOs::Other | GuestOs::Android)
     }
 
     /// Best guess from a file name ("ubuntu-24.04-arm64.iso", "Win11_ARM64.iso").
@@ -474,6 +479,8 @@ impl GuestOs {
         let windows = has("windows") || n.starts_with("win") || ["win1", "-win", "_win", " win"].iter().any(|k| has(k));
         Some(if windows {
             GuestOs::Windows
+        } else if ["android", "cuttlefish", "aosp"].iter().any(|k| has(k)) {
+            GuestOs::Android
         } else if ["ubuntu", "noble", "jammy", "focal", "oracular", "plucky", "questing"].iter().any(|k| has(k)) {
             GuestOs::Ubuntu
         } else if has("debian") {
@@ -539,6 +546,10 @@ pub enum Boot {
         initrd: Option<PathBuf>,
         #[serde(default)]
         cmdline: String,
+        /// A text file appended to the initrd as a Linux bootconfig
+        /// (`/proc/bootconfig`): what Android's bootloader adds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bootconfig: Option<PathBuf>,
     },
     /// UEFI firmware (needed for Windows and installer ISOs).
     Uefi {
@@ -1073,14 +1084,16 @@ impl VmConfig {
         if let Some(o) = self.os {
             return o;
         }
-        if let Some(o) = GuestOs::guess(&self.name) {
+        // Android changes the board: only when the file says so.
+        let guess = |n: &str| GuestOs::guess(n).filter(|o| *o != GuestOs::Android);
+        if let Some(o) = guess(&self.name) {
             return o;
         }
         // Installer and image names usually say ("noble.img", "Win11.iso").
         for d in &self.disks {
             let file = d.path.file_name();
             let dir = d.path.parent().and_then(Path::file_name);
-            if let Some(o) = [file, dir].into_iter().flatten().find_map(|n| GuestOs::guess(&n.to_string_lossy())) {
+            if let Some(o) = [file, dir].into_iter().flatten().find_map(|n| guess(&n.to_string_lossy())) {
                 return o;
             }
         }
@@ -1147,10 +1160,13 @@ impl VmConfig {
     /// Every host path the file names.
     pub fn each_path(&mut self, mut fix: impl FnMut(&mut PathBuf)) {
         match &mut self.boot {
-            Boot::Kernel { kernel, initrd, .. } => {
+            Boot::Kernel { kernel, initrd, bootconfig, .. } => {
                 fix(kernel);
                 if let Some(i) = initrd {
                     fix(i);
+                }
+                if let Some(b) = bootconfig {
+                    fix(b);
                 }
             }
             Boot::Uefi { firmware, vars, .. } => {
@@ -1281,9 +1297,20 @@ impl VmConfig {
                 return bad(format!("usb {} listed twice", u.id));
             }
         }
-        if let Boot::Kernel { cmdline, .. } = &self.boot {
+        if let Boot::Kernel { cmdline, initrd, bootconfig, .. } = &self.boot {
             if cmdline.len() > 2048 {
                 return bad("cmdline too long".into());
+            }
+            if bootconfig.is_some() && initrd.is_none() {
+                return bad("boot.bootconfig needs an initrd (it is appended to it)".into());
+            }
+        }
+        if self.os == Some(GuestOs::Android) {
+            if !matches!(self.boot, Boot::Kernel { .. }) {
+                return bad("os = \"android\" needs [boot] type = \"kernel\" (direct kernel boot)".into());
+            }
+            if self.virtio_transport != Transport::Pci {
+                return bad("os = \"android\" needs virtio_transport = \"pci\" (androidboot.boot_devices=3f000000.pcie)".into());
             }
         }
         for d in &self.disks {
@@ -1712,5 +1739,39 @@ guest_to_host = false
         let raw = with.replace("backing =", "format = \"raw\"\nbacking =");
         assert!(VmConfig::from_toml(&raw).is_err());
         assert!(VmConfig::from_toml(&with.replace("backing =", "backing_file =")).is_err(), "unknown key");
+    }
+
+    #[test]
+    fn android() {
+        use super::*;
+        let vm = |extra: &str, boot: &str| VmConfig::from_toml(&format!("name = \"phone\"\nos = \"android\"\n{extra}[boot]\n{boot}"));
+        let kernel = "type = \"kernel\"\nkernel = \"k\"\ninitrd = \"i\"\ncmdline = \"console=hvc0\"\nbootconfig = \"bc.txt\"\n";
+        let c = vm("virtio_transport = \"pci\"\n", kernel).unwrap();
+        assert_eq!(c.guest_os(), GuestOs::Android);
+        assert!(c.use_pci() && !c.guest_os().is_linux());
+        assert!(matches!(&c.boot, Boot::Kernel { bootconfig: Some(b), .. } if b == Path::new("bc.txt")));
+        // Paths: relative to the file, like the others.
+        let mut r = c.clone();
+        r.rebase_paths(Path::new("/vms"));
+        assert!(matches!(&r.boot, Boot::Kernel { bootconfig: Some(b), .. } if b == Path::new("/vms/bc.txt")));
+        // Written back as it came.
+        assert_eq!(VmConfig::from_toml(&c.to_toml().unwrap()).unwrap(), c);
+        let e = |r: Result<VmConfig>| r.unwrap_err().to_string();
+        assert!(e(vm("", kernel)).contains("virtio_transport = \"pci\""));
+        assert!(e(vm("virtio_transport = \"mmio\"\n", kernel)).contains("pci"));
+        assert!(e(vm("virtio_transport = \"pci\"\n", "type = \"uefi\"\nvars = \"v.fd\"\n")).contains("kernel"));
+        assert!(e(vm("virtio_transport = \"pci\"\n", "type = \"kernel\"\nkernel = \"k\"\nbootconfig = \"bc\"\n")).contains("needs an initrd"));
+        assert!(e(vm("virtio_transport = \"pci\"\n", &format!("{kernel}boot_config = \"x\"\n"))).contains("unknown field"));
+        assert!(e(VmConfig::from_toml("name = \"p\"\nos = \"androidd\"\n[boot]\ntype = \"kernel\"\nkernel = \"k\"\n")).contains("unknown variant"));
+        // No bootconfig: the key isn't written.
+        let plain = VmConfig::from_toml("name = \"p\"\n[boot]\ntype = \"kernel\"\nkernel = \"k\"\n").unwrap();
+        assert!(!plain.to_toml().unwrap().contains("bootconfig"));
+        // Guessed from names for new VMs, never for a VM's board.
+        assert_eq!(GuestOs::guess("aosp_cf_arm64_phone-img.zip"), Some(GuestOs::Android));
+        assert_eq!(GuestOs::guess("cuttlefish"), Some(GuestOs::Android));
+        let named = VmConfig::from_toml("name = \"android-dev\"\nvirtio_transport = \"pci\"\n[boot]\ntype = \"kernel\"\nkernel = \"k\"\n").unwrap();
+        assert_eq!(named.guest_os(), GuestOs::Linux);
+        let uefi = VmConfig::from_toml("name = \"android-x\"\n[boot]\ntype = \"uefi\"\nvars = \"v\"\n").unwrap();
+        assert_ne!(uefi.guest_os(), GuestOs::Android);
     }
 }

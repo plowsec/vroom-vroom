@@ -126,7 +126,7 @@ pub fn set(c: &mut VmConfig, key: &str, v: &str, default_iface: Option<&str>) ->
             let kernel = choice(v, 2, "boot")? == 1;
             match (&c.boot, kernel) {
                 (Boot::Uefi { .. }, true) => {
-                    c.boot = Boot::Kernel { kernel: PathBuf::new(), initrd: None, cmdline: "console=ttyAMA0 root=/dev/vda1".into() }
+                    c.boot = Boot::Kernel { kernel: PathBuf::new(), initrd: None, cmdline: "console=ttyAMA0 root=/dev/vda1".into(), bootconfig: None }
                 }
                 (Boot::Kernel { .. }, false) => {
                     c.boot = Boot::Uefi { firmware: None, vars: PathBuf::from(format!("{}.state/efivars.fd", c.name)), secure_boot: false }
@@ -143,7 +143,7 @@ pub fn set(c: &mut VmConfig, key: &str, v: &str, default_iface: Option<&str>) ->
             _ => return Err("not a UEFI VM".into()),
         },
         ["boot", f @ ("kernel" | "initrd" | "cmdline")] => match &mut c.boot {
-            Boot::Kernel { kernel, initrd, cmdline } => match *f {
+            Boot::Kernel { kernel, initrd, cmdline, .. } => match *f {
                 "kernel" => *kernel = PathBuf::from(v.trim()),
                 "initrd" => *initrd = opt_path(v),
                 _ => *cmdline = v.to_string(),

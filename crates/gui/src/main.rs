@@ -43,6 +43,7 @@ pub fn os_id(os: GuestOs) -> &'static str {
         GuestOs::Alpine => "alpine",
         GuestOs::Linux => "linux",
         GuestOs::Other => "other",
+        GuestOs::Android => "android",
     }
 }
 
