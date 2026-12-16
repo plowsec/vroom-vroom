@@ -173,14 +173,17 @@ pub struct Nic {
     pub adb_port: Option<u16>,
 }
 
-/// The NICs a Cuttlefish phone has, in PCI order: net0 the mobile
-/// network (the RIL's), net1 ethernet (DHCP), net2 the one virt_wifi
-/// sits on (Wi-Fi in Android).
+/// The NICs a Cuttlefish phone has, in PCI order (eth0, eth1, eth2):
+/// eth0 is renamed buried_eth0 (the RIL's; unused without a modem
+/// simulator); eth1 is a restricted Ethernet (no default network, no
+/// DHCP); eth2 is the internet: DHCP as Ethernet (setup_wifi can't move
+/// it under virt_wifi: SELinux denies it RTM_SETLINK on this build), or
+/// under wlan0 if it could. adb goes there.
 pub fn nics(adb_port: u16) -> Vec<Nic> {
     vec![
-        Nic { role: "mobile data (the RIL's; Android calls it buried_eth0)", adb_port: None },
-        Nic { role: "ethernet (DHCP): internet and adb", adb_port: Some(adb_port) },
-        Nic { role: "Wi-Fi (virt_wifi on top of it)", adb_port: None },
+        Nic { role: "eth0: renamed buried_eth0, the RIL's (unused)", adb_port: None },
+        Nic { role: "eth1: restricted Ethernet (not brought up)", adb_port: None },
+        Nic { role: "eth2: DHCP, the internet, adb", adb_port: Some(adb_port) },
     ]
 }
 

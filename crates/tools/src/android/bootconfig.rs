@@ -143,6 +143,13 @@ pub fn params(vendor: &str, k: &Knobs) -> Result<Vec<(String, String)>, String> 
     set("androidboot.vendor.apex.com.google.emulated.camera.provider.hal", "com.google.emulated.camera.provider.hal");
     set("androidboot.wifi_impl", "virt_wifi");
     set("androidboot.cuttlefish_service_bluetooth_checker", "false");
+    // Without these two, HALs abort in a loop: the lights HAL binds vsock
+    // port 0 (EACCES: reserved) and system_server waits for it forever;
+    // the Thread network HAL checks node_id > 0. The lights HAL only
+    // listens; no vsock device is needed.
+    set("androidboot.vsock_lights_port", "6900");
+    set("androidboot.vsock_lights_cid", "3");
+    set("androidboot.openthread_node_id", "1");
     for (key, val) in &k.extra {
         set(key, val);
     }
