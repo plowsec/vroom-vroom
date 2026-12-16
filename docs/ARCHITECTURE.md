@@ -126,7 +126,15 @@ QEMU-virt compatible map, so stock EDK2 (`edk2-aarch64-code.fd`) works:
 | 0x70_0000_0000 | virtio shared memory windows (GPU host-visible memory) |
 
 - UEFI: ACPI (MADT, GTDT, SPCR, MCFG, DSDT with PCI and virtio devices) and SMBIOS via fw_cfg.
-- Direct kernel boot: FDT.
+- Direct kernel boot: FDT. `[boot] bootconfig`: appended to the initrd at each load (`arch::bootconfig`).
+- Device order = PCI slots / MMIO slots = the guest's layout; saved VMs depend on it. Other guests: rng, sound, shares, disks, GPU, media, xHCI, input, agent console, nets, extra GPUs, USB file shares, balloon, hot plug ports.
+- Android (`os = "android"`, `vmm/src/android.rs`): Cuttlefish's QEMU order: GPU, console (32 console ports: hvc0..31), disks, rng, virtio keyboard + touchscreen (no xHCI for input), balloon, nets, then sound, shares, hot plug ports. No agent port (`Agent::unavailable`): no reidentify, no tools button, display size fixed.
+
+### virtio-console
+
+- MULTIPORT; up to 63 ports (`worker::MAX_QUEUES` = 128 queues). Named ports (`/dev/virtio-ports/<name>`, the agent) or console ports (`CONSOLE_PORT` sent at `PORT_READY` → `/dev/hvcN` in port order).
+- Sinks per port: `Pipe` (unix stream, both ways, 1 MiB backpressure each way), `File` (append, capped, emptied past the cap), `Null` (dropped). File and null take every buffer at once: a Linux console write spins until the buffer comes back.
+- Snapshot: guest-open flag per port, same format as before console ports.
 
 ### PCI hot plug
 

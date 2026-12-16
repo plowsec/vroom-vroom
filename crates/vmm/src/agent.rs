@@ -262,8 +262,8 @@ impl Agent {
         let _ = self.tx.send(cmd);
     }
 
-    /// A board without an agent transport: no socket or service thread.
-    #[allow(dead_code)] // Used when a board without virtio-serial is enabled.
+    /// A board without an agent transport (x86, Android): no socket or
+    /// service thread.
     pub(crate) fn unavailable(why: &'static str) -> Self {
         let (tx, rx) = mpsc::channel();
         drop(rx);

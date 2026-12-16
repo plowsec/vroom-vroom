@@ -182,7 +182,7 @@ fn wire(ui: &AppWindow) {
 }
 
 pub fn os_index(os: GuestOs) -> i32 {
-    GuestOs::ALL.iter().position(|o| *o == os).unwrap_or(0) as i32
+    GuestOs::EVERY.iter().position(|o| *o == os).unwrap_or(0) as i32
 }
 
 fn s(x: impl Into<SharedString>) -> SharedString {
@@ -715,7 +715,7 @@ impl App {
                 String::new(),
                 String::new(),
             ),
-            Boot::Kernel { kernel, initrd, cmdline } => (
+            Boot::Kernel { kernel, initrd, cmdline, .. } => (
                 true,
                 String::new(),
                 String::new(),
@@ -2260,6 +2260,7 @@ impl App {
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|n| GuestOs::guess(&n.to_string_lossy()))
+            .filter(|o| GuestOs::ALL.contains(o))
             .unwrap_or(GuestOs::Ubuntu);
         self.installer = installer;
         self.ui.set_newvm_error(s(""));

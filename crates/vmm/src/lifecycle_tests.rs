@@ -254,6 +254,7 @@ fn fixture(
         kernel: path,
         initrd: None,
         cmdline: String::new(),
+        bootconfig: None,
     };
     let opts = VmmOptions {
         serial_out: Box::new(std::io::sink()),

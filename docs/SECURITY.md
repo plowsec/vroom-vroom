@@ -17,6 +17,7 @@ Out of scope: malicious host; CPU side channels (Spectre-class: hypervisor's and
 - Unsafe only in `hv`, `memory`, `sandbox`, `gpu3d`, `ipc`, `usb` (libusb, loaded by the USB helper only; IOKit listing) and a few FFI shims (VideoToolbox in the video helper among them), each with `// SAFETY:` notes.
 - Guest memory only via bounds-checked `GuestMemory`; no raw pointers into guest RAM in device code.
 - Every guest value validated: virtqueue rings (loops, sizes, indirect tables), NVMe PRP lists, xHCI rings and contexts, GPU resources (sizes, counts, rects, backing entries), qcow2 headers and L1/L2 tables, network packets, agent messages (size caps, UTF-8).
+- Console ports: log files capped (64 MiB, then emptied), opened before the sandbox with `O_NOFOLLOW`, one link only; null ports buffer nothing; control replies queued per guest request capped.
 - Hard caps on guest-driven allocation: GPU resource memory, pending fences, queue sizes, NAT connections and buffers (~80 MiB max), fragment memory, disk requests in flight.
 - Strict config: unknown keys are errors. `vroom check` (and every start) flags risky valid choices: sandbox off, writable or home-wide shares, LAN-reachable port forwards, host loopback open, bridged networking.
 - Logging capped at 50 lines/s (errors excepted): a guest can't flood the terminal or fill a log disk.

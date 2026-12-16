@@ -99,7 +99,7 @@ fn fixture(root: &Path) -> (VmConfig, VmmOptions, Arc<TestHv>, Arc<Probe>) {
     let kernel = root.join("kernel"); let initrd = root.join("initrd");
     std::fs::write(&kernel, image()).unwrap(); std::fs::write(&initrd, b"test fixture, not an executable initramfs").unwrap();
     let mut c = VmConfig::from_toml("name='x64-reference'\ncpus=1\nmemory_mib=512\nballoon=false\n[clipboard]\nhost_to_guest=false\nguest_to_host=false\n[boot]\ntype='kernel'\nkernel='unused'\n").unwrap();
-    c.boot = Boot::Kernel { kernel, initrd: Some(initrd), cmdline: machine_x86::CMDLINE.into() };
+    c.boot = Boot::Kernel { kernel, initrd: Some(initrd), cmdline: machine_x86::CMDLINE.into(), bootconfig: None };
     let o = VmmOptions { serial_out: Box::new(io::sink()), start: StartMode::BootPaused, clipboard: None, ui: None, state_dir: root.join("state"), sandbox: true };
     let p = Arc::new(Probe::default()); (c, o, Arc::new(TestHv(p.clone())), p)
 }

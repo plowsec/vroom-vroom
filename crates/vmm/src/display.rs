@@ -560,14 +560,45 @@ pub(crate) struct DisplayServer {
 pub(crate) struct InputPipes {
     pub kbd: Option<UnixDatagram>,
     pub tablet: Option<UnixDatagram>,
+    /// A touchscreen instead of the tablet (Android): the pointer is a
+    /// finger.
+    pub touch: Option<TouchPipe>,
     /// USB HID (xHCI) instead of virtio-input. Exactly one path is used
     /// so guests never see doubled keystrokes.
     pub usb: Option<Arc<Mutex<Xhci>>>,
 }
 
 impl InputPipes {
-    fn none() -> Self {
-        InputPipes { kbd: None, tablet: None, usb: None }
+    pub fn none() -> Self {
+        InputPipes { kbd: None, tablet: None, touch: None, usb: None }
+    }
+}
+
+/// The touchscreen's socket and where the finger is.
+pub(crate) struct TouchPipe {
+    sock: UnixDatagram,
+    touch: Mutex<ev::Touch>,
+}
+
+impl TouchPipe {
+    pub fn new(sock: UnixDatagram) -> Self {
+        TouchPipe { sock, touch: Mutex::default() }
+    }
+
+    /// Left button = finger; the other buttons and the wheel do nothing
+    /// (a wheel made into swipes would fling: Android takes speed from
+    /// a few points).
+    fn handle(&self, m: &ToVmm) {
+        let mut t = self.touch.lock().unwrap_or_else(|e| e.into_inner());
+        let evs = match *m {
+            ToVmm::Pointer { x, y } => t.moved(x, y),
+            ToVmm::Button { code: ev::BTN_LEFT, down } => t.press(down),
+            _ => return,
+        };
+        drop(t);
+        if !evs.is_empty() {
+            send_events(Some(&self.sock), &evs);
+        }
     }
 }
 
@@ -941,7 +972,7 @@ fn place(modes: &[(u32, u32)], head: usize, x: u16, y: u16) -> (u16, u16) {
     (gx.min(max) as u16, gy.min(max) as u16)
 }
 
-fn send_events(sock: &Option<UnixDatagram>, evs: &[[u8; 8]]) {
+fn send_events(sock: Option<&UnixDatagram>, evs: &[[u8; 8]]) {
     let Some(sock) = sock else { return };
     let mut b = Vec::with_capacity(evs.len() * 8);
     for e in evs {
@@ -964,19 +995,23 @@ fn handle(
         usb.lock().unwrap_or_else(|e| e.into_inner()).input(ev);
         return;
     }
+    if let (Some(t), ToVmm::Pointer { .. } | ToVmm::Button { .. } | ToVmm::Wheel { .. }) = (&input.touch, &m) {
+        t.handle(&m);
+        return;
+    }
     match m {
         ToVmm::Key { code, down } => {
             if code < 249 {
-                send_events(&input.kbd, &[event(ev::EV_KEY, code, down as i32), syn]);
+                send_events(input.kbd.as_ref(), &[event(ev::EV_KEY, code, down as i32), syn]);
             }
         }
         ToVmm::Pointer { x, y } => send_events(
-            &input.tablet,
+            input.tablet.as_ref(),
             &[event(ev::EV_ABS, ev::ABS_X, x as i32), event(ev::EV_ABS, ev::ABS_Y, y as i32), syn],
         ),
         ToVmm::Button { code, down } => {
             if matches!(code, ev::BTN_LEFT | ev::BTN_RIGHT | ev::BTN_MIDDLE) {
-                send_events(&input.tablet, &[event(ev::EV_KEY, code, down as i32), syn]);
+                send_events(input.tablet.as_ref(), &[event(ev::EV_KEY, code, down as i32), syn]);
             }
         }
         ToVmm::Wheel { dx, dy } => {
@@ -988,7 +1023,7 @@ fn handle(
                 e.push(event(ev::EV_REL, ev::REL_HWHEEL, dx as i32));
             }
             e.push(syn);
-            send_events(&input.tablet, &e);
+            send_events(input.tablet.as_ref(), &e);
         }
         ToVmm::Resize { width, height, scale } => {
             log::debug!("display: viewer asks for {width}x{height} at {scale}%");
@@ -1098,6 +1133,42 @@ mod tests {
         let mut v = vec![0u32; (w * h) as usize];
         sink.fb.read_into_on(sink.head, w, h, &mut v);
         v[0]
+    }
+
+    /// Android: a left click and drag is one finger on the touchscreen;
+    /// other buttons and the wheel reach nothing; keys still type.
+    #[test]
+    fn the_pointer_is_a_finger_on_android() {
+        let (host, guest) = UnixDatagram::pair().unwrap();
+        let (kbd, kbd_guest) = UnixDatagram::pair().unwrap();
+        guest.set_nonblocking(true).unwrap();
+        let input = InputPipes { kbd: Some(kbd), touch: Some(TouchPipe::new(host)), ..InputPipes::none() };
+        let agent = Agent::unavailable("none");
+        let (events, _rx) = std::sync::mpsc::channel();
+        let latest = Arc::new(Mutex::new(None));
+        let go = |m| handle(m, Some(&input), &agent, &events, &latest);
+        let got = || {
+            let mut all = Vec::new();
+            let mut b = [0u8; 4096];
+            while let Ok(n) = guest.recv(&mut b) {
+                all.extend(b[..n].chunks(8).map(|c| <[u8; 8]>::try_from(c).unwrap()));
+            }
+            all
+        };
+        go(ToVmm::Pointer { x: 10, y: 20 });
+        go(ToVmm::Button { code: ev::BTN_RIGHT, down: true });
+        go(ToVmm::Wheel { dx: 0, dy: 3 });
+        assert!(got().is_empty(), "hover, right button, wheel: nothing");
+        go(ToVmm::Button { code: ev::BTN_LEFT, down: true });
+        let down = got();
+        assert!(down.contains(&event(ev::EV_KEY, ev::BTN_TOUCH, 1)) && down.contains(&event(ev::EV_ABS, ev::ABS_MT_POSITION_X, 10)));
+        go(ToVmm::Pointer { x: 30, y: 40 });
+        assert!(got().contains(&event(ev::EV_ABS, ev::ABS_MT_POSITION_Y, 40)));
+        go(ToVmm::Button { code: ev::BTN_LEFT, down: false });
+        assert!(got().contains(&event(ev::EV_ABS, ev::ABS_MT_TRACKING_ID, -1)));
+        go(ToVmm::Key { code: 30, down: true });
+        let mut b = [0u8; 64];
+        assert_eq!(kbd_guest.recv(&mut b).unwrap(), 16);
     }
 
     #[test]

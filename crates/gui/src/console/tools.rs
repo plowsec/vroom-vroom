@@ -108,7 +108,7 @@ impl Console {
     }
 
     pub(super) fn tools_tick(&mut self, now: Instant) {
-        if self.state != VmState::Running {
+        if self.state != VmState::Running || self.no_tools {
             return;
         }
         match &self.tools.state {

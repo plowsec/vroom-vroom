@@ -706,7 +706,7 @@ export component SettingsPanel inherits Rectangle {
                         key: "os";
                         Select {
                             width: 130px;
-                            options: ["Ubuntu", "Windows", "Debian", "Fedora", "Alpine", "Linux", "Other"];
+                            options: ["Ubuntu", "Windows", "Debian", "Fedora", "Alpine", "Linux", "Other", "Android"];
                             current: root.s.os-index;
                             selected(i) => { Bus.set("os", i); }
                         }

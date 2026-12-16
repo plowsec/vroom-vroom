@@ -22,6 +22,9 @@ pub const BACKEND_TOKEN_BASE: usize = 64;
 pub const RESUME_TOKEN: usize = usize::MAX - 1;
 /// Passed to `backend_ready` after a [`Poker::poke`].
 pub const POKE_TOKEN: usize = usize::MAX - 2;
+/// Most queues a device may have (kick and interrupt bitmaps).
+pub const MAX_QUEUES: usize = 128;
+const KICK_WORDS: usize = MAX_QUEUES / 64;
 
 /// Queues + memory + interrupt, as seen by a handler.
 pub struct QueueCtx {
@@ -30,7 +33,7 @@ pub struct QueueCtx {
     pub irq: Arc<dyn VirtioInterrupt>,
     pub features: u64,
     /// Queues with used entries not yet signalled.
-    pending_irq: u64,
+    pending_irq: u128,
 }
 
 impl std::fmt::Debug for QueueCtx {
@@ -51,7 +54,9 @@ impl QueueCtx {
             log::warn!("add_used q{q}: {e}");
             return;
         }
-        self.pending_irq |= 1 << q;
+        if q < MAX_QUEUES {
+            self.pending_irq |= 1 << q;
+        }
     }
 
     /// Send interrupts for queues that got used entries (respecting
@@ -132,7 +137,8 @@ pub fn outstanding() -> usize {
 struct Signals {
     /// This worker's share of `OUTSTANDING`.
     outstanding: AtomicUsize,
-    kicks: AtomicU64,
+    /// A bit per queue, `KICK_WORDS` words.
+    kicks: [AtomicU64; KICK_WORDS],
     poked: AtomicBool,
     stop: AtomicBool,
     /// [`Worker::release_thread`] asks; the worker counts the times it did.
@@ -203,7 +209,10 @@ impl<H: QueueHandler> Worker<H> {
             // Process everything once at start: the driver may have queued
             // buffers before we came up (or before a snapshot).
             outstanding: AtomicUsize::new(0),
-            kicks: AtomicU64::new(if nq >= 64 { u64::MAX } else { (1u64 << nq) - 1 }),
+            kicks: std::array::from_fn(|w| {
+                let n = nq.saturating_sub(w * 64);
+                AtomicU64::new(if n >= 64 { u64::MAX } else { (1u64 << n) - 1 })
+            }),
             poked: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             release: AtomicBool::new(false),
@@ -220,9 +229,10 @@ impl<H: QueueHandler> Worker<H> {
     }
 
     pub fn kick(&self, q: u16) {
-        if q < 64 {
+        let q = q as usize;
+        if q < MAX_QUEUES {
             self.shared.sig.pending();
-            self.shared.sig.kicks.fetch_or(1 << q, Ordering::AcqRel);
+            self.shared.sig.kicks[q / 64].fetch_or(1 << (q % 64), Ordering::AcqRel);
             let _ = self.waker.wake();
         }
     }
@@ -269,7 +279,9 @@ impl<H: QueueHandler> Worker<H> {
 
     pub fn resume(&self) {
         self.lock().paused = false;
-        self.shared.sig.kicks.fetch_or(u64::MAX, Ordering::AcqRel);
+        for w in &self.shared.sig.kicks {
+            w.fetch_or(u64::MAX, Ordering::AcqRel);
+        }
         let _ = self.waker.wake();
     }
 
@@ -340,11 +352,14 @@ fn run<H: QueueHandler>(mut poll: Poll, s: Arc<Shared<H>>) {
         if s.sig.poked.swap(false, Ordering::AcqRel) {
             inner.handler.backend_ready(&mut inner.ctx, POKE_TOKEN);
         }
-        let kicks = s.sig.kicks.swap(0, Ordering::AcqRel);
         let nq = inner.ctx.queues.len();
-        for q in 0..nq.min(64) {
-            if kicks & (1 << q) != 0 {
-                inner.handler.process_queue(&mut inner.ctx, q);
+        for (w, word) in s.sig.kicks.iter().enumerate() {
+            let kicks = word.swap(0, Ordering::AcqRel);
+            for b in 0..64 {
+                let q = w * 64 + b;
+                if q < nq && kicks & (1 << b) != 0 {
+                    inner.handler.process_queue(&mut inner.ctx, q);
+                }
             }
         }
         if was_paused {
@@ -434,5 +449,60 @@ impl<H: QueueHandler> WorkerSlot<H> {
 
     pub fn with<R>(&self, f: impl FnOnce(&mut QueueCtx, &mut H) -> R) -> Option<R> {
         self.worker.as_ref().map(|w| w.with(f))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoIrq;
+    impl crate::VirtioInterrupt for NoIrq {
+        fn signal_used_queue(&self, _q: u16) {}
+        fn signal_config_changed(&self) {}
+    }
+
+    struct Seen(Arc<Mutex<Vec<usize>>>);
+    impl QueueHandler for Seen {
+        fn process_queue(&mut self, _ctx: &mut QueueCtx, q: usize) {
+            self.0.lock().unwrap().push(q);
+        }
+    }
+
+    /// A device with more than 64 queues (a console with 32 ports) hears
+    /// about every one of them.
+    #[test]
+    fn kicks_past_64_queues() {
+        let mem = GuestMemory::new(&[(vroom_memory::GuestAddress(0), 1 << 16)]).unwrap();
+        let ctx = ActivateContext { mem, queues: vec![Queue::new(8); 66], irq: Arc::new(NoIrq), features: 0 };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let w = Worker::spawn("t", QueueCtx::new(ctx), Seen(seen.clone()), false).unwrap();
+        let wait = |n: usize| {
+            let end = std::time::Instant::now() + Duration::from_secs(5);
+            while seen.lock().unwrap().len() < n {
+                assert!(std::time::Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // At start: every queue once.
+        wait(66);
+        assert_eq!(*seen.lock().unwrap(), (0..66).collect::<Vec<_>>());
+        seen.lock().unwrap().clear();
+        w.kick(65);
+        wait(1);
+        w.kick(64);
+        w.kick(200);
+        wait(1);
+        std::thread::sleep(Duration::from_millis(20));
+        let s = seen.lock().unwrap().clone();
+        assert!(s == vec![65, 64], "{s:?}");
+        let mut c = QueueCtx::new(ActivateContext {
+            mem: GuestMemory::new(&[(vroom_memory::GuestAddress(0), 1 << 16)]).unwrap(),
+            queues: vec![Queue::new(8); 66],
+            irq: Arc::new(NoIrq),
+            features: 0,
+        });
+        c.pending_irq |= 1 << 65;
+        c.flush();
     }
 }

@@ -323,6 +323,8 @@ pub struct Console {
     /// What the guest agent says it can do (0: none connected yet).
     features: u64,
     windows_guest: bool,
+    /// The guest has no vroom agent to offer (Android).
+    no_tools: bool,
     /// In Coherence: the guest's windows as Mac windows.
     coh: Option<coherence::Coherence>,
     /// Files dragged out of the guest, to the Mac.
@@ -971,6 +973,7 @@ fn open(key: String, path: &Path, cfg: &VmConfig, ours: UnixStream, child: Optio
         net: netmenu::NetMenu::new(cfg.nets.clone(), cfg.lock_network),
         features: 0,
         windows_guest: os == GuestOs::Windows,
+        no_tools: os == GuestOs::Android,
         coh: None,
         out: None,
         out_timer: slint::Timer::default(),

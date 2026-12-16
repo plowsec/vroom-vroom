@@ -66,6 +66,7 @@ export global OsLook {
         if os == "fedora" { return #3c6eb4; }
         if os == "alpine" { return #0d597f; }
         if os == "linux" { return #c08a00; }
+        if os == "android" { return #3ddc84; }
         return #8e8e93;
     }
     public pure function label(os: string) -> string {
@@ -75,6 +76,7 @@ export global OsLook {
         if os == "fedora" { return "Fedora"; }
         if os == "alpine" { return "Alpine"; }
         if os == "linux" { return "Linux"; }
+        if os == "android" { return "Android"; }
         return "Other";
     }
 }
