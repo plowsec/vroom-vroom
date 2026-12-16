@@ -5,6 +5,8 @@
 //! `machine::build`), nothing waits for one.
 
 use std::fs::File;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use vroom_virtio::devices::console::{LogFile, PortSpec, Sink, LOG_CAP};
@@ -21,10 +23,12 @@ pub enum HvcRole {
     Log(&'static str),
     /// Dropped; the guest reads nothing.
     Null,
+    /// Answered by a [`Responder`] thread.
+    Answer(Answerer),
 }
 
 /// hvcN: (Cuttlefish's use of it, what vroom does with it). To serve a
-/// port later (keymint, gatekeeper...), give it a role with a pipe.
+/// port later (keymint, gatekeeper...), give it an [`Answerer`].
 pub const HVC: [(&str, HvcRole); HVC_PORTS] = [
     ("kernel log", HvcRole::Log("kernel.log")),
     ("serial console", HvcRole::Null),
@@ -36,7 +40,7 @@ pub const HVC: [(&str, HvcRole); HVC_PORTS] = [
     ("location", HvcRole::Null),
     ("confirmationui", HvcRole::Null),
     ("uwb", HvcRole::Null),
-    ("oemlock", HvcRole::Null),
+    ("oemlock", HvcRole::Answer(Answerer::OemLock)),
     ("keymint", HvcRole::Null),
     ("nfc", HvcRole::Null),
     ("weaver", HvcRole::Null),
@@ -44,7 +48,7 @@ pub const HVC: [(&str, HvcRole); HVC_PORTS] = [
     ("mcu uart", HvcRole::Null),
     ("ti50", HvcRole::Null),
     ("jcardsim", HvcRole::Null),
-    ("sensors control", HvcRole::Null),
+    ("sensors control", HvcRole::Answer(Answerer::Sensors)),
     ("sensors data", HvcRole::Null),
     ("unused", HvcRole::Null),
     ("unused", HvcRole::Null),
@@ -71,9 +75,19 @@ pub fn hvc_ports(state_dir: &Path) -> Result<Vec<PortSpec>> {
     let dir = log_dir(state_dir);
     crate::state::hostile::ensure_dir(&dir, 0o700).map_err(|e| Error::Setup(format!("{}: {e}", dir.display())))?;
     HVC.iter()
-        .map(|(_, role)| {
+        .enumerate()
+        .map(|(i, (_, role))| {
             let sink = match role {
                 HvcRole::Null => Sink::Null,
+                HvcRole::Answer(a) => {
+                    let (host, dev) = UnixStream::pair().map_err(|e| Error::Setup(format!("hvc{i}: {e}")))?;
+                    let mut r = Responder::new(*a);
+                    std::thread::Builder::new()
+                        .name(format!("hvc{i}"))
+                        .spawn(move || r.serve(host))
+                        .map_err(|e| Error::Setup(format!("hvc{i}: {e}")))?;
+                    Sink::Pipe(dev)
+                }
                 HvcRole::Log(name) => {
                     let p = dir.join(name);
                     let f = open_log(&p).map_err(|e| Error::Setup(format!("{}: {e}", p.display())))?;
@@ -83,6 +97,119 @@ pub fn hvc_ports(state_dir: &Path) -> Result<Vec<PortSpec>> {
             Ok(PortSpec::console(sink))
         })
         .collect()
+}
+
+/// Which Cuttlefish host service an [`HvcRole::Answer`] port stands in for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answerer {
+    /// Sensors control (hvc18): "no sensors". Without an answer the
+    /// sensors HAL never registers and system_server waits for it.
+    Sensors,
+    /// OEM lock (hvc10): kept in memory. Without one OemLockService calls hang.
+    OemLock,
+}
+
+/// Frames are Cuttlefish's `transport::RawMessage`, little endian:
+/// `u32 command | is_response << 31`, `u32 payload size`, payload.
+const HEADER: usize = 8;
+const RESPONSE: u32 = 1 << 31;
+/// Biggest payload taken. The guest sends a few dozen bytes; a bigger
+/// size is junk, and everything buffered is dropped.
+const PAYLOAD_MAX: usize = 4096;
+/// The sensors HAL reads this as the mask of sensors present: none.
+const SENSORS_MASK: &[u8] = b"0\n";
+/// `kUpdateHal` in the HAL's proxy; it doesn't check the command.
+const SENSORS_UPDATE: u32 = 1;
+
+/// Answers one hvc port's frames. Guest bytes in, bytes for the guest
+/// out; the buffer never holds more than one frame.
+#[derive(Debug)]
+pub struct Responder {
+    what: Answerer,
+    buf: Vec<u8>,
+    /// OEM lock: allowed by carrier, by device, allowed, locked.
+    oem: [bool; 4],
+}
+
+impl Responder {
+    pub fn new(what: Answerer) -> Self {
+        Responder { what, buf: Vec::new(), oem: [true, false, false, false] }
+    }
+
+    /// Take guest bytes; return what to send back.
+    pub fn feed(&mut self, mut data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        while !data.is_empty() {
+            let want = match self.frame_len() {
+                Some(n) => n,
+                None => HEADER,
+            };
+            let take = want.saturating_sub(self.buf.len()).min(data.len());
+            self.buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            match self.frame_len() {
+                // Junk size: drop it all, start again with what follows.
+                None if self.buf.len() >= HEADER => self.buf.clear(),
+                Some(n) if self.buf.len() == n => {
+                    let word = u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
+                    let f = std::mem::take(&mut self.buf);
+                    out.extend(self.answer(word & !RESPONSE, &f[HEADER..]));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The whole frame's length once the header is in, if the size is sane.
+    fn frame_len(&self) -> Option<usize> {
+        let h = self.buf.get(..HEADER)?;
+        let size = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as usize;
+        (size <= PAYLOAD_MAX).then_some(HEADER + size)
+    }
+
+    fn answer(&mut self, cmd: u32, payload: &[u8]) -> Vec<u8> {
+        match self.what {
+            // "time:<n>", "set-delay:<ms>": nothing to say.
+            Answerer::Sensors if payload.starts_with(b"list-sensors") => frame(SENSORS_UPDATE, SENSORS_MASK),
+            Answerer::Sensors => Vec::new(),
+            Answerer::OemLock => {
+                // Empty payload: get; one byte: set. 2 (allowed) is derived.
+                let i = cmd as usize;
+                if payload.len() == 1 && matches!(i, 0 | 1 | 3) {
+                    self.oem[i] = payload[0] != 0;
+                }
+                self.oem[2] = self.oem[0] && self.oem[1];
+                let v = self.oem.get(i).copied().unwrap_or(false);
+                frame(cmd, &[v as u8])
+            }
+        }
+    }
+
+    /// Read the guest's bytes, answer, until the device end closes.
+    fn serve(&mut self, mut s: UnixStream) {
+        let mut b = [0u8; 4096];
+        loop {
+            match s.read(&mut b) {
+                Ok(0) => return,
+                Ok(n) => {
+                    let out = self.feed(&b[..n]);
+                    if !out.is_empty() && s.write_all(&out).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+fn frame(cmd: u32, payload: &[u8]) -> Vec<u8> {
+    let mut v = (cmd | RESPONSE).to_le_bytes().to_vec();
+    v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    v.extend_from_slice(payload);
+    v
 }
 
 /// A log file in the state dir, for appending. The sandboxed VMM could
@@ -131,7 +258,72 @@ mod tests {
         assert_eq!(HVC.len(), 32);
         assert_eq!(HVC[0].1, HvcRole::Log("kernel.log"));
         assert_eq!(HVC[2].1, HvcRole::Log("logcat.log"));
-        assert_eq!(HVC.iter().filter(|h| h.1 != HvcRole::Null).count(), 2);
+        assert_eq!(HVC[10].1, HvcRole::Answer(Answerer::OemLock));
+        assert_eq!(HVC[18].1, HvcRole::Answer(Answerer::Sensors));
+        assert_eq!(HVC.iter().filter(|h| h.1 != HvcRole::Null).count(), 4);
+    }
+
+    fn msg(cmd: u32, payload: &[u8]) -> Vec<u8> {
+        let mut v = cmd.to_le_bytes().to_vec();
+        v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    #[test]
+    fn sensors_say_none() {
+        let mut r = Responder::new(Answerer::Sensors);
+        // What the guest sends at boot (QEMU reference run).
+        let mut all = msg(0, b"list-sensors");
+        all.extend(msg(0, b"time:1447163166"));
+        all.extend(msg(0, b"set-delay:200"));
+        assert_eq!(r.feed(&all), [&(1u32 | 1 << 31).to_le_bytes()[..], &2u32.to_le_bytes(), b"0\n"].concat());
+        // A byte at a time: the same.
+        let mut out = Vec::new();
+        for b in msg(0, b"list-sensors") {
+            out.extend(r.feed(&[b]));
+        }
+        assert_eq!(out.len(), 10);
+        assert!(r.feed(&msg(0, b"time:1")).is_empty());
+    }
+
+    #[test]
+    fn oemlock_gets_and_sets() {
+        let mut r = Responder::new(Answerer::OemLock);
+        let get = |r: &mut Responder, c: u32| r.feed(&msg(c, b""));
+        assert_eq!(get(&mut r, 0), msg(1 << 31, &[1]));
+        assert_eq!(get(&mut r, 2), msg(2 | 1 << 31, &[0]));
+        assert_eq!(r.feed(&msg(1, &[1])), msg(1 | 1 << 31, &[1]));
+        assert_eq!(get(&mut r, 2), msg(2 | 1 << 31, &[1]));
+        // Unknown command, response bit set by the guest: answered false.
+        assert_eq!(get(&mut r, 7 | 1 << 31), msg(7 | 1 << 31, &[0]));
+        assert_eq!(get(&mut r, 3), msg(3 | 1 << 31, &[0]));
+    }
+
+    #[test]
+    fn junk_is_dropped_not_kept() {
+        let mut r = Responder::new(Answerer::OemLock);
+        // A huge size: nothing buffered, nothing answered; then a frame works.
+        assert!(r.feed(&msg(0, b"")[..4].iter().chain(&u32::MAX.to_le_bytes()).copied().collect::<Vec<_>>()).is_empty());
+        assert!(r.buf.is_empty());
+        assert!(r.feed(&vec![0xff; 1 << 20]).is_empty());
+        assert!(r.buf.len() < HEADER);
+        r.buf.clear();
+        assert_eq!(r.feed(&msg(0, b"")).len(), 9);
+        // A long payload within the limit: one answer, buffer empty after.
+        assert_eq!(r.feed(&msg(0, &[0; PAYLOAD_MAX])).len(), 9);
+        assert!(r.buf.is_empty());
+    }
+
+    #[test]
+    fn the_thread_answers_over_the_port() {
+        let t = tempfile::tempdir().unwrap();
+        let mut ports = hvc_ports(t.path()).unwrap();
+        let Sink::Pipe(mut s) = std::mem::replace(&mut ports[18].sink, Sink::Null) else { panic!("hvc18 not a pipe") };
+        s.write_all(&msg(0, b"list-sensors")).unwrap();
+        let mut b = [0u8; 10];
+        s.read_exact(&mut b).unwrap();
+        assert_eq!(&b[8..], b"0\n");
     }
 
     #[test]
