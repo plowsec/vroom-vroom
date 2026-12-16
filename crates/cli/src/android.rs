@@ -30,8 +30,7 @@ pub fn run(c: AndroidCmd) -> Result<(), String> {
             let text = std::fs::read_to_string(&bootconfig).map_err(|e| format!("{}: {e}", bootconfig.display()))?;
             // Checked the way we wrote it.
             bootconfig::render(&bootconfig::parse(&text)?)?;
-            let t = bootconfig::trailer(&text, b.len() as u64)?;
-            b.extend_from_slice(&t);
+            bootconfig::append(&mut b, &text)?;
             std::fs::write(&out, &b).map_err(|e| format!("{}: {e}", out.display()))
         }
         AndroidCmd::Latest => {

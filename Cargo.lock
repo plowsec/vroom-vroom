@@ -5787,6 +5787,7 @@ dependencies = [
  "log",
  "sha2",
  "tempfile",
+ "vroom-arch",
  "vroom-block",
  "vroom-config",
  "vroom-proto",

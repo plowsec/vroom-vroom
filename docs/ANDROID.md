@@ -49,7 +49,7 @@ Bootconfig trailer (kernel `Documentation/admin-guide/bootconfig.rst`), after th
 text | NUL | zero pad (to 4) | u32 LE size (text+NUL+pad) | u32 LE byte sum | "#BOOTCONFIG\n"
 ```
 
-`vroom_tools::android::bootconfig::trailer(text, initrd_len)` makes it; `vroom android initrd INITRD BOOTCONFIG -o OUT` writes the result (QEMU).
+`vroom_arch::bootconfig::append` makes it (VMM and tools share it); `vroom android initrd INITRD BOOTCONFIG -o OUT` writes the result (QEMU).
 
 ### Bootconfig keys
 

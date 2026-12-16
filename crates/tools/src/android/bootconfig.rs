@@ -1,16 +1,9 @@
 //! Android bootconfig: the `androidboot.*` keys a bootloader passes, as
-//! text (`key = value` lines), and the trailer the kernel finds at the
-//! end of the initrd (Documentation/admin-guide/bootconfig.rst):
-//!
-//! ```text
-//! initrd | text, NUL, zero padding | size u32 LE | checksum u32 LE | "#BOOTCONFIG\n"
-//! ```
-//! size counts text + NUL + padding; checksum is the byte sum of those.
-//! The kernel reads it when `bootconfig` is on the command line.
+//! text (`key = value` lines). The trailer the kernel finds at the end
+//! of the initrd: `vroom_arch::bootconfig` (the VMM appends it at start).
 
-pub const MAGIC: &[u8; 12] = b"#BOOTCONFIG\n";
 /// The kernel refuses more (XBC_DATA_MAX).
-pub const MAX_SIZE: usize = 32767;
+pub const MAX_SIZE: usize = vroom_arch::bootconfig::DATA_MAX;
 
 /// The PCI host bridge's DT platform device name: `<ECAM base>.pcie`.
 /// vroom and QEMU virt (high ECAM off) both have ECAM at 0x3f000000.
@@ -185,46 +178,10 @@ pub fn render(params: &[(String, String)]) -> Result<String, String> {
     Ok(t)
 }
 
-/// What to append to an initrd of `initrd_len` bytes so the kernel finds
-/// `text` as its bootconfig. Pads so the size and checksum words are
-/// 4-byte aligned in the result.
-pub fn trailer(text: &str, initrd_len: u64) -> Result<Vec<u8>, String> {
-    if text.as_bytes().contains(&0) {
-        return Err("bootconfig: NUL in the text".into());
-    }
-    let mut data = text.as_bytes().to_vec();
-    data.push(0);
-    while !(initrd_len + data.len() as u64).is_multiple_of(4) {
-        data.push(0);
-    }
-    if data.len() > MAX_SIZE {
-        return Err(format!("bootconfig: {} bytes, the kernel takes {MAX_SIZE}", data.len()));
-    }
-    let sum = data.iter().fold(0u32, |s, &b| s.wrapping_add(b as u32));
-    let size = data.len() as u32;
-    data.extend_from_slice(&size.to_le_bytes());
-    data.extend_from_slice(&sum.to_le_bytes());
-    data.extend_from_slice(MAGIC);
-    Ok(data)
-}
-
-/// The bootconfig text at the end of `initrd`, if it has a trailer (the
-/// kernel's own lookup: magic at the end, or up to 3 bytes before it).
-pub fn find(initrd: &[u8]) -> Option<&[u8]> {
-    let n = initrd.len();
-    for pad in 0..4 {
-        let end = n.checked_sub(pad)?;
-        let m = end.checked_sub(MAGIC.len())?;
-        if &initrd[m..end] != MAGIC {
-            continue;
-        }
-        let h = m.checked_sub(8)?;
-        let size = u32::from_le_bytes(initrd[h..h + 4].try_into().ok()?) as usize;
-        let sum = u32::from_le_bytes(initrd[h + 4..h + 8].try_into().ok()?);
-        let data = initrd.get(h.checked_sub(size)?..h)?;
-        return (data.iter().fold(0u32, |s, &b| s.wrapping_add(b as u32)) == sum).then_some(data);
-    }
-    None
+/// `initrd` with `text` appended as its bootconfig: the VMM's own
+/// encoder (one for both, `vroom_arch::bootconfig`).
+pub fn append(initrd: &mut Vec<u8>, text: &str) -> Result<(), String> {
+    vroom_arch::bootconfig::append(initrd, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -262,25 +219,13 @@ mod tests {
     }
 
     #[test]
-    fn trailer_round_trips() {
-        for initrd_len in 0..8u64 {
-            let mut initrd = vec![0x55u8; initrd_len as usize];
-            let text = "androidboot.hardware = cutf_cvm\n";
-            initrd.extend_from_slice(&trailer(text, initrd_len).unwrap());
-            assert_eq!(initrd.len() % 4, 0);
-            let data = find(&initrd).unwrap();
-            assert!(data.starts_with(text.as_bytes()) && data[text.len()..].iter().all(|&b| b == 0));
-            // Kernel layout: magic last, then the checksum and size before it.
-            let n = initrd.len();
-            assert_eq!(&initrd[n - 12..], MAGIC);
-            let size = u32::from_le_bytes(initrd[n - 20..n - 16].try_into().unwrap()) as usize;
-            assert_eq!(size, data.len());
-        }
-        assert!(find(b"no trailer here").is_none());
-        assert!(trailer(&"x".repeat(MAX_SIZE), 0).is_err());
-        // A known value: "a=1\n" + NUL + pad to 8, sum = 97+61+49+10.
-        let t = trailer("a=1\n", 0).unwrap();
-        assert_eq!(&t[..8], b"a=1\n\0\0\0\0");
-        assert_eq!(&t[8..16], &[8, 0, 0, 0, 217, 0, 0, 0]);
+    fn appended_like_the_vmm_does() {
+        let mut i = b"INITR".to_vec();
+        append(&mut i, "a=1\n").unwrap();
+        let mut j = b"INITR".to_vec();
+        vroom_arch::bootconfig::append(&mut j, b"a=1\n").unwrap();
+        assert_eq!(i, j);
+        assert!(i.ends_with(vroom_arch::bootconfig::MAGIC));
+        assert!(append(&mut Vec::new(), &"x".repeat(MAX_SIZE)).is_err());
     }
 }
