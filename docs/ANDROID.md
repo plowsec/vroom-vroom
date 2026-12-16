@@ -24,6 +24,47 @@ vroom android latest                               # latest build id
 
 Download checked: size and CRC32C from Google Cloud Storage's headers. Only the needed files come out of the zip.
 
+## Run it
+
+```bash
+vroom run phone/phone.toml        # headless; booted in ~7 s (first boot too)
+vroom-gui phone/phone.toml        # phone-shaped window: click = tap, drag = swipe, keyboard types
+adb connect localhost:5555        # the port: [[net]] #3 in the VM file (vroom new picks a free one)
+adb root                          # uid 0 (userdebug)
+```
+
+| Want | Do |
+|---|---|
+| shut down | in Android, `adb shell reboot -p`, or the window's Shut down: opens Android's power menu (Power + Volume Up), tap Power off. `Ctrl-A d` can't: no agent |
+| reboot | `adb reboot`, power menu → Restart: the VM restarts |
+| hard reset / power off | window menu, `Ctrl-A r` / `Ctrl-A x` |
+| snapshot, suspend | as other VMs (`Ctrl-A s` / `z`, window); adb reconnects after resume or restore; NAT connections don't survive |
+| screenshot | `Ctrl-A g` (`<state>/screen-*.png`), or `adb exec-out screencap -p` |
+| logs | `<state>/android/kernel.log` (hvc0), `logcat.log` (hvc2); appended, capped at 64 MiB |
+| sound | `[audio] output = true`: virtio-snd; the VMM tells the audio HAL (bootconfig) |
+| internet | eth2 (NAT): ping, DNS, HTTPS (NetworkMonitor validates; F-Droid loads its index) |
+
+`vroom guest` doesn't work: Android has no vroom agent (no clipboard sharing, no resize to the window).
+
+## What works (build 17174557, M-series Mac)
+
+| | |
+|---|---|
+| boot | to `sys.boot_completed=1`, SELinux enforcing, sandbox on |
+| adb | real adb 34 (Ubuntu VM) and `qemu-ref/adb.py`: `connect`, `shell`, `root`, `install`/`uninstall` an APK, `am start`, `push`/`pull` (50 MB, ~700 MB/s), `logcat`, `reboot` (back in 9 s) |
+| window | tap, swipe, typing into a text field, Shut down (power menu), Reset, Power off |
+| lifecycle | `reboot`, `reboot -p` (VMM exits), snapshot + restore, suspend + resume |
+| sound | output (ringtone preview reaches the Mac); microphone untested |
+
+Numbers (vs the QEMU reference, same artifacts, same Mac):
+
+| | vroom | QEMU+HVF |
+|---|---|---|
+| `vroom run` to `VIRTUAL_DEVICE_BOOT_COMPLETED`, fresh VM | 6.6 s | 8.0 s |
+| VMM CPU, Android idle (launcher, 60 s) | 4.6% of a core | 6.0% |
+| integer loop, same C code, ms (Mac native: 2296-2335) | 2305-2323 | |
+| Settings scrolled 20 times (`dumpsys gfxinfo`) | 401 frames, 0 janky, p50 5 ms, p99 14 ms | |
+
 ## The VM folder
 
 | File | What |
@@ -69,6 +110,8 @@ Required (the minimal set that boots; the AVB, camera and lights rows tested by 
 | `androidboot.fstab_suffix` | `cf.f2fs.hctr2` | |
 | `androidboot.hardware.{gralloc,hwcomposer,egl,vulkan}` | `minigbm`, `ranchu`, `angle`, `pastel` | not tested one by one |
 
+Set by the VMM at each start, after the file's (`:=`): `androidboot.audio.tinyalsa.ignore_output` / `simulate_input`, from `[audio] output` / `input` (no sound card: drop output, fake input).
+
 Nice to have (vroom sets them): `openthread_node_id=1` (Thread HAL aborts in a loop), `lcd_density`, `serialno`, `ddr_size`, `setupwizard_mode=DISABLED`, `enable_bootanimation`, `serialconsole=0`, `wifi_impl=virt_wifi`, `hw_timeout_multiplier=3`, the audio, strongbox/weaver/secure_element keys, `cuttlefish_service_bluetooth_checker=false`. `vendor_boot`'s own (`androidboot.hardware=cutf_cvm`, ...) come first.
 
 ## Devices (PCI, the guest's order)
@@ -76,11 +119,11 @@ Nice to have (vroom sets them): `openthread_node_id=1` (Thread HAL aborts in a l
 | Device | Notes |
 |---|---|
 | virtio-gpu (2D) | 720x1280; guest renders with SwiftShader/ANGLE (pastel) |
-| virtio-console, 31-32 ports, all console ports | hvcN = port N, in order: a non-console port shifts the numbers |
+| virtio-console, 32 console ports | hvcN = port N (`/sys/class/tty/hvc31` is there), in order: a non-console port shifts the numbers |
 | virtio-blk | `os.img` |
 | virtio-rng | |
 | virtio-input keyboard | |
-| virtio-input multitouch | `INPUT_PROP_DIRECT` + `ABS_MT_*`: Android sees TOUCH_SCREEN. A tablet (`ABS_X/Y`) or mouse is a POINTER (cursor) |
+| virtio-input multitouch | `vroom Touchscreen`, `INPUT_PROP_DIRECT` + `ABS_MT_*`: Android sees an internal TOUCH_SCREEN. Not Cuttlefish's name: its idc pins `touch.displayId` to crosvm's display (EDID), ours differs, every touch is dropped (mapper mode DISABLED). A tablet (`ABS_X/Y`) or mouse is a POINTER (cursor) |
 | virtio-balloon | |
 | virtio-net x3 | see below |
 
@@ -94,8 +137,8 @@ Nice to have (vroom sets them): `openthread_node_id=1` (Thread HAL aborts in a l
 | 3, 4, 11 | keymaster, gatekeeper, keymint | null (guest APEXes) |
 | 5 | Bluetooth HCI | null: com.android.bluetooth crashes now and then |
 | 6, 7, 8, 9, 12, 13-17 | gnss, location, confirmationui, uwb, nfc, weaver, MCU, Ti50, jcardsim | null |
-| 10 | oemlock | responder: else OemLockService calls hang (boot doesn't) |
-| 18 | sensors control | responder: else system_server waits for ISensors forever, no boot |
+| 10 | oemlock | answered by the VMM (`android::Responder`; state in memory): else OemLockService calls hang (boot doesn't) |
+| 18 | sensors control | answered by the VMM: else system_server waits for ISensors forever, no boot |
 | 19 | sensors data | null (with mask 0) |
 | 20+ | | null |
 
@@ -144,6 +187,11 @@ Boot to `VIRTUAL_DEVICE_BOOT_COMPLETED` (logcat): ~8 s, first boot included. ~1.
 
 ## Known issues
 
+- No vroom agent: no clipboard, no `vroom guest`, the screen stays `[display]` size (no rotation to the window).
+- The window's Shut down opens the power menu; a scripted shutdown needs adb (`reboot -p`).
+- Lock screen after boot: swipe up (no PIN). `adb shell locksettings set-disabled true` drops it.
+- Microphone (`[audio] input`) untested.
+- GPU: software rendering only (SwiftShader); no Play services.
 - Bluetooth app crashes (nothing on hvc5), Thread/BT/UWB/NFC HALs log errors: harmless.
 - `console=ttyAMA0` instead of `hvc0` works; hvc numbers don't change.
 - vbmeta digest isn't passed: AVB runs in the permissive (unlocked) mode.

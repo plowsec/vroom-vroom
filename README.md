@@ -42,7 +42,7 @@ Linux and Windows VMs on Apple Silicon Macs and arm64 Linux. Rust. The VMM sandb
 
 ## What works
 
-- Ubuntu, Debian, Alpine, Windows 11 ARM64
+- Ubuntu, Debian, Alpine, Windows 11 ARM64; Android (Cuttlefish phone: adb, touch, sound; [ANDROID.md](docs/ANDROID.md))
 - clipboard both ways, auto resolution, sharp on Retina
 - 3D: Linux guests Vulkan 1.3 (~90% of native, windowed too) and OpenGL 4.1; OpenGL 4.4 per app via Zink; Windows guests Direct3D 11 and OpenGL 4.1
 - Coherence: Windows and Linux (X11) apps as Mac windows
@@ -94,6 +94,7 @@ vroom run dev.toml                # no window: serial console in this terminal
 vroom check dev.toml              # validate a config, print it with defaults
 vroom new NAME --os linux|windows --disk 64G --iso FILE
 vroom new NAME --os ubuntu|windows --ready [--iso WIN.iso] --ssh-key ~/.ssh/id_ed25519.pub
+vroom new NAME --os android       # Google's Cuttlefish phone; adb port printed
 vroom guest-tools info            # the guest tools this vroom has
 vroom import ~/Virtual\ Machines.localized/X.vmwarevm   # from VMware Fusion
 vroom snapshot list|delete|prune dev.toml
@@ -228,6 +229,7 @@ R run vm.snapshot '{"name":"hit"}'
 |---|---|
 | [GUIDE.md](docs/GUIDE.md) | install Ubuntu and Windows, 3D, shares, sound, disks |
 | [CONFIG.md](docs/CONFIG.md) | every config option |
+| [ANDROID.md](docs/ANDROID.md) | Android guests: make, run, adb, what works |
 | [NETWORKING.md](docs/NETWORKING.md) | NAT, bridged, host-only |
 | [MCP.md](docs/MCP.md) | an agent's playground: tools, tunnel into a guest, policy |
 | [SECURITY.md](docs/SECURITY.md) | what is isolated and how, known gaps |

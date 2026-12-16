@@ -252,6 +252,10 @@ New VM does all this ([Ready-made VMs](#ready-made-vms)). By hand:
 
 Agent upgrades: guest tools button ([Guest tools](#guest-tools)), or re-run `vroom-setup.cmd`.
 
+## Android
+
+`vroom new phone --os android`, then `vroom run` or `vroom-gui` it. Everything else: [ANDROID.md](ANDROID.md).
+
 ## Several monitors
 
 ```toml
