@@ -1118,7 +1118,11 @@ pub(crate) fn build(
             if let Some(p) = bootconfig {
                 // The config said it needs an initrd.
                 let Some(i) = initrd.as_mut() else { return Err(Error::Setup("boot.bootconfig needs an initrd".into())) };
-                let text = read_file(p, "bootconfig", crate::android::BOOTCONFIG_MAX)?;
+                let mut text = read_file(p, "bootconfig", crate::android::BOOTCONFIG_MAX)?;
+                if config.guest_os() == GuestOs::Android {
+                    let sound = config.sound_device() == Some(vroom_config::SoundDevice::Virtio);
+                    crate::android::audio_overrides(&mut text, sound && config.audio.output, sound && config.audio.input);
+                }
                 vroom_arch::bootconfig::append(i, &text).map_err(|e| Error::Setup(format!("{}: {e}", p.display())))?;
                 cmdline = crate::android::cmdline_with_bootconfig(&cmdline);
             }

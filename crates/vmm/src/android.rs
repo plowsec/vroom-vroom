@@ -239,6 +239,19 @@ pub const TOUCH_NAME: &str = "vroom Touchscreen";
 /// Most bytes a bootconfig file may have.
 pub const BOOTCONFIG_MAX: u64 = vroom_arch::bootconfig::DATA_MAX as u64;
 
+/// The VM file's `[audio]` for Cuttlefish's audio HAL, appended to the
+/// bootconfig text (`:=` overrides the file's value; the file can't know
+/// whether the VM has a sound card this start). Without a card the HAL
+/// must drop output and fake input; with one it uses card 0 (virtio-snd).
+pub fn audio_overrides(text: &mut Vec<u8>, output: bool, input: bool) {
+    if !text.is_empty() && !text.ends_with(b"\n") {
+        text.push(b'\n');
+    }
+    let line = |k: &str, v: bool| format!("androidboot.audio.tinyalsa.{k} := {v}\n");
+    text.extend_from_slice(line("ignore_output", !output).as_bytes());
+    text.extend_from_slice(line("simulate_input", !input).as_bytes());
+}
+
 /// `cmdline` with `bootconfig` added if it hasn't it: the kernel reads
 /// the initrd's bootconfig only when asked (or built to always).
 pub fn cmdline_with_bootconfig(cmdline: &str) -> String {
@@ -362,6 +375,19 @@ mod tests {
         let t2 = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(t.path(), t2.path().join("android")).unwrap();
         assert!(hvc_ports(t2.path()).is_err());
+    }
+
+    #[test]
+    fn audio_follows_the_vm_file() {
+        let mut t = b"androidboot.audio.tinyalsa.ignore_output = true".to_vec();
+        audio_overrides(&mut t, true, false);
+        assert_eq!(
+            String::from_utf8(t).unwrap(),
+            "androidboot.audio.tinyalsa.ignore_output = true\nandroidboot.audio.tinyalsa.ignore_output := false\nandroidboot.audio.tinyalsa.simulate_input := true\n"
+        );
+        let mut t = Vec::new();
+        audio_overrides(&mut t, false, true);
+        assert!(t.starts_with(b"androidboot.audio.tinyalsa.ignore_output := true\n"));
     }
 
     #[test]
