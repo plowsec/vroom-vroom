@@ -118,7 +118,7 @@ need_kb=$(du -sk "$TMPD/system" | cut -f1)
 
 # --- root, overlayfs ----------------------------------------------------
 be_root
-overlay_on() { sh_ mount | grep -q ' on /product type overlay'; }
+overlay_on() { sh_ mount | grep ' on /product type overlay' >/dev/null; }
 if ! overlay_on; then
   say "adb remount (overlayfs on /system, /product, /system_ext ...)"
   a remount 2>&1 | sed 's/^/  /' || true
@@ -159,7 +159,7 @@ tops=$(printf '%s\n' "$LIST" | cut -d/ -f2-3 | sort -u | sed 's|^|/|' | tr '\n' 
   echo 'set -e'
   for f in $LIST; do echo "chown root:root /${f#system/}; chmod 0644 /${f#system/}"; done
   parents | sed -n 's|^system/\([^/]*/[^/]*/.*\)|/\1|p' | sort -u | sed 's|.*|chown root:root &; chmod 0755 &|'
-  echo "restorecon -R $tops"
+  echo "restorecon -R $tops 2>&1 | grep -v -e 'Loaded file context' -e '_file_contexts\$' >&2 || true"
 } > "$TMPD/fix.sh"
 a push "$TMPD/fix.sh" /data/local/tmp/gapps-fix.sh >/dev/null
 a shell 'sh /data/local/tmp/gapps-fix.sh && rm /data/local/tmp/gapps-fix.sh' || die "chown/chmod/restorecon failed"
@@ -185,11 +185,15 @@ for p in com.google.android.gms com.google.android.gsf com.android.vending; do
 done
 [ $ok = 1 ] || die "GMS packages missing after reboot (logcat: privapp-permissions, apexd)"
 
-# GSF Android ID: GSF writes it after the first checkin (needs network).
+# GSF Android ID: written after the first checkin (needs network). GMS
+# keeps Gservices now (gsf's gservices.db is migrated into it).
 id=
 i=0
 while [ $i -lt 60 ]; do
-  id=$(sh_ "sqlite3 /data/data/com.google.android.gsf/databases/gservices.db \"select value from main where name='android_id'\"" 2>/dev/null || true)
+  for db in /data/data/com.google.android.gms/databases/gservices.db /data/data/com.google.android.gsf/databases/gservices.db; do
+    id=$(sh_ "sqlite3 $db \"select value from main where name='android_id'\"" 2>/dev/null || true)
+    [ -n "$id" ] && break
+  done
   [ -n "$id" ] && break
   sleep 3; i=$((i + 1))
 done
