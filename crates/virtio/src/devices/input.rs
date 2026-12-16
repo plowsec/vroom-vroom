@@ -1,4 +1,5 @@
-//! virtio-input: keyboard and absolute-pointer tablet.
+//! virtio-input: keyboard, absolute-pointer tablet and multitouch
+//! touchscreen (Android: INPUT_PROP_DIRECT, type B slots).
 //!
 //! The display server writes batches of evdev events (8 bytes each:
 //! type u16, code u16, value i32, little endian) into the host end of a
@@ -26,11 +27,22 @@ pub const ABS_Y: u16 = 1;
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
+pub const BTN_TOUCH: u16 = 0x14a;
+pub const ABS_MT_SLOT: u16 = 0x2f;
+pub const ABS_MT_POSITION_X: u16 = 0x35;
+pub const ABS_MT_POSITION_Y: u16 = 0x36;
+pub const ABS_MT_TRACKING_ID: u16 = 0x39;
+pub const INPUT_PROP_DIRECT: u16 = 1;
 pub const ABS_MAX: u32 = 32767;
+/// Touch slots the touchscreen offers (the host uses the first).
+pub const TOUCH_SLOTS: u32 = 10;
+/// Largest tracking ID; they wrap.
+const TRACKING_ID_MAX: i32 = 0xffff;
 
 const CFG_ID_NAME: u8 = 1;
 const CFG_ID_SERIAL: u8 = 2;
 const CFG_ID_DEVIDS: u8 = 3;
+const CFG_PROP_BITS: u8 = 0x10;
 const CFG_EV_BITS: u8 = 0x11;
 const CFG_ABS_INFO: u8 = 0x12;
 
@@ -40,6 +52,8 @@ const MAX_PENDING: usize = 4096;
 pub enum InputKind {
     Keyboard,
     Tablet,
+    /// Direct-input multitouch screen: Android takes it for a touchscreen.
+    Touchscreen,
 }
 
 /// Encode one evdev event.
@@ -66,7 +80,11 @@ pub struct Input {
 
 impl Input {
     pub fn new(kind: InputKind, events: StdUnixDatagram) -> Self {
-        let name = if kind == InputKind::Keyboard { "vroom Keyboard" } else { "vroom Tablet" };
+        let name = match kind {
+            InputKind::Keyboard => "vroom Keyboard",
+            InputKind::Tablet => "vroom Tablet",
+            InputKind::Touchscreen => "vroom Touchscreen",
+        };
         Input { kind, events, select: 0, subsel: 0, worker: WorkerSlot::default(), name: name.into(), vendor: 0x1209 }
     }
 
@@ -97,7 +115,11 @@ impl Input {
             (CFG_ID_NAME, _) => self.name.as_bytes().to_vec(),
             (CFG_ID_SERIAL, _) => b"0".to_vec(),
             (CFG_ID_DEVIDS, k) => {
-                let product: u16 = if k == InputKind::Keyboard { 1 } else { 2 };
+                let product: u16 = match k {
+                    InputKind::Keyboard => 1,
+                    InputKind::Tablet => 2,
+                    InputKind::Touchscreen => 3,
+                };
                 // BUS_VIRTUAL: it is a virtio device whatever it says.
                 [0x06u16, self.vendor, product, 1].iter().flat_map(|v| v.to_le_bytes()).collect()
             }
@@ -113,10 +135,82 @@ impl Input {
                 EV_REL => bits(&[REL_HWHEEL, REL_WHEEL]),
                 _ => vec![],
             },
-            (CFG_ABS_INFO, InputKind::Tablet) if matches!(self.subsel as u16, ABS_X | ABS_Y) => {
-                [0u32, ABS_MAX, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect()
-            }
+            (CFG_ABS_INFO, InputKind::Tablet) if matches!(self.subsel as u16, ABS_X | ABS_Y) => absinfo(0, ABS_MAX),
+            (CFG_PROP_BITS, InputKind::Touchscreen) => bits(&[INPUT_PROP_DIRECT]),
+            (CFG_EV_BITS, InputKind::Touchscreen) => match self.subsel as u16 {
+                EV_KEY => bits(&[BTN_TOUCH]),
+                EV_ABS => bits(&[ABS_X, ABS_Y, ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID]),
+                _ => vec![],
+            },
+            (CFG_ABS_INFO, InputKind::Touchscreen) => match self.subsel as u16 {
+                ABS_X | ABS_Y | ABS_MT_POSITION_X | ABS_MT_POSITION_Y => absinfo(0, ABS_MAX),
+                ABS_MT_SLOT => absinfo(0, TOUCH_SLOTS - 1),
+                ABS_MT_TRACKING_ID => absinfo(0, TRACKING_ID_MAX as u32),
+                _ => vec![],
+            },
             _ => vec![],
+        }
+    }
+}
+
+/// virtio_input_absinfo: min, max, fuzz, flat, res.
+fn absinfo(min: u32, max: u32) -> Vec<u8> {
+    [min, max, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// The viewer's pointer as one finger on the touchscreen: left button
+/// down = finger down, moves while down = drag, up = lift. Moves with no
+/// finger down only remember where it is. Multitouch type B (slot 0) and
+/// single-touch (BTN_TOUCH, ABS_X/Y) events together.
+#[derive(Debug, Default)]
+pub struct Touch {
+    down: bool,
+    at: (i32, i32),
+    next_id: i32,
+}
+
+impl Touch {
+    /// The pointer is at `x`, `y` (0..=ABS_MAX).
+    pub fn moved(&mut self, x: u16, y: u16) -> Vec<[u8; 8]> {
+        let at = (i32::from(x).min(ABS_MAX as i32), i32::from(y).min(ABS_MAX as i32));
+        if at == self.at && self.down {
+            return Vec::new();
+        }
+        self.at = at;
+        if !self.down {
+            return Vec::new();
+        }
+        vec![
+            event(EV_ABS, ABS_MT_SLOT, 0),
+            event(EV_ABS, ABS_MT_POSITION_X, at.0),
+            event(EV_ABS, ABS_MT_POSITION_Y, at.1),
+            event(EV_ABS, ABS_X, at.0),
+            event(EV_ABS, ABS_Y, at.1),
+            event(EV_SYN, 0, 0),
+        ]
+    }
+
+    /// The finger goes down (`true`) or up where the pointer is.
+    pub fn press(&mut self, down: bool) -> Vec<[u8; 8]> {
+        if down == self.down {
+            return Vec::new();
+        }
+        self.down = down;
+        if down {
+            let id = self.next_id;
+            self.next_id = (id + 1) & TRACKING_ID_MAX;
+            vec![
+                event(EV_ABS, ABS_MT_SLOT, 0),
+                event(EV_ABS, ABS_MT_TRACKING_ID, id),
+                event(EV_ABS, ABS_MT_POSITION_X, self.at.0),
+                event(EV_ABS, ABS_MT_POSITION_Y, self.at.1),
+                event(EV_KEY, BTN_TOUCH, 1),
+                event(EV_ABS, ABS_X, self.at.0),
+                event(EV_ABS, ABS_Y, self.at.1),
+                event(EV_SYN, 0, 0),
+            ]
+        } else {
+            vec![event(EV_ABS, ABS_MT_SLOT, 0), event(EV_ABS, ABS_MT_TRACKING_ID, -1), event(EV_KEY, BTN_TOUCH, 0), event(EV_SYN, 0, 0)]
         }
     }
 }
@@ -191,6 +285,7 @@ impl VirtioDevice for Input {
         match self.kind {
             InputKind::Keyboard => "kbd".into(),
             InputKind::Tablet => "tablet".into(),
+            InputKind::Touchscreen => "touch".into(),
         }
     }
     fn queue_max_sizes(&self) -> Vec<u16> {
@@ -280,5 +375,93 @@ mod tests {
         let mut d = [0u8; 16];
         k.read_config(0, &mut d);
         assert_eq!(&d[8..16], &[0x06, 0, 0x6d, 0x04, 1, 0, 1, 0]);
+    }
+
+    fn read(t: &mut Input, select: u8, subsel: u16) -> Vec<u8> {
+        t.write_config(0, &[select, subsel as u8]);
+        let mut d = [0u8; 136];
+        t.read_config(0, &mut d);
+        d[8..8 + d[2] as usize].to_vec()
+    }
+
+    fn has(bits: &[u8], code: u16) -> bool {
+        bits.get(code as usize / 8).is_some_and(|b| b & (1 << (code % 8)) != 0)
+    }
+
+    #[test]
+    fn touchscreen_config_space() {
+        let (a, _b) = StdUnixDatagram::pair().unwrap();
+        let mut t = Input::new(InputKind::Touchscreen, a).with_ids("Cuttlefish Vhost User Multitouch Touchscreen 0", 0x1209);
+        assert_eq!(read(&mut t, CFG_ID_NAME, 0), b"Cuttlefish Vhost User Multitouch Touchscreen 0");
+        assert_eq!(read(&mut t, CFG_PROP_BITS, 0), vec![1 << INPUT_PROP_DIRECT]);
+        let keys = read(&mut t, CFG_EV_BITS, EV_KEY);
+        assert!(has(&keys, BTN_TOUCH) && !has(&keys, BTN_LEFT));
+        let abs = read(&mut t, CFG_EV_BITS, EV_ABS);
+        for c in [ABS_X, ABS_Y, ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID] {
+            assert!(has(&abs, c), "abs {c:#x}");
+        }
+        assert_eq!(abs.len(), ABS_MT_TRACKING_ID as usize / 8 + 1);
+        assert!(read(&mut t, CFG_EV_BITS, EV_REL).is_empty(), "no wheel");
+        let info = |t: &mut Input, c| -> Vec<u32> { read(t, CFG_ABS_INFO, c).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect() };
+        assert_eq!(info(&mut t, ABS_MT_POSITION_X), vec![0, ABS_MAX, 0, 0, 0]);
+        assert_eq!(info(&mut t, ABS_Y), vec![0, ABS_MAX, 0, 0, 0]);
+        assert_eq!(info(&mut t, ABS_MT_SLOT), vec![0, TOUCH_SLOTS - 1, 0, 0, 0]);
+        assert_eq!(info(&mut t, ABS_MT_TRACKING_ID), vec![0, 0xffff, 0, 0, 0]);
+        assert!(read(&mut t, CFG_ABS_INFO, 0x30).is_empty(), "ABS_MT_TOUCH_MAJOR: not offered");
+        assert_eq!(read(&mut t, CFG_ID_DEVIDS, 0), vec![0x06, 0, 0x09, 0x12, 3, 0, 1, 0]);
+        // The tablet and keyboard have no properties.
+        let (a, _b) = StdUnixDatagram::pair().unwrap();
+        assert!(read(&mut Input::new(InputKind::Tablet, a), CFG_PROP_BITS, 0).is_empty());
+    }
+
+    #[test]
+    fn a_click_and_drag_is_one_touch() {
+        let ev = |t: u16, c: u16, v: i32| event(t, c, v);
+        let syn = ev(EV_SYN, 0, 0);
+        let mut t = Touch::default();
+        assert!(t.moved(100, 200).is_empty(), "no finger down: nothing");
+        assert!(t.press(false).is_empty());
+        assert_eq!(
+            t.press(true),
+            vec![
+                ev(EV_ABS, ABS_MT_SLOT, 0),
+                ev(EV_ABS, ABS_MT_TRACKING_ID, 0),
+                ev(EV_ABS, ABS_MT_POSITION_X, 100),
+                ev(EV_ABS, ABS_MT_POSITION_Y, 200),
+                ev(EV_KEY, BTN_TOUCH, 1),
+                ev(EV_ABS, ABS_X, 100),
+                ev(EV_ABS, ABS_Y, 200),
+                syn
+            ]
+        );
+        assert!(t.press(true).is_empty(), "already down");
+        assert_eq!(
+            t.moved(300, 400),
+            vec![
+                ev(EV_ABS, ABS_MT_SLOT, 0),
+                ev(EV_ABS, ABS_MT_POSITION_X, 300),
+                ev(EV_ABS, ABS_MT_POSITION_Y, 400),
+                ev(EV_ABS, ABS_X, 300),
+                ev(EV_ABS, ABS_Y, 400),
+                syn
+            ]
+        );
+        assert!(t.moved(300, 400).is_empty(), "same place");
+        assert_eq!(
+            t.press(false),
+            vec![ev(EV_ABS, ABS_MT_SLOT, 0), ev(EV_ABS, ABS_MT_TRACKING_ID, -1), ev(EV_KEY, BTN_TOUCH, 0), syn]
+        );
+        // The next touch has a new ID; out of range input is clamped.
+        assert!(t.moved(u16::MAX, 5).is_empty());
+        let e = t.press(true);
+        assert_eq!(e[1], ev(EV_ABS, ABS_MT_TRACKING_ID, 1));
+        assert_eq!(e[2], ev(EV_ABS, ABS_MT_POSITION_X, ABS_MAX as i32));
+        // IDs wrap within the advertised range.
+        let mut t = Touch { next_id: 0xffff, ..Default::default() };
+        assert_eq!(t.press(true)[1], ev(EV_ABS, ABS_MT_TRACKING_ID, 0xffff));
+        t.press(false);
+        assert_eq!(t.press(true)[1], ev(EV_ABS, ABS_MT_TRACKING_ID, 0));
+        // Encoding: type, code, value, little endian.
+        assert_eq!(ev(EV_ABS, ABS_MT_TRACKING_ID, -1), [3, 0, 0x39, 0, 0xff, 0xff, 0xff, 0xff]);
     }
 }

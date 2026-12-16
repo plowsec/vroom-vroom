@@ -451,3 +451,58 @@ impl<H: QueueHandler> WorkerSlot<H> {
         self.worker.as_ref().map(|w| w.with(f))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoIrq;
+    impl crate::VirtioInterrupt for NoIrq {
+        fn signal_used_queue(&self, _q: u16) {}
+        fn signal_config_changed(&self) {}
+    }
+
+    struct Seen(Arc<Mutex<Vec<usize>>>);
+    impl QueueHandler for Seen {
+        fn process_queue(&mut self, _ctx: &mut QueueCtx, q: usize) {
+            self.0.lock().unwrap().push(q);
+        }
+    }
+
+    /// A device with more than 64 queues (a console with 32 ports) hears
+    /// about every one of them.
+    #[test]
+    fn kicks_past_64_queues() {
+        let mem = GuestMemory::new(&[(vroom_memory::GuestAddress(0), 1 << 16)]).unwrap();
+        let ctx = ActivateContext { mem, queues: vec![Queue::new(8); 66], irq: Arc::new(NoIrq), features: 0 };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let w = Worker::spawn("t", QueueCtx::new(ctx), Seen(seen.clone()), false).unwrap();
+        let wait = |n: usize| {
+            let end = std::time::Instant::now() + Duration::from_secs(5);
+            while seen.lock().unwrap().len() < n {
+                assert!(std::time::Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // At start: every queue once.
+        wait(66);
+        assert_eq!(*seen.lock().unwrap(), (0..66).collect::<Vec<_>>());
+        seen.lock().unwrap().clear();
+        w.kick(65);
+        wait(1);
+        w.kick(64);
+        w.kick(200);
+        wait(1);
+        std::thread::sleep(Duration::from_millis(20));
+        let s = seen.lock().unwrap().clone();
+        assert!(s == vec![65, 64], "{s:?}");
+        let mut c = QueueCtx::new(ActivateContext {
+            mem: GuestMemory::new(&[(vroom_memory::GuestAddress(0), 1 << 16)]).unwrap(),
+            queues: vec![Queue::new(8); 66],
+            irq: Arc::new(NoIrq),
+            features: 0,
+        });
+        c.pending_irq |= 1 << 65;
+        c.flush();
+    }
+}

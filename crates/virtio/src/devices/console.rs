@@ -573,7 +573,7 @@ mod tests {
             let b = q as u64 * SPAN;
             let addr = Self::buf(q, slot);
             let (len, flags) = if writable > 0 { (writable, VIRTQ_DESC_F_WRITE) } else { (data.len() as u32, 0) };
-            self.mem.write_slice(data, GuestAddress(addr)).unwrap();
+            self.mem.write(GuestAddress(addr), data).unwrap();
             let d = b + 16 * slot as u64;
             self.mem.write_obj(GuestAddress(d), &addr).unwrap();
             self.mem.write_obj(GuestAddress(d + 8), &len).unwrap();
@@ -593,7 +593,7 @@ mod tests {
                 let id: u32 = self.mem.read_obj(GuestAddress(e)).unwrap();
                 let len: u32 = self.mem.read_obj(GuestAddress(e + 4)).unwrap();
                 let mut v = vec![0u8; len as usize];
-                self.mem.read_slice(&mut v, GuestAddress(Self::buf(q, id as u16))).unwrap();
+                self.mem.read(GuestAddress(Self::buf(q, id as u16)), &mut v).unwrap();
                 out.push(v);
                 self.used_seen[q] = self.used_seen[q].wrapping_add(1);
             }
@@ -626,7 +626,8 @@ mod tests {
 
     /// Control messages the device has for the driver, all of them.
     fn drain(d: &mut Driver, h: &mut ConsoleHandler, ctx: &mut QueueCtx) -> Vec<(u32, u16, u16, Vec<u8>)> {
-        let mut all = Vec::new();
+        // Some may have gone into buffers left over from last time.
+        let mut all = ctrl_msgs(d.take_used(CTRL_RX));
         while !h.ctrl_out.is_empty() {
             for _ in 0..4 {
                 d.offer(CTRL_RX, &[], 128);
