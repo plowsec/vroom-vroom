@@ -118,15 +118,15 @@ need_kb=$(du -sk "$TMPD/system" | cut -f1)
 
 # --- root, overlayfs ----------------------------------------------------
 be_root
-overlay_on() { sh_ mount | grep ' on /product type overlay' >/dev/null; }
+# rw overlay on /product: adb remount (each boot mounts it read-only). The
+# first time it turns verity off and asks for a reboot.
+overlay_on() { sh_ mount | grep ' on /product type overlay (rw' >/dev/null; }
+say "adb remount (overlayfs on /system, /product, /system_ext ...)"
+a remount 2>&1 | sed 's/^/  /' || true
 if ! overlay_on; then
-  say "adb remount (overlayfs on /system, /product, /system_ext ...)"
+  reboot_wait
   a remount 2>&1 | sed 's/^/  /' || true
-  if ! overlay_on; then
-    reboot_wait
-    a remount 2>&1 | sed 's/^/  /' || true
-    overlay_on || die "adb remount: no overlayfs on /product"
-  fi
+  overlay_on || die "adb remount: no read-write overlayfs on /product"
 fi
 free_kb=$(sh_ df -k /product | tail -1 | awk '{print $4}')
 say "overlay: ${free_kb} KiB free, package ${need_kb} KiB"
