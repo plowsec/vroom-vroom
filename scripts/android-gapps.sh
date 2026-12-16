@@ -158,7 +158,7 @@ tops=$(printf '%s\n' "$LIST" | cut -d/ -f2-3 | sort -u | sed 's|^|/|' | tr '\n' 
 {
   echo 'set -e'
   for f in $LIST; do echo "chown root:root /${f#system/}; chmod 0644 /${f#system/}"; done
-  parents | sed -n 's|^system/\([^/]*/[^/]*/.*\)|/\1|p' | sort -u | sed 's|.*|chown root:root &; chmod 0755 &|'
+  parents | sed -n 's|^system/\([^/]*/.*\)|/\1|p' | sort -u | sed 's|.*|chown root:root &; chmod 0755 &|'
   echo "restorecon -R $tops 2>&1 | grep -v -e 'Loaded file context' -e '_file_contexts\$' >&2 || true"
 } > "$TMPD/fix.sh"
 a push "$TMPD/fix.sh" /data/local/tmp/gapps-fix.sh >/dev/null
