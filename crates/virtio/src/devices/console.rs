@@ -666,7 +666,7 @@ mod tests {
 
     #[test]
     fn thirty_two_console_ports_in_order() {
-        assert!(MAX_PORTS >= 32);
+        const { assert!(MAX_PORTS >= 32) };
         let c = Console::with_ports((0..32).map(|_| PortSpec::console(Sink::Null)).collect()).unwrap();
         assert_eq!(c.queue_max_sizes().len(), 66);
         let mut cfg = [0u8; 12];

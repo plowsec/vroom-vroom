@@ -101,7 +101,7 @@ pub fn set(c: &mut VmConfig, key: &str, v: &str, default_iface: Option<&str>) ->
                 _ => return Err(format!("unknown setting {key}")),
             }
         }
-        ["os"] => c.os = Some(GuestOs::ALL[choice(v, GuestOs::ALL.len(), "system")?]),
+        ["os"] => c.os = Some(GuestOs::EVERY[choice(v, GuestOs::EVERY.len(), "system")?]),
         ["gpu"] => c.display.gpu = [Gpu::None, Gpu::Virtio2d, Gpu::Virtio3d][choice(v, 3, "display")?],
         ["opengl"] => c.display.opengl = bool_of(v)?,
         ["opengl_host"] => c.display.opengl_host = [OpenglHost::Apple, OpenglHost::Angle][choice(v, 2, "OpenGL driver")?],

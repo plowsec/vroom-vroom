@@ -1135,6 +1135,42 @@ mod tests {
         v[0]
     }
 
+    /// Android: a left click and drag is one finger on the touchscreen;
+    /// other buttons and the wheel reach nothing; keys still type.
+    #[test]
+    fn the_pointer_is_a_finger_on_android() {
+        let (host, guest) = UnixDatagram::pair().unwrap();
+        let (kbd, kbd_guest) = UnixDatagram::pair().unwrap();
+        guest.set_nonblocking(true).unwrap();
+        let input = InputPipes { kbd: Some(kbd), touch: Some(TouchPipe::new(host)), ..InputPipes::none() };
+        let agent = Agent::unavailable("none");
+        let (events, _rx) = std::sync::mpsc::channel();
+        let latest = Arc::new(Mutex::new(None));
+        let go = |m| handle(m, Some(&input), &agent, &events, &latest);
+        let got = || {
+            let mut all = Vec::new();
+            let mut b = [0u8; 4096];
+            while let Ok(n) = guest.recv(&mut b) {
+                all.extend(b[..n].chunks(8).map(|c| <[u8; 8]>::try_from(c).unwrap()));
+            }
+            all
+        };
+        go(ToVmm::Pointer { x: 10, y: 20 });
+        go(ToVmm::Button { code: ev::BTN_RIGHT, down: true });
+        go(ToVmm::Wheel { dx: 0, dy: 3 });
+        assert!(got().is_empty(), "hover, right button, wheel: nothing");
+        go(ToVmm::Button { code: ev::BTN_LEFT, down: true });
+        let down = got();
+        assert!(down.contains(&event(ev::EV_KEY, ev::BTN_TOUCH, 1)) && down.contains(&event(ev::EV_ABS, ev::ABS_MT_POSITION_X, 10)));
+        go(ToVmm::Pointer { x: 30, y: 40 });
+        assert!(got().contains(&event(ev::EV_ABS, ev::ABS_MT_POSITION_Y, 40)));
+        go(ToVmm::Button { code: ev::BTN_LEFT, down: false });
+        assert!(got().contains(&event(ev::EV_ABS, ev::ABS_MT_TRACKING_ID, -1)));
+        go(ToVmm::Key { code: 30, down: true });
+        let mut b = [0u8; 64];
+        assert_eq!(kbd_guest.recv(&mut b).unwrap(), 16);
+    }
+
     #[test]
     fn pointers_land_on_their_monitor() {
         // One monitor: untouched.

@@ -451,8 +451,20 @@ pub enum GuestOs {
 }
 
 impl GuestOs {
+    /// What a new VM can be (Android VMs come from their own tooling).
     pub const ALL: [GuestOs; 7] =
         [GuestOs::Ubuntu, GuestOs::Windows, GuestOs::Debian, GuestOs::Fedora, GuestOs::Alpine, GuestOs::Linux, GuestOs::Other];
+    /// Every one, `ALL` first: what a VM's settings can say.
+    pub const EVERY: [GuestOs; 8] = [
+        GuestOs::Ubuntu,
+        GuestOs::Windows,
+        GuestOs::Debian,
+        GuestOs::Fedora,
+        GuestOs::Alpine,
+        GuestOs::Linux,
+        GuestOs::Other,
+        GuestOs::Android,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
