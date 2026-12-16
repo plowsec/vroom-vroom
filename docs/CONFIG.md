@@ -10,7 +10,7 @@
 | Key | Default | What it does |
 |---|---|---|
 | `name` | required | VM name. 1-64 chars of `A-Z a-z 0-9 . _ -`. |
-| `os` | guessed | `ubuntu`, `windows`, `debian`, `fedora`, `alpine`, `linux`, `other`. Only picks icons and defaults. |
+| `os` | guessed | `ubuntu`, `windows`, `debian`, `fedora`, `alpine`, `linux`, `other`: icons and defaults. `android`: a board of its own ([Android](#android)); never guessed. |
 | `cpus` | 2 | Virtual CPUs, 1-64. |
 | `memory_mib` | 2048 | RAM in MiB. |
 | `balloon` | true | Guest returns freed memory (free page reporting), and its caches when the Mac runs short (balloon inflates). Linux: `virtio_balloon`, in stock kernels; Windows: virtio-win Balloon driver. |
@@ -61,7 +61,30 @@ type = "kernel"
 kernel = "Image"
 initrd = "initrd"                # optional
 cmdline = "console=ttyAMA0 root=/dev/vda1"
+# bootconfig = "bootconfig"      # optional text file, appended to the initrd at start
 ```
+
+| Key | What it does |
+|---|---|
+| `bootconfig` | Linux bootconfig (`/proc/bootconfig`, Android's `androidboot.*`): appended to `initrd` at each start (kernel trailer format: text, NUL padding to 4 bytes, size, checksum, `#BOOTCONFIG\n`). Needs `initrd`. At most 32766 bytes, no NUL inside. Adds `bootconfig` to the command line if it isn't there. Kernel needs `CONFIG_BOOT_CONFIG`. |
+
+## Android
+
+`os = "android"`: Cuttlefish images by direct kernel boot. Needs `[boot] type = "kernel"` and `virtio_transport = "pci"` (else an error). `androidboot.boot_devices = 3f000000.pcie`.
+
+| | |
+|---|---|
+| PCI slots | 0 host bridge, then GPU (if `[display] gpu`), console (32 hvc ports), disks, rng, keyboard, touchscreen, balloon, `[[net]]`s, sound, shares, 4 hot plug ports |
+| hvc0 | `<state dir>/android/kernel.log` (`console=hvc0`) |
+| hvc2 | `<state dir>/android/logcat.log` |
+| hvc1, hvc3..31 | null: output dropped, no input |
+| Logs | appended across starts; emptied past 64 MiB (a line says so) |
+| Touchscreen | name `Cuttlefish Vhost User Multitouch Touchscreen 0`. Left button = finger; drag = move; right/middle button, wheel: dropped |
+| Keyboard | virtio, as for other guests |
+| Guest agent | none: no agent port; `vroom guest` says so; the display keeps `[display]` size (no resize to the window) |
+| Kernel console | `console=hvc0` or `console=ttyAMA0` (serial), both work |
+
+Port roles: `crates/vmm/src/android.rs` (`HVC`). Upstream kernels make only 8 hvc ttys (`HVC_ALLOC_TTY_ADAPTERS`); Android's kernels 64.
 
 ## `[[disk]]` (repeat for more disks, up to 16)
 
