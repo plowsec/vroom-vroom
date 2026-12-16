@@ -230,9 +230,11 @@ fn open_log(p: &Path) -> std::io::Result<File> {
     Ok(f)
 }
 
-/// The touchscreen's name: Cuttlefish's, whose idc file
-/// (`touch.deviceType = touchScreen`) the images carry.
-pub const TOUCH_NAME: &str = "Cuttlefish Vhost User Multitouch Touchscreen 0";
+/// The touchscreen's name. Not Cuttlefish's: its idc file pins the
+/// touchscreen to crosvm's display ID (`touch.displayId`, from its EDID),
+/// which ours isn't, and Android then drops every touch (mapper mode
+/// DISABLED). `INPUT_PROP_DIRECT` alone makes it an internal touchscreen.
+pub const TOUCH_NAME: &str = "vroom Touchscreen";
 
 /// Most bytes a bootconfig file may have.
 pub const BOOTCONFIG_MAX: u64 = vroom_arch::bootconfig::DATA_MAX as u64;

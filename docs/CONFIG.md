@@ -77,9 +77,11 @@ cmdline = "console=ttyAMA0 root=/dev/vda1"
 | PCI slots | 0 host bridge, then GPU (if `[display] gpu`), console (32 hvc ports), disks, rng, keyboard, touchscreen, balloon, `[[net]]`s, sound, shares, 4 hot plug ports |
 | hvc0 | `<state dir>/android/kernel.log` (`console=hvc0`) |
 | hvc2 | `<state dir>/android/logcat.log` |
-| hvc1, hvc3..31 | null: output dropped, no input |
+| hvc10 | oemlock: answered by the VMM (state in memory) |
+| hvc18 | sensors control: answered by the VMM ("no sensors"); without it boot never completes |
+| hvc1, hvc3..9, 11..17, 19..31 | null: output dropped, no input |
 | Logs | appended across starts; emptied past 64 MiB (a line says so) |
-| Touchscreen | name `Cuttlefish Vhost User Multitouch Touchscreen 0`. Left button = finger; drag = move; right/middle button, wheel: dropped |
+| Touchscreen | name `vroom Touchscreen` (not Cuttlefish's: its idc pins another display, touches dropped). Left button = finger; drag = move; right/middle button, wheel: dropped |
 | Keyboard | virtio, as for other guests |
 | Guest agent | none: no agent port; `vroom guest` says so; the display keeps `[display]` size (no resize to the window) |
 | Kernel console | `console=hvc0` or `console=ttyAMA0` (serial), both work |

@@ -923,8 +923,8 @@ pub(crate) fn build(
     }
     if screen.is_some() {
         if android {
-            // The pointer is a finger (Cuttlefish's touchscreen name: its
-            // idc makes it a touchscreen whatever Android guesses).
+            // The pointer is a finger (INPUT_PROP_DIRECT: a touchscreen;
+            // see android::TOUCH_NAME).
             let (kbd_host, kbd_dev) = UnixDatagram::pair()?;
             let (touch_host, touch_dev) = UnixDatagram::pair()?;
             let (m, v) = (&ident.usb_manufacturer, ident.usb_vendor_id);

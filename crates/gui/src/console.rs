@@ -571,6 +571,23 @@ pub fn command(key: &str, cmd: &str) {
     with(key, |c| c.command(cmd));
 }
 
+/// Narrowest window for a portrait guest: the bar's buttons still fit.
+const PHONE_MIN_WIDTH: f32 = 320.0;
+/// A portrait guest's screen area height in the window, logical pixels
+/// (as tall as the usual 1280x800 window's).
+const PHONE_HEIGHT: f32 = 800.0;
+
+/// Android has no agent to take the window's size: the window takes the
+/// guest's shape instead (a phone, upright). None: the usual window.
+fn phone_window(cfg: &VmConfig, bar: f32) -> Option<(f32, f32)> {
+    let d = &cfg.display;
+    if cfg.guest_os() != GuestOs::Android || d.gpu == vroom_config::Gpu::None || d.width == 0 || d.height == 0 {
+        return None;
+    }
+    let w = (PHONE_HEIGHT * d.width as f32 / d.height as f32).max(PHONE_MIN_WIDTH);
+    Some((w, PHONE_HEIGHT + bar))
+}
+
 /// `cmd` to every VM window (for `VROOM_SHOT`).
 pub fn command_any(cmd: &str) {
     CONSOLES.with(|c| {
@@ -637,22 +654,28 @@ pub fn move_any(x: f32, y: f32) {
     }
 }
 
-/// A left button press at `from`, moves in `steps` to `to`, a release
-/// (for `VROOM_SHOT`): a click when they are the same point, else a drag
-/// (Android: a tap, a swipe). Goes through every VM window like a real one.
+/// A left button press at `from`, moves in `steps` to `to`, a release,
+/// paced like a hand (16 ms a step, a click held 80 ms) for `VROOM_SHOT`:
+/// Android takes an instant click for nothing and speed from timing.
+/// Goes through every VM window like a real one.
 pub fn drag_any(from: (f32, f32), to: (f32, f32), steps: u32) {
     use slint::platform::{PointerEventButton, WindowEvent as SlintEvent};
-    let wins: Vec<ConsoleWindow> = CONSOLES.with(|c| c.borrow().values().map(|c| c.win.clone_strong()).collect());
-    let at = |t: f32| slint::LogicalPosition::new(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-    for w in wins {
-        let win = w.window();
-        win.dispatch_event(SlintEvent::PointerMoved { position: at(0.0) });
-        win.dispatch_event(SlintEvent::PointerPressed { position: at(0.0), button: PointerEventButton::Left });
-        for i in 1..=steps {
-            win.dispatch_event(SlintEvent::PointerMoved { position: at(i as f32 / steps as f32) });
+    let at = move |t: f32| slint::LogicalPosition::new(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+    let each = |ev: SlintEvent| {
+        let wins: Vec<ConsoleWindow> = CONSOLES.with(|c| c.borrow().values().map(|c| c.win.clone_strong()).collect());
+        for w in wins {
+            w.window().dispatch_event(ev.clone());
         }
-        win.dispatch_event(SlintEvent::PointerReleased { position: at(1.0), button: PointerEventButton::Left });
+    };
+    each(SlintEvent::PointerMoved { position: at(0.0) });
+    each(SlintEvent::PointerPressed { position: at(0.0), button: PointerEventButton::Left });
+    for i in 1..=steps {
+        slint::Timer::single_shot(Duration::from_millis(16 * i as u64), move || {
+            each(SlintEvent::PointerMoved { position: at(i as f32 / steps as f32) })
+        });
     }
+    let up = Duration::from_millis(16 * steps as u64 + if steps == 0 { 80 } else { 16 });
+    slint::Timer::single_shot(up, move || each(SlintEvent::PointerReleased { position: at(1.0), button: PointerEventButton::Left }));
 }
 
 /// A click at a point of the Coherence window in front (for `VROOM_SHOT`):
@@ -932,6 +955,10 @@ fn open(key: String, path: &Path, cfg: &VmConfig, ours: UnixStream, child: Optio
         bar_px: 0.0,
     }));
     wire(&win, &key, &io);
+    if let Some((w, h)) = phone_window(cfg, win.get_bar_height()) {
+        win.set_min_w(PHONE_MIN_WIDTH);
+        win.window().set_size(slint::LogicalSize::new(w, h));
+    }
 
     if let Err(e) = win.show() {
         return Err(fail(child, e.to_string()));
@@ -2780,6 +2807,16 @@ pub fn write_png(p: &Path, buf: &SharedPixelBuffer<Rgba8Pixel>, w: u32, h: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_gets_a_phone_shaped_window() {
+        let mut c: VmConfig = toml::from_str("name = \"p\"\nos = \"android\"\n[boot]\ntype = \"kernel\"\nkernel = \"k\"\n[display]\ngpu = \"virtio2d\"\nwidth = 720\nheight = 1280\n").unwrap();
+        assert_eq!(phone_window(&c, 36.0), Some((450.0, 836.0)));
+        c.display.width = 100;
+        assert_eq!(phone_window(&c, 36.0).map(|s| s.0), Some(PHONE_MIN_WIDTH));
+        c.os = Some(GuestOs::Linux);
+        assert_eq!(phone_window(&c, 36.0), None);
+    }
 
     #[test]
     fn suspend_reasons() {

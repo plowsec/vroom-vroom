@@ -539,7 +539,9 @@ export component ConsoleWindow inherits Window {
     // The guest starts at 1280x800.
     preferred-width: 1280px;
     preferred-height: 800px + root.bar-height;
-    min-width: 640px;
+    // Narrower for a phone (Android: the window takes the guest's shape).
+    in property <length> min-w: 640px;
+    min-width: root.min-w;
     min-height: 320px;
 
     property <float> ar: mode-w > 0 && mode-h > 0 ? mode-w / mode-h : 1.6;
