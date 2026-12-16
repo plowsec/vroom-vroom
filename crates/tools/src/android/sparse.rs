@@ -79,7 +79,7 @@ pub fn read_header(r: &mut impl Read) -> Result<Header, String> {
 fn write_nonzero<W: Write + Seek>(dst: &mut W, at: u64, data: &[u8]) -> Result<(), String> {
     const PIECE: usize = 4096;
     let mut run: Option<usize> = None;
-    let mut flush = |dst: &mut W, from: usize, to: usize| -> Result<(), String> {
+    let flush =|dst: &mut W, from: usize, to: usize| -> Result<(), String> {
         dst.seek(SeekFrom::Start(at + from as u64)).map_err(|e| e.to_string())?;
         dst.write_all(&data[from..to]).map_err(|e| e.to_string())
     };

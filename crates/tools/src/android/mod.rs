@@ -315,7 +315,7 @@ mod tests {
         assert!(bc.starts_with("androidboot.hardware = cutf_cvm\n") && bc.contains("androidboot.slot_suffix = _a\n"));
         let toml = std::fs::read_to_string(&cfg).unwrap();
         assert!(toml.contains("os = \"android\"") && toml.contains("bootconfig = \"bootconfig\""));
-        assert!(toml.contains("cmdline = \"console=hvc0 earlycon=pl011,mmio32,0x9000000 loop.max_part=7 bootconfig\""));
+        assert!(toml.contains("cmdline = \"console=hvc0 earlycon=pl011,mmio32,0x9000000 loop.max_part=7 bootconfig console=x\""));
         assert_eq!(toml.matches("[[net]]").count(), 3);
         let disk = std::fs::read(d.join("os.img")).unwrap();
         let parts = gpt::tests::check_disk(&disk);

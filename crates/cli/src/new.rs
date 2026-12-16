@@ -16,6 +16,9 @@ pub enum Os {
     Ubuntu,
     /// Windows 11 ARM64 (UEFI, NVMe, TPM 2.0).
     Windows,
+    /// Android (Google's Cuttlefish phone build, direct kernel boot).
+    /// Always ready-made: see docs/ANDROID.md.
+    Android,
 }
 
 #[derive(Debug, Args)]
@@ -24,7 +27,7 @@ pub struct NewArgs {
     pub name: String,
     #[arg(long, value_enum, default_value = "linux")]
     pub os: Os,
-    /// Disk size, e.g. 64G.
+    /// Disk size, e.g. 64G (android: the userdata partition, default 16G).
     #[arg(long, default_value = "32G")]
     pub disk: String,
     /// Installer: an ISO (Linux) or an install stick image (Windows, see
@@ -56,8 +59,24 @@ pub struct NewArgs {
     #[arg(long)]
     pub desktop: bool,
     /// --ready, ubuntu: the cloud image to start from (default: download it).
+    /// android: the Cuttlefish image zip, or a folder of its images.
     #[arg(long)]
     pub image: Option<PathBuf>,
+    /// android: the ci.android.com build id (default: the latest).
+    #[arg(long)]
+    pub build: Option<String>,
+    /// android: screen size, WIDTHxHEIGHT (default 720x1280).
+    #[arg(long)]
+    pub screen: Option<String>,
+    /// android: screen density (default 320).
+    #[arg(long)]
+    pub dpi: Option<u32>,
+    /// android: SELinux permissive (bring-up only).
+    #[arg(long, hide = true)]
+    pub selinux_permissive: bool,
+    /// android: where downloads are kept (default: ~/Library/Caches/vroom).
+    #[arg(long, hide = true)]
+    pub cache: Option<PathBuf>,
     /// 3D graphics (Linux guests).
     #[arg(long)]
     pub gpu3d: bool,
@@ -75,11 +94,16 @@ impl Os {
             Os::Linux => GuestOs::Linux,
             Os::Ubuntu => GuestOs::Ubuntu,
             Os::Windows => GuestOs::Windows,
+            // Never asked: Android VMs are made by crate::android.
+            Os::Android => GuestOs::Linux,
         }
     }
 }
 
 pub fn run(a: NewArgs, load: impl Fn(&Path) -> Result<vroom_config::VmConfig, String>) -> Result<(), String> {
+    if a.os == Os::Android {
+        return android(a);
+    }
     if a.ready {
         return ready(a);
     }
@@ -156,10 +180,34 @@ fn ready(a: NewArgs) -> Result<(), String> {
             };
             Kind::Ubuntu { image, desktop: a.desktop }
         }
-        Os::Linux => return Err("--ready makes ubuntu or windows VMs".into()),
+        Os::Linux | Os::Android => return Err("--ready makes ubuntu, windows or android VMs".into()),
     };
     let cfg = vroom_tools::ready::create(&spec, &kind, &mut say)?;
     println!("created {}", cfg.display());
     println!("start it: vroom-gui {}", cfg.display());
     Ok(())
+}
+
+fn android(a: NewArgs) -> Result<(), String> {
+    if !vroom_config::valid_name(&a.name) {
+        return Err(format!("name {:?}: use letters, digits, '.', '_' or '-'", a.name));
+    }
+    let disk = if a.disk == "32G" { "16G" } else { a.disk.as_str() };
+    let userdata = crate::disk::parse_size(disk)?;
+    if userdata < 4 << 30 {
+        return Err("--disk: Android needs 4G of userdata or more".into());
+    }
+    crate::android::new(crate::android::New {
+        name: a.name,
+        dir: a.dir,
+        cpus: a.cpus,
+        memory_mib: a.memory_mib,
+        userdata,
+        image: a.image,
+        build: a.build,
+        cache: a.cache,
+        screen: a.screen,
+        dpi: a.dpi,
+        selinux_permissive: a.selinux_permissive,
+    })
 }

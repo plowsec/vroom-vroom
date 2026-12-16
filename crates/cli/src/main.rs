@@ -1,5 +1,6 @@
 //! `vroom` command line.
 
+mod android;
 mod camera;
 mod clip;
 mod disk;
@@ -108,6 +109,9 @@ enum Cmd {
     Net,
     /// Create a VM: write <name>.toml and its disk.
     New(new::NewArgs),
+    /// Android guests: helpers (`vroom new NAME --os android` makes one).
+    #[command(subcommand)]
+    Android(android::AndroidCmd),
     /// Bring a VM over from VMware (copies its disks, VMware's copy stays).
     Import(import::ImportArgs),
     /// Snapshot housekeeping (list, delete, prune disk layers).
@@ -195,6 +199,7 @@ fn main() -> ExitCode {
         Cmd::Disk(d) => disk::run(d),
         Cmd::Snapshot(s) => snap::run(s, load, default_state_dir),
         Cmd::New(a) => new::run(a, load),
+        Cmd::Android(c) => android::run(c),
         Cmd::Import(a) => import::run(a),
         Cmd::GuestTools(c) => tools::run(c),
         Cmd::Guest(c) => guest::run(c, load, default_state_dir),
