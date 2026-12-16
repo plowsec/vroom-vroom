@@ -65,6 +65,54 @@ Numbers (vs the QEMU reference, same artifacts, same Mac):
 | integer loop, same C code, ms (Mac native: 2296-2335) | 2305-2323 | |
 | Settings scrolled 20 times (`dumpsys gfxinfo`) | 401 frames, 0 janky, p50 5 ms, p99 14 ms | |
 
+## Google Play services
+
+MindTheGapps (Play services, Play Store, GSF) put into a userdebug VM's overlayfs over adb. `adb root` and SELinux enforcing stay.
+
+```bash
+# MindTheGapps 17.0.0 arm64 zip + its .sha256sum: github.com/MindTheGapps/17.0.0-arm64/releases
+sha256sum -c MindTheGapps-17.0.0-arm64-*.zip.sha256sum
+vroom new phone --os android                       # fresh VM; boot it once
+scripts/android-gapps.sh MindTheGapps-17.0.0-arm64-*.zip localhost:5555
+```
+
+Needs `adb` and `unzip` (Mac or Linux). ~50 s; two reboots the first time. Run again: harmless (nothing copied, no reboot).
+
+| Step | What |
+|---|---|
+| check | fingerprint `*/aosp_cf_*:userdebug/*`, `ro.debuggable=1`, device `vsoc_*`, zip's SDK and arch |
+| `adb root`, `adb remount` | first time: verity off, reboot, remount. Overlay upper dirs on `/mnt/scratch`: an 8 GiB image in userdata (`/data/gsi/remount`); survives reboots |
+| copy | zip's `system/product` → `/product`, `system/system_ext` → `/system_ext` (~700 MB); root:root, 0755/0644, `restorecon` |
+| skipped | `VelvetTitan` (tablet; the zip's installer drops it too), `addon.d` (recovery OTA hook), 32-bit libs (none in 17.0.0) |
+| removed | `/system_ext/priv-app/Provision` (Google's SetupWizard replaces it, as the installer does) |
+| reboot, check | GMS (from the `com.google.android.gmssystem` APEX), GSF, Play Store; prints the GSF Android ID |
+
+Setup wizard: stays off (`androidboot.setupwizard_mode=DISABLED`): boots to the launcher.
+
+By hand, in order:
+
+1. Play Store → Sign in (or Settings → Google → Sign in).
+2. On any browser, signed in to the same account: https://www.google.com/android/uncertified/ → the GSF Android ID the script printed. Can take minutes to hours to apply; then reboot the VM. Still blocked: clear Play Store's and Play services' data, reboot.
+
+GSF ID later: `adb shell su 0 sqlite3 /data/data/com.google.android.gms/databases/gservices.db "select value from main where name='android_id'"`.
+
+| | |
+|---|---|
+| RAM, 4 GiB VM | idle with GMS: ~1.75 GB used, ~2.5 GB available (stock: ~1.4 GB used). 4 GiB is enough; `--memory-mib 6144` for heavy apps |
+| Play Store, GMS | update themselves after the first boot (into `/data`); Play Store → Settings → About says "Device is not certified" until step 2 |
+| state | survives reboot and suspend/resume; `adb install` still works |
+| userdata | the scratch image takes 8 GiB of `--disk 16G`: ~6 GB left for apps. Want more: `vroom new ... --disk 32G` |
+
+Doesn't work:
+
+- Play Integrity (device/strong verdicts), so apps that need a certified device (banking, Netflix, Wallet, some games). The build is test-keys, unlocked, `userdebug`.
+- Hardware-backed key attestation: KeyMint is the non-secure software one.
+- 32-bit apps: arm64-only image (no 32-bit zygote).
+
+Undo: a fresh VM.
+
+Licence: Google's apps are proprietary; MindTheGapps is a third-party package. Not shipped with vroom: the user downloads it.
+
 ## The VM folder
 
 | File | What |
@@ -191,7 +239,8 @@ Boot to `VIRTUAL_DEVICE_BOOT_COMPLETED` (logcat): ~8 s, first boot included. ~1.
 - The window's Shut down opens the power menu; a scripted shutdown needs adb (`reboot -p`).
 - Lock screen after boot: swipe up (no PIN). `adb shell locksettings set-disabled true` drops it.
 - Microphone (`[audio] input`) untested.
-- GPU: software rendering only (SwiftShader); no Play services.
-- Bluetooth app crashes (nothing on hvc5), Thread/BT/UWB/NFC HALs log errors: harmless.
+- GPU: software rendering only (SwiftShader).
+- No Play services out of the box: see [Google Play services](#google-play-services).
+- Bluetooth app crashes about every 25 s ("Can't start HAL": nothing on hvc5) and `com.android.phone` ANRs at startup in a loop, with or without GMS. Thread/BT/UWB/NFC HALs log errors: harmless.
 - `console=ttyAMA0` instead of `hvc0` works; hvc numbers don't change.
 - vbmeta digest isn't passed: AVB runs in the permissive (unlocked) mode.
