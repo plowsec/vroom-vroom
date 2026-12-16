@@ -319,10 +319,14 @@ impl Session {
                     self.note(&format!("reset failed: {e}"));
                 }
             }
-            Action::GuestShutdown => {
-                self.vmm.agent().send(AgentCmd::Shutdown { reboot: false });
-                self.note("asked guest to shut down");
-            }
+            Action::GuestShutdown => match self.vmm.agent().unavailable_reason() {
+                // Nobody to ask (Android): say so, not that we asked.
+                Some(why) => self.note(&format!("{why}: shut it down from inside (Android: adb shell reboot -p), or Ctrl-A x")),
+                None => {
+                    self.vmm.agent().send(AgentCmd::Shutdown { reboot: false });
+                    self.note("asked guest to shut down");
+                }
+            },
             Action::PushClipboard => {
                 self.vmm.agent().send(AgentCmd::PushClipboard);
                 self.note("host clipboard sent to guest");

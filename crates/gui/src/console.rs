@@ -637,6 +637,24 @@ pub fn move_any(x: f32, y: f32) {
     }
 }
 
+/// A left button press at `from`, moves in `steps` to `to`, a release
+/// (for `VROOM_SHOT`): a click when they are the same point, else a drag
+/// (Android: a tap, a swipe). Goes through every VM window like a real one.
+pub fn drag_any(from: (f32, f32), to: (f32, f32), steps: u32) {
+    use slint::platform::{PointerEventButton, WindowEvent as SlintEvent};
+    let wins: Vec<ConsoleWindow> = CONSOLES.with(|c| c.borrow().values().map(|c| c.win.clone_strong()).collect());
+    let at = |t: f32| slint::LogicalPosition::new(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+    for w in wins {
+        let win = w.window();
+        win.dispatch_event(SlintEvent::PointerMoved { position: at(0.0) });
+        win.dispatch_event(SlintEvent::PointerPressed { position: at(0.0), button: PointerEventButton::Left });
+        for i in 1..=steps {
+            win.dispatch_event(SlintEvent::PointerMoved { position: at(i as f32 / steps as f32) });
+        }
+        win.dispatch_event(SlintEvent::PointerReleased { position: at(1.0), button: PointerEventButton::Left });
+    }
+}
+
 /// A click at a point of the Coherence window in front (for `VROOM_SHOT`):
 /// goes through the window like a real one. `title`: the window whose
 /// title has it, else the guest's window in front.
@@ -1466,6 +1484,13 @@ impl Console {
                 if self.state == VmState::Paused {
                     send(self, Command::Resume);
                 }
+                if self.no_tools {
+                    // Android: no agent to ask. Power + Volume Up, as on
+                    // a phone, opens its power menu (a long Power press
+                    // asks for the assistant there).
+                    self.android_power_menu();
+                    return;
+                }
                 send(self, Command::Shutdown);
                 self.guest_stopping = true;
                 self.update_busy();
@@ -1527,6 +1552,26 @@ impl Console {
             "settings" => msg::send(Msg::ShowLibrary(Some(self.key.clone()))),
             _ => {}
         }
+    }
+
+    /// Power and Volume Up held a moment: Android's power menu.
+    fn android_power_menu(&mut self) {
+        const POWER: u16 = 116;
+        const VOLUME_UP: u16 = 115;
+        {
+            let mut io = self.io.borrow_mut();
+            io.send(ToVmm::Key { code: POWER, down: true });
+            io.send(ToVmm::Key { code: VOLUME_UP, down: true });
+        }
+        let k = self.key.clone();
+        slint::Timer::single_shot(Duration::from_millis(600), move || {
+            with(&k, |c| {
+                let mut io = c.io.borrow_mut();
+                io.send(ToVmm::Key { code: VOLUME_UP, down: false });
+                io.send(ToVmm::Key { code: POWER, down: false });
+            });
+        });
+        self.toast_for("Android's power menu: tap Power off", Duration::from_secs(6));
     }
 
     /// What the reader thread collected since the last wakeup.

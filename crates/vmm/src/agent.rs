@@ -270,7 +270,7 @@ impl Agent {
         Self { tx, status: Arc::new(Mutex::new(AgentStatus::default())), unavailable: Some(why) }
     }
 
-    pub(crate) fn unavailable_reason(&self) -> Option<&'static str> {
+    pub fn unavailable_reason(&self) -> Option<&'static str> {
         self.unavailable
     }
 

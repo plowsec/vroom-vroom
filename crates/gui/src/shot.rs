@@ -10,7 +10,8 @@
 //! code; "vmkey:125+19" a combination), "vmtype:notepad" text,
 //! "cohclick:X,Y[,title]" a click on a Coherence window, "tip:Text" the
 //! tooltip with that exact text shown, "vmmove:X,Y"
-//! the mouse to a VM window's point, "shot:out.png" a
+//! the mouse to a VM window's point, "vmclick:X,Y" a left click there,
+//! "vmdrag:X1,Y1,X2,Y2" a drag (Android: tap, swipe), "shot:out.png" a
 //! picture now, "libshot:out.png" one of the library window, "barshot:out.png"
 //! one of the Coherence bar, "cohstart:Calculator" a name in its app field
 //! and Enter, "cohtype:calc" a name there without Enter (suggestions);
@@ -123,6 +124,13 @@ fn run(acts: Vec<String>, i: usize, out: PathBuf, delay: f64) {
             crate::console::type_any(t);
         } else if let Some((x, y)) = a.strip_prefix("vmmove:").and_then(|p| p.split_once(',')) {
             crate::console::move_any(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+        } else if let Some(p) = a.strip_prefix("vmclick:").or_else(|| a.strip_prefix("vmdrag:")) {
+            let v: Vec<f32> = p.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            match v[..] {
+                [x, y] => crate::console::drag_any((x, y), (x, y), 0),
+                [x1, y1, x2, y2] => crate::console::drag_any((x1, y1), (x2, y2), 12),
+                _ => eprintln!("shot: {a}: X,Y or X1,Y1,X2,Y2"),
+            }
         } else if let Some(p) = a.strip_prefix("shot:") {
             picture(&PathBuf::from(p));
         } else if let Some(p) = a.strip_prefix("libshot:") {
