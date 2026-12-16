@@ -194,7 +194,7 @@ pub fn trailer(text: &str, initrd_len: u64) -> Result<Vec<u8>, String> {
     }
     let mut data = text.as_bytes().to_vec();
     data.push(0);
-    while (initrd_len + data.len() as u64) % 4 != 0 {
+    while !(initrd_len + data.len() as u64).is_multiple_of(4) {
         data.push(0);
     }
     if data.len() > MAX_SIZE {

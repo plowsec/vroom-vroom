@@ -64,7 +64,7 @@ pub fn read_header(r: &mut impl Read) -> Result<Header, String> {
     if h.header_size < 28 || h.chunk_header_size < 12 {
         return Err("sparse image: header sizes too small".into());
     }
-    if h.block_size == 0 || h.block_size % 4 != 0 || h.block_size > (64 << 20) {
+    if h.block_size == 0 || !h.block_size.is_multiple_of(4) || h.block_size > (64 << 20) {
         return Err(format!("sparse image: block size {}", h.block_size));
     }
     if h.raw_size() > MAX_RAW {
@@ -143,7 +143,8 @@ pub fn expand<R: Read, W: Write + Seek>(src: &mut R, dst: &mut W, at: u64) -> Re
                 }
                 let v: [u8; 4] = read_n(src)?;
                 if v != [0; 4] {
-                    let pattern: Vec<u8> = v.iter().copied().cycle().take(buf.len()).collect();
+                    let len = (n * bs).min(buf.len() as u64) as usize;
+                    let pattern: Vec<u8> = v.iter().copied().cycle().take(len).collect();
                     let mut left = n * bs;
                     let mut p = pos;
                     while left > 0 {
@@ -280,6 +281,22 @@ pub(crate) mod tests {
         assert!(run(b"not sparse at all, no no no no".to_vec()).is_err());
     }
 
+    /// Takes writes anywhere, keeps nothing.
+    struct Discard;
+    impl Write for Discard {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Seek for Discard {
+        fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+            Ok(0)
+        }
+    }
+
     #[test]
     fn junk_never_panics() {
         let base = image(4, 9, &[chunk(RAW, 2, &[9; 8]), chunk(FILL, 3, &[1, 0, 0, 0]), chunk(DONT_CARE, 4, &[])]);
@@ -291,7 +308,7 @@ pub(crate) mod tests {
             let mut v = base.clone();
             let at = 4 + (x as usize) % (v.len() - 4);
             v[at] = (x >> 8) as u8;
-            let _ = expand(&mut Cursor::new(&v), &mut Cursor::new(Vec::new()), 0);
+            let _ = expand(&mut Cursor::new(&v), &mut Discard, 0);
         }
     }
 }
