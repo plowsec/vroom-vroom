@@ -255,7 +255,8 @@ component VmBar inherits HorizontalLayout {
             text: root.mic-on && root.camera-on ? "The guest uses this Mac's camera and microphone" : root.camera-on ? "The guest uses this Mac's camera" : "The guest records from this Mac's microphone";
         }
     }
-    if root.wide && root.cpu-text != "": Rectangle {
+    // Not on a phone's narrow bar.
+    if root.wide && !root.phone && root.cpu-text != "": Rectangle {
         horizontal-stretch: 0;
         width: cl.preferred-width;
         cl := HorizontalLayout {
@@ -1481,7 +1482,9 @@ export component ConsoleWindow inherits Window {
     }
     if root.proxy-open: Rectangle {
         width: min(380px, root.width - 16px);
-        height: min(pxl.preferred-height, root.height - root.pop-y - 12px);
+        // Wrapped lines in rows (the causes) come out short in the
+        // layout's height: room for them, up to the window's bottom.
+        height: min(pxl.preferred-height + root.proxy-causes.length * 18px, root.height - root.pop-y - 12px);
         x: clamp(root.pop-x - self.width, 8px, root.width - self.width - 8px);
         y: root.pop-y + 4px;
         background: #242427f2;

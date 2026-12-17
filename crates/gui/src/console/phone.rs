@@ -648,6 +648,7 @@ impl Console {
         match cmd {
             "phone.shot" => self.phone_shot(),
             "camera-menu" => self.camera_open(),
+            "camera.close" => self.win.set_cam_open(false),
             "camera.off" => self.camera_send(CameraCmd::Off),
             "camera.mac" => self.camera_send(CameraCmd::Mac),
             "camera.choose" => self.camera_choose(),
@@ -682,7 +683,12 @@ impl Console {
         let Some((buf, w, h)) = self.scaled(u32::MAX) else {
             return self.toast("No screen to take");
         };
-        let dir = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Desktop")).filter(|d| d.is_dir()).unwrap_or_else(std::env::temp_dir);
+        // VROOM_SCREENSHOTS: another folder (tests).
+        let dir = std::env::var_os("VROOM_SCREENSHOTS")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Desktop")))
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
         let file: String = self.name.chars().filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).collect();
         let p = dir.join(format!("{file}-{}.png", crate::fmt::local_stamp(crate::fmt::now())));
         match super::write_png(&p, &buf, w, h) {

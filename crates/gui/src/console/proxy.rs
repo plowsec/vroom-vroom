@@ -25,6 +25,9 @@ const POLL: Duration = Duration::from_secs(2);
 const KEEP: usize = 2000;
 /// Records looked at for the button's state: the latest ones.
 const RECENT: usize = 40;
+/// Records the popover's causes come from: the latest ones (a fixed
+/// problem drops out).
+const CAUSES_FROM: usize = 300;
 /// The site Check tries through the proxy.
 const PROBE: &str = "example.com";
 
@@ -63,7 +66,9 @@ pub(super) fn glance(st: &Status, records: &[Record], restart: bool) -> Glance {
     if restart || !st.nat_ok {
         return Glance::Failing("restart VM");
     }
-    let last = records.iter().rev().take(RECENT).find(|r| !r.open && r.outcome != Outcome::NoData);
+    // The latest that says something: finished (not empty), or open
+    // with data back through the proxy (a long-lived tunnel works).
+    let last = records.iter().rev().take(RECENT).find(|r| if r.open { r.down > 0 } else { r.outcome != Outcome::NoData });
     if let Some(r) = last {
         return if r.outcome.failed() { Glance::Failing(short(r.outcome)) } else { Glance::Intercepting };
     }
@@ -300,13 +305,13 @@ impl Console {
             match g {
                 Glance::Off => "Off: the guest's traffic goes straight out.".into(),
                 Glance::On => "On. Nothing through it yet.".into(),
-                _ => format!("{done} connections through it, {open} open."),
+                _ => format!("{done} connections to it, {open} open."),
             }
             .into(),
         );
         self.win.set_proxy_note(restart.unwrap_or_default().into());
         if self.win.get_proxy_open() {
-            let rows: Vec<ProxyCause> = causes(&st, &recs)
+            let rows: Vec<ProxyCause> = causes(&st, &recs[recs.len().saturating_sub(CAUSES_FROM)..])
                 .into_iter()
                 .map(|c| ProxyCause { title: c.title.into(), names: c.names.into(), hint: c.hint.into(), count: c.count.min(i32::MAX as u64) as i32, severe: c.severe })
                 .collect();
@@ -647,7 +652,11 @@ mod tests {
         // Open and empty ones say nothing.
         let mut open = rec(4, Outcome::ProxyUnreachable, "", "x");
         open.open = true;
-        assert_eq!(glance(&status(true), &[ok, open, rec(5, Outcome::NoData, "", "y")], false), Glance::Intercepting);
+        assert_eq!(glance(&status(true), &[ok, open.clone(), rec(5, Outcome::NoData, "", "y")], false), Glance::Intercepting);
+        // A tunnel still open with data back, after older failures: works.
+        let mut tunnel = rec(7, Outcome::Open, "", "example.com");
+        (tunnel.open, tunnel.down) = (true, 5000);
+        assert_eq!(glance(&status(true), &[rec(6, Outcome::ProxyUnreachable, "", "x"), tunnel], false), Glance::Intercepting);
         assert_eq!(glance(&status(true), &[rec(6, Outcome::ProxyUnreachable, "connection refused", "x")], false), Glance::Failing("unreachable"));
         assert_eq!(glance(&status(true), &[], true), Glance::Failing("restart VM"));
         let mut st = status(true);
