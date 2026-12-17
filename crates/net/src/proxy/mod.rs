@@ -542,7 +542,7 @@ impl Observed {
                         let how = if c.app == 1 { "sent an encrypted alert" } else { "closed" };
                         return open(
                             Outcome::CertRejected,
-                            format!("TLS 1.3: client {how} right after the certificate, sent no data (inferred)"),
+                            format!("client {how} right after the certificate, sent no data (inferred, TLS 1.3)"),
                         );
                     }
                 } else if c.app >= 1 {

@@ -11,6 +11,11 @@ use smoltcp::socket::tcp;
 use super::TcpConn;
 use crate::proxy::{self, http, tls, Handle, Kind, NameFrom, Observed, Outcome, HELLO_WAIT, HOLD_MAX, REPLY_WAIT};
 
+/// A guest's half-close waits this long with nothing from the proxy
+/// before it goes on: proxies take a client's FIN for "gone" and drop
+/// the answer (mitmproxy: "Client disconnected"), servers don't.
+const FIN_HOLD: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
     /// Connecting to the proxy (the guest's SYN waits).
@@ -37,6 +42,10 @@ pub(super) struct Proxied {
     decided: bool,
     /// Decided before the tunnel: why it failed.
     pub failed: Option<(Outcome, String)>,
+    /// The proxy last sent us something.
+    pub last_down: Instant,
+    /// When we saw the guest's FIN (held, see FIN_HOLD).
+    fin: Option<Instant>,
 }
 
 /// What the pump does with the connection now.
@@ -63,6 +72,8 @@ impl Proxied {
             obs: Observed { port: dst.port(), ..Default::default() },
             decided: false,
             failed: None,
+            last_down: now,
+            fin: None,
         }
     }
 
@@ -72,9 +83,21 @@ impl Proxied {
         self.since = Instant::now();
     }
 
-    /// Before the tunnel: wants a faster tick.
+    /// Has a deadline soon: wants a faster tick.
     pub fn waiting(&self) -> bool {
-        matches!(self.phase, Phase::Hello | Phase::Reply)
+        matches!(self.phase, Phase::Hello | Phase::Reply) || self.fin.is_some()
+    }
+
+    /// The guest half-closed: keep the proxy's side open while it may
+    /// still answer.
+    pub fn hold_fin(&mut self) -> bool {
+        let now = Instant::now();
+        let since = *self.fin.get_or_insert(now);
+        let hold = now.duration_since(since.max(self.last_down)) < FIN_HOLD;
+        if !hold {
+            self.fin = None;
+        }
+        hold
     }
 
     fn fail(&mut self, o: Outcome, why: String) -> Step {

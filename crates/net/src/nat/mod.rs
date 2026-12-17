@@ -794,7 +794,12 @@ impl Nat {
             }
             let established_once =
                 !matches!(s.state(), tcp::State::Listen | tcp::State::SynReceived | tcp::State::SynSent);
-            if established_once && !s.may_recv() && c.to_host.is_empty() && !c.host_wr_closed {
+            if established_once
+                && !s.may_recv()
+                && c.to_host.is_empty()
+                && !c.host_wr_closed
+                && !c.proxied.as_mut().is_some_and(|p| p.hold_fin())
+            {
                 let _ = c.stream.shutdown(Shutdown::Write);
                 c.host_wr_closed = true;
             }
@@ -812,6 +817,7 @@ impl Nat {
                     Ok(n) => {
                         let _ = s.send_slice(&buf[..n]);
                         if let Some(p) = c.proxied.as_mut() {
+                            p.last_down = Instant::now();
                             p.obs.proxy_sent(&buf[..n]);
                             p.check(ph);
                         }

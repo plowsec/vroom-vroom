@@ -552,3 +552,41 @@ fn other_ports_go_direct_and_are_counted_quic_is_refused() {
     assert_eq!(h.counts().quic_blocked, 1);
     assert_eq!(g.n.udp.len(), 1);
 }
+
+#[test]
+fn a_guest_half_close_waits_for_the_answer() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let req = b"GET / HTTP/1.1\r\nHost: h.example\r\n\r\n".to_vec();
+    let n = req.len();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut head = [0u8; 256];
+        let mut got = 0;
+        while !head[..got].ends_with(b"\r\n\r\n") {
+            got += s.read(&mut head[got..]).unwrap();
+        }
+        s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        let mut r = vec![0u8; n];
+        s.read_exact(&mut r).unwrap();
+        // Like mitmproxy: a client EOF before the answer drops it.
+        s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let eof = matches!(s.read(&mut [0u8; 1]), Ok(0));
+        if !eof {
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+        }
+        eof
+    });
+    let mut g = Guest::new(with_proxy(addr, proxy::Ports::List(vec![80])));
+    let c = g.connect(SocketAddrV4::new(*SITE.ip(), 80), 40010);
+    assert!(g.until(|g| g.sock(c).may_send()));
+    g.sock(c).send_slice(&req).unwrap();
+    g.sock(c).close();
+    let mut got = Vec::new();
+    assert!(g.until(|g| {
+        g.read_all(c, &mut got);
+        !got.is_empty()
+    }));
+    assert!(!t.join().unwrap(), "the proxy saw the FIN before it answered");
+    assert!(got.starts_with(b"HTTP/1.1 200 OK"));
+}
