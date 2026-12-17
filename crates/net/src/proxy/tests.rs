@@ -209,6 +209,12 @@ fn requests_and_replies_as_json() {
     let r: Request = serde_json::from_str(r#"{"op":"log","since":5}"#).unwrap();
     assert_eq!(r, Request::Log { since: 5, max: RING_MAX as u32 });
     assert!(serde_json::from_str::<Request>(r#"{"op":"rm"}"#).is_err());
+    let h = Handle::new(1);
+    h.direct(8443);
+    let st = Reply::Status(Status { adapters: vec![Adapter::of(&h, true)], loopback_ports: Some(vec![8080]), nat_ok: true });
+    let j = serde_json::to_string(&st).unwrap();
+    assert!(j.contains(r#""direct":[[8443,1]]"#), "{j}");
+    assert_eq!(serde_json::from_str::<Reply>(&j).unwrap(), st, "status reads back");
     let back = serde_json::to_string(&Reply::Error { why: "x".into() }).unwrap();
     assert_eq!(back, r#"{"reply":"error","why":"x"}"#);
 }

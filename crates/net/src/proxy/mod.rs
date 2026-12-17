@@ -224,6 +224,8 @@ pub struct Counts {
     /// UDP datagrams refused while the proxy is on (QUIC).
     pub quic_blocked: u64,
     /// New TCP connections to ports not proxied, by port (proxy on).
+    /// JSON: `[[port, count], ...]`.
+    #[serde(with = "port_counts")]
     pub direct: BTreeMap<u16, u64>,
     /// ... to ports past the first `DIRECT_PORTS_MAX` seen.
     pub direct_other: u64,
@@ -236,6 +238,22 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn next_seq() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Port keys as pairs: JSON map keys are strings, which a tagged enum
+/// (`Reply`) won't read back as numbers.
+mod port_counts {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(m: &BTreeMap<u16, u64>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(m.iter())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<u16, u64>, D::Error> {
+        Ok(Vec::<(u16, u64)>::deserialize(d)?.into_iter().collect())
+    }
 }
 
 struct Diag {
