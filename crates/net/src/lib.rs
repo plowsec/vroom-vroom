@@ -12,6 +12,7 @@ pub mod mac;
 pub mod nat;
 pub mod netd;
 pub mod packet;
+pub mod proxy;
 pub mod socket;
 
 use std::io;

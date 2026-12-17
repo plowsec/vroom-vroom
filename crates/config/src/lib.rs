@@ -757,6 +757,202 @@ pub struct Net {
     /// frames go either way (VMware's "Connected" box).
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub connected: bool,
+    /// NAT: the guest's TCP to these ports goes through this HTTP proxy
+    /// (Burp, mitmproxy), whatever the guest's own proxy settings say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<NetProxy>,
+}
+
+/// `proxy = "http://127.0.0.1:8080"`, or the table form for the rest:
+/// `proxy = { url = "http://127.0.0.1:8080", ports = "all", quic = "allow", enabled = false }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetProxy {
+    pub url: String,
+    pub ports: ProxyPorts,
+    pub quic: ProxyQuic,
+    /// False: off, but the address stays (and the sandbox allows it, so
+    /// it can be turned on while the VM runs).
+    pub enabled: bool,
+}
+
+/// Which guest TCP destination ports go through the proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyPorts {
+    All,
+    List(Vec<u16>),
+}
+
+impl Default for ProxyPorts {
+    fn default() -> Self {
+        ProxyPorts::List(vec![80, 443])
+    }
+}
+
+impl ProxyPorts {
+    pub fn contains(&self, port: u16) -> bool {
+        match self {
+            ProxyPorts::All => true,
+            ProxyPorts::List(l) => l.contains(&port),
+        }
+    }
+
+    /// "80,443", "all": as `vroom proxy --ports` takes it.
+    pub fn parse(s: &str) -> Result<ProxyPorts> {
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("all") {
+            return Ok(ProxyPorts::All);
+        }
+        let bad = || Error::Invalid(format!("proxy ports {s:?}: \"all\" or a list like \"80,443\""));
+        let l = s.split(',').map(|p| p.trim().parse::<u16>().map_err(|_| bad())).collect::<Result<Vec<_>>>()?;
+        let p = ProxyPorts::List(l);
+        p.check()?;
+        Ok(p)
+    }
+
+    fn check(&self) -> Result<()> {
+        match self {
+            ProxyPorts::List(l) if l.is_empty() || l.len() > PROXY_PORTS_MAX || l.contains(&0) => {
+                Err(Error::Invalid(format!("net.proxy ports: 1 to {PROXY_PORTS_MAX} ports, none of them 0, or \"all\"")))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl std::fmt::Display for ProxyPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProxyPorts::All => f.write_str("all"),
+            ProxyPorts::List(l) => f.write_str(&l.iter().map(u16::to_string).collect::<Vec<_>>().join(",")),
+        }
+    }
+}
+
+/// QUIC (UDP to a proxied port) while the proxy is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyQuic {
+    /// Refused (ICMP port unreachable): clients fall back to TCP, which
+    /// goes through the proxy.
+    #[default]
+    Block,
+    /// Goes out as before, around the proxy.
+    Allow,
+}
+
+/// Most ports `proxy.ports` may list.
+pub const PROXY_PORTS_MAX: usize = 64;
+
+/// A proxy URL's host and port: `http://HOST:PORT`, HOST a name, an IPv4
+/// address or `[IPv6]`. No login, no path.
+pub fn proxy_addr(url: &str) -> Result<(String, u16)> {
+    let bad = |why: &str| Error::Invalid(format!("net.proxy {url:?}: {why} (http://HOST:PORT, e.g. http://127.0.0.1:8080)"));
+    let rest = url
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("http://"))
+        .map(|_| &url[7..])
+        .ok_or_else(|| bad("an http:// URL"))?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.contains('@') {
+        return Err(bad("proxy logins aren't supported: turn the proxy's authentication off"));
+    }
+    if rest.contains(['/', '?', '#']) {
+        return Err(bad("no path"));
+    }
+    let (host, port) = rest.rsplit_once(':').ok_or_else(|| bad("the port is missing"))?;
+    let port: u16 = port.parse().ok().filter(|p| *p != 0).ok_or_else(|| bad("bad port"))?;
+    let host = if let Some(h) = host.strip_prefix('[') {
+        let h = h.strip_suffix(']').ok_or_else(|| bad("bad address"))?;
+        h.parse::<std::net::Ipv6Addr>().map_err(|_| bad("bad IPv6 address"))?;
+        h
+    } else {
+        host
+    };
+    let name_ok = !host.is_empty()
+        && host.len() <= 253
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
+        && !host.starts_with(['.', '-']);
+    if !name_ok {
+        return Err(bad("bad host"));
+    }
+    Ok((host.to_string(), port))
+}
+
+impl NetProxy {
+    pub fn new(url: &str) -> NetProxy {
+        NetProxy { url: url.to_string(), ports: ProxyPorts::default(), quic: ProxyQuic::default(), enabled: true }
+    }
+
+    pub fn check(&self) -> Result<()> {
+        proxy_addr(&self.url)?;
+        self.ports.check()
+    }
+
+    /// Only the URL set: written as a plain string.
+    fn plain(&self) -> bool {
+        self.ports == ProxyPorts::default() && self.quic == ProxyQuic::default() && self.enabled
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProxyTable {
+    url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ports: Option<PortsRepr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quic: Option<ProxyQuic>,
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    enabled: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum PortsRepr {
+    List(Vec<u16>),
+    Word(String),
+}
+
+impl Serialize for NetProxy {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        if self.plain() {
+            return s.serialize_str(&self.url);
+        }
+        let ports = match &self.ports {
+            p if *p == ProxyPorts::default() => None,
+            ProxyPorts::All => Some(PortsRepr::Word("all".into())),
+            ProxyPorts::List(l) => Some(PortsRepr::List(l.clone())),
+        };
+        let quic = (self.quic != ProxyQuic::default()).then_some(self.quic);
+        ProxyTable { url: self.url.clone(), ports, quic, enabled: self.enabled }.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for NetProxy {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = NetProxy;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a proxy URL, or { url, ports, quic, enabled }")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<NetProxy, E> {
+                Ok(NetProxy::new(v))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, m: A) -> std::result::Result<NetProxy, A::Error> {
+                use serde::de::Error as _;
+                let t = ProxyTable::deserialize(serde::de::value::MapAccessDeserializer::new(m))?;
+                let ports = match t.ports {
+                    None => ProxyPorts::default(),
+                    Some(PortsRepr::List(l)) => ProxyPorts::List(l),
+                    Some(PortsRepr::Word(w)) if w == "all" => ProxyPorts::All,
+                    Some(PortsRepr::Word(w)) => return Err(A::Error::custom(format!("proxy ports {w:?}: a list of ports or \"all\""))),
+                };
+                Ok(NetProxy { url: t.url, ports, quic: t.quic.unwrap_or_default(), enabled: t.enabled })
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 /// `[gateway]`: this guest routes adapter `lan`'s network out `wan`.
@@ -923,12 +1119,15 @@ impl Net {
                     return bad(&format!("host_ports: 1 to {HOST_PORTS_MAX} ports, none of them 0"));
                 }
                 self.mirror_net()?;
+                if let Some(p) = &self.proxy {
+                    p.check()?;
+                }
                 Ok(NetMode::Nat { port_forwards: self.port_forwards.clone() })
             }
             NetKind::Bridged | NetKind::HostOnly | NetKind::Internal
-                if self.allow_host_loopback || self.block_private || !self.host_ports.is_empty() || self.mirror.is_some() =>
+                if self.allow_host_loopback || self.block_private || !self.host_ports.is_empty() || self.mirror.is_some() || self.proxy.is_some() =>
             {
-                bad("allow_host_loopback / host_ports / block_private / mirror only apply to nat")
+                bad("allow_host_loopback / host_ports / block_private / mirror / proxy only apply to nat")
             }
             NetKind::Bridged => {
                 if self.network.is_some() || !self.port_forwards.is_empty() {
@@ -1525,6 +1724,40 @@ mod tests {
         assert!(!t.contains("mode") && !t.contains("readonly"), "{t}");
         assert!(toml::to_string(&m).unwrap().contains("mode = \"files\""));
         assert_eq!(super::UsbMode::parse("disk"), Some(super::UsbMode::Disk));
+    }
+
+    #[test]
+    fn proxy_key() {
+        let vm = |net: &str| super::VmConfig::from_toml(&format!("name = \"w\"\n[boot]\ntype = \"kernel\"\nkernel = \"/k\"\n[[net]]\n{net}\n"));
+        let c = vm("mode = \"nat\"\nproxy = \"http://127.0.0.1:8080\"").unwrap();
+        let p = c.nets[0].proxy.clone().unwrap();
+        assert_eq!((p.ports.clone(), p.quic, p.enabled), (super::ProxyPorts::List(vec![80, 443]), super::ProxyQuic::Block, true));
+        assert!(toml::to_string(&c).unwrap().contains("proxy = \"http://127.0.0.1:8080\""), "plain form back");
+        let c = vm("mode = \"nat\"\nproxy = { url = \"http://burp.lan:8080/\", ports = \"all\", quic = \"allow\", enabled = false }").unwrap();
+        let p = c.nets[0].proxy.clone().unwrap();
+        assert_eq!((p.ports.clone(), p.quic, p.enabled), (super::ProxyPorts::All, super::ProxyQuic::Allow, false));
+        let back = super::VmConfig::from_toml(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(back.nets[0].proxy, c.nets[0].proxy, "table form round trip");
+        let c = vm("mode = \"nat\"\nproxy = { url = \"http://[::1]:8080\", ports = [80, 443, 8443] }").unwrap();
+        assert!(c.nets[0].proxy.as_ref().unwrap().ports.contains(8443));
+        for bad in [
+            "mode = \"nat\"\nproxy = \"https://127.0.0.1:8080\"",
+            "mode = \"nat\"\nproxy = \"http://127.0.0.1\"",
+            "mode = \"nat\"\nproxy = \"http://u:p@127.0.0.1:8080\"",
+            "mode = \"nat\"\nproxy = \"http://127.0.0.1:8080/x\"",
+            "mode = \"nat\"\nproxy = \"http://a b:8080\"",
+            "mode = \"nat\"\nproxy = { url = \"http://127.0.0.1:8080\", port = [80] }",
+            "mode = \"nat\"\nproxy = { url = \"http://127.0.0.1:8080\", ports = [] }",
+            "mode = \"nat\"\nproxy = { url = \"http://127.0.0.1:8080\", ports = \"some\" }",
+            "mode = \"nat\"\nproxy = { url = \"http://127.0.0.1:8080\", quic = \"maybe\" }",
+            "mode = \"host-only\"\nproxy = \"http://127.0.0.1:8080\"",
+        ] {
+            assert!(vm(bad).is_err(), "{bad}");
+        }
+        assert_eq!(super::proxy_addr("HTTP://Burp:8080").unwrap(), ("Burp".to_string(), 8080));
+        assert_eq!(super::ProxyPorts::parse("80, 443,8443").unwrap().to_string(), "80,443,8443");
+        assert_eq!(super::ProxyPorts::parse("ALL").unwrap(), super::ProxyPorts::All);
+        assert!(super::ProxyPorts::parse("80,0").is_err() && super::ProxyPorts::parse("x").is_err());
     }
 
     #[test]

@@ -194,6 +194,7 @@ fn net_of(l: &NetLive, mac: [u8; 6]) -> vroom_config::Net {
         mirror: None,
         mac: Some(vroom_config::format_mac(&mac)),
         connected: true,
+        proxy: None,
     }
 }
 

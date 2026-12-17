@@ -361,6 +361,7 @@ fn unplugged(p: crate::net::Planned) -> crate::net::Planned {
         mirror: None,
         mac: p.net.mac,
         connected: false,
+        proxy: None,
     };
     crate::net::Planned { net, ..p }
 }
