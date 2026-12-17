@@ -44,7 +44,7 @@ adb root                          # uid 0 (userdebug)
 | sound | `[audio] output = true`: virtio-snd; the VMM tells the audio HAL (bootconfig) |
 | internet | eth2 (NAT): ping, DNS, HTTPS (NetworkMonitor validates; F-Droid loads its index) |
 
-`vroom guest` doesn't work: Android has no vroom agent (no clipboard sharing, no resize to the window).
+`vroom guest` doesn't work: Android has no vroom agent (no resize to the window). Use `vroom android` (below): adb, the CA store, the clipboard.
 
 ## What works (build 17174557, M-series Mac)
 
@@ -207,10 +207,82 @@ Framing on 10 and 18 (Cuttlefish `transport::RawMessage`, LE): `u32 command | is
 
 ## adb
 
+`adb` works as usual (`adb connect localhost:PORT`, PORT: the forward to guest 5555 in the VM file). Or, without adb installed:
+
 ```bash
-adb connect localhost:5555        # the port is in the VM file
-adb root                          # works (userdebug)
+vroom android shell VM [-t SECS] [-- CMD...]   # no CMD: interactive; exit = CMD's status, 124 on timeout
+vroom android root VM [--off]                  # adbd as root / back to shell
+vroom android install VM A.apk [SPLIT.apk...] [--grant] [--downgrade]   # always -r; several = split APKs
+vroom android push VM LOCAL REMOTE
+vroom android pull VM REMOTE LOCAL             # LOCAL may be a folder
+vroom android screenshot VM OUT.png
+vroom android key VM back|home|recents|menu|power|volup|voldown
+vroom android wait VM [-t SECS]                # until sys.boot_completed=1
 ```
+
+| | |
+|---|---|
+| VM | name or path to the toml; must be running |
+| address | the VM file's NAT forward to guest TCP 5555 (`0.0.0.0` → `127.0.0.1`) |
+| auth | none: the image runs adbd insecure. A device asking for AUTH: error |
+| features | shell v2 (exit status, stderr), sync v2 stat, streamed install |
+| limits | 60 s idle timeout per read; shell output capped at 16 MiB |
+| Rust API | `vroom_tools::android::adb` (`Device`, `adb_addr`, `wait_booted`, `rooted`) |
+
+## CA certificates (system store)
+
+```bash
+vroom android ca install VM ca.pem|ca.der    # adds HASH.0 (subject_hash_old, same as openssl -subject_hash_old)
+vroom android ca list VM
+vroom android ca remove VM HASH.0|all
+```
+
+Trusted like a stock CA by every app (Java/Conscrypt, OkHttp, WebView), running ones included. SELinux stays enforcing, verity stays on, stock CAs stay. Shown in Settings → Security → Trusted credentials → System.
+
+How:
+
+| Piece | Where |
+|---|---|
+| certs | `/metadata/vroom/cacerts/HASH.0` (PEM), labelled `system_security_cacerts_file` |
+| overlay | read-only overlayfs `lowerdir=/metadata/vroom/cacerts:STORE` on `/apex/com.android.conscrypt/cacerts` and `/system/etc/security/cacerts` |
+| running apps | `ca.sh all` mounts it in every mount namespace (`nsenter`): init, zygotes, each app |
+| reboot | VM bootconfig `androidboot.init_rc=/metadata/vroom/init.rc`: init reads it instead of `/system/etc/init/hw/init.rc`; it imports the stock scripts and, `on zygote-start`, runs `ca.sh` as `u:r:su:s0` (init itself may not mount there) |
+| remove | deletes the cert, re-applies; `remove all` also drops the bootconfig key |
+
+Limits:
+
+- userdebug only (`ro.debuggable=1`, `adb root`, `su`). Up to 64 certs.
+- The bootconfig is the VM's: `vroom android ca` edits `<vm>/bootconfig`; the VMM re-reads it at each boot. Editing it by hand works the same.
+- Wiping `/metadata` with the key set: no init.rc, no boot. Fix: drop `androidboot.init_rc` from the bootconfig.
+- WebView/Chrome treat system CAs as public roots: a cert for an IP or an internal name (`.local`, private IPs) fails with `net_error -210` (`ERR_CERT_NON_UNIQUE_NAME`), not `-202`. Use a public-looking DNS name. Java/Conscrypt clients don't care.
+- An app that already validated a host may reuse its session: restart it to see a change.
+
+## Clipboard
+
+Automatic in `vroom run` / the window, both ways, like other guests: `[clipboard]` `host_to_guest`, `guest_to_host`, `max_bytes` apply; the Mac's text goes in when the window has focus. Guest → Mac: ~0.1 s after the copy. Reconnects after reboots.
+
+```bash
+vroom android clip get VM
+vroom android clip set VM TEXT
+```
+
+How: a helper dex (`vroom-android.dex`) runs over adb with `app_process` as uid shell (package `com.android.shell`, which holds `READ_CLIPBOARD_IN_BACKGROUND`), listens for clipboard changes and talks frames on stdin/stdout. The VMM drives it as a guest agent offering only clipboard text.
+
+Build the helper (Debian/Ubuntu: `apt-get install --no-install-recommends openjdk-17-jdk-headless dalvik-exchange android-sdk-platform-23`):
+
+```bash
+sh scripts/guest/android-helper/build.sh OUT_DIR       # OUT_DIR/vroom-android.dex
+cp OUT_DIR/vroom-android.dex <guest-tools>/android/    # target/guest-tools/android/ or vroom.app/Contents/Resources/guest-tools/android/
+```
+
+Or `VROOM_ANDROID_HELPER=/path/vroom-android.dex`. Pushed to `/data/local/tmp/vroom-android.dex` when missing or changed.
+
+Limits:
+
+- Text only. No helper, no adb forward or both directions off: no clipboard (logged once).
+- Android shows "Shell pasted from your clipboard" when an app reads text that came from the Mac.
+- An emptied Android clipboard doesn't empty the Mac's.
+- Needs adbd up (any boot after `sys.boot_completed`); a locked screen doesn't matter.
 
 ## QEMU reference
 
@@ -235,7 +307,7 @@ Boot to `VIRTUAL_DEVICE_BOOT_COMPLETED` (logcat): ~8 s, first boot included. ~1.
 
 ## Known issues
 
-- No vroom agent: no clipboard, no `vroom guest`, the screen stays `[display]` size (no rotation to the window).
+- No vroom agent: no `vroom guest`, the screen stays `[display]` size (no rotation to the window). Clipboard: through adb, see [Clipboard](#clipboard).
 - The window's Shut down opens the power menu; a scripted shutdown needs adb (`reboot -p`).
 - Lock screen after boot: swipe up (no PIN). `adb shell locksettings set-disabled true` drops it.
 - Microphone (`[audio] input`) untested.
