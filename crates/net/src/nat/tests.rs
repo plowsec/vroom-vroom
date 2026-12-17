@@ -523,6 +523,23 @@ fn proxy_refusal_and_proxy_down_reset_the_guest_and_say_why() {
     let r = log.iter().find(|r| r.guest_port == 40005).unwrap();
     assert_eq!(r.outcome, proxy::Outcome::ProxyUnreachable, "{r:?}");
     assert!(r.detail.contains("refused"), "{r:?}");
+
+    // A port forward with nothing behind it: accepts, then closes.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let fwd = l.local_addr().unwrap();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let _ = s.read(&mut [0u8; 512]);
+    });
+    h.set(Some(proxy::Settings { url: String::new(), addr: fwd, ports: proxy::Ports::List(vec![443]), block_quic: true }));
+    let c = g.connect(SITE, 40006);
+    assert!(g.until(|g| g.sock(c).may_send()));
+    g.sock(c).send_slice(&crate::proxy::tls::tests::hello("b.example")).unwrap();
+    assert!(g.until(|g| g.sock(c).state() == tcp::State::Closed), "reset");
+    t.join().unwrap();
+    let log = h.log(0, 10).0;
+    let r = log.iter().find(|r| r.guest_port == 40006).unwrap();
+    assert_eq!(r.outcome, proxy::Outcome::ProxyUnreachable, "{r:?}");
 }
 
 #[test]

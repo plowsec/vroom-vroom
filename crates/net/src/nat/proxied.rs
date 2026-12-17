@@ -220,16 +220,22 @@ pub(super) fn before_tunnel(c: &mut TcpConn, s: &mut tcp::Socket<'static>, h: &H
                 c.to_host.drain(..n);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(e) => return p.fail(Outcome::ProxyRefused, format!("the proxy hung up before CONNECT: {e}")),
+            Err(e) => return p.fail(Outcome::ProxyUnreachable, format!("the proxy hung up before CONNECT: {e}")),
         }
     }
     // Its answer. Bytes after the head are the tunnel's: kept for the guest.
     while c.host_readable && p.reply.len() < http::REPLY_MAX {
         let room = (http::REPLY_MAX - p.reply.len()).min(buf.len());
         match c.stream.read(&mut buf[..room]) {
+            Ok(0) if p.reply.is_empty() => {
+                return p.fail(Outcome::ProxyUnreachable, "the proxy's port accepted, then closed without a word (nothing behind a forward?)".into())
+            }
             Ok(0) => return p.fail(Outcome::ProxyRefused, "the proxy hung up without answering CONNECT".into()),
             Ok(n) => p.reply.extend_from_slice(&buf[..n]),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => c.host_readable = false,
+            Err(e) if p.reply.is_empty() => {
+                return p.fail(Outcome::ProxyUnreachable, format!("the proxy's port accepted, then dropped us: {e}"))
+            }
             Err(e) => return p.fail(Outcome::ProxyRefused, format!("the proxy hung up: {e}")),
         }
     }

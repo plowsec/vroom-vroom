@@ -87,11 +87,19 @@ fn read_until(s: &mut TcpStream, cap: usize, done: impl Fn(&[u8]) -> bool) -> Ve
     b
 }
 
+/// A listener that closes without a byte: usually a port forward or an
+/// SSH tunnel whose far end has no proxy behind it.
+const SILENT: &str = "accepts, then closes without answering";
+const SILENT_HINT: &str = "nothing behind the port: a port forward or tunnel whose proxy is stopped? start the proxy";
+
 /// CONNECT host:port; the stream and the proxy's answer.
 fn tunnel(proxy: SocketAddr, host: &str, port: u16) -> Result<(TcpStream, http::Reply), String> {
     let mut s = connect(proxy).map_err(|e| super::connect_error(&e))?;
     s.write_all(&http::connect_request(host, port)).map_err(|e| e.to_string())?;
     let head = read_until(&mut s, http::REPLY_MAX, |b| !matches!(http::parse_reply(b), http::Reply::More));
+    if head.is_empty() {
+        return Err(SILENT.into());
+    }
     let r = http::parse_reply(&head);
     Ok((s, if r == http::Reply::More { http::Reply::Garbage("no answer".into()) } else { r }))
 }
@@ -348,6 +356,10 @@ pub fn run(host: &str, port: u16, probe: &str) -> Report {
             return r;
         }
         Ok((_, http::Reply::More)) => unreachable!("tunnel() maps it"),
+        Err(e) if e == SILENT => {
+            r.add("connect_method", Verdict::Fail, format!("{addr} {SILENT}"), SILENT_HINT);
+            return r;
+        }
         Err(e) => {
             r.add("connect_method", Verdict::Fail, e, "");
             return r;
@@ -548,5 +560,18 @@ mod tests {
         let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let r = run("127.0.0.1", dead, "example.com");
         assert_eq!(r.checks.last().map(|c| (c.what.as_str(), c.verdict)), Some(("connect", Verdict::Fail)));
+        // A forward with nothing behind it: accepts, closes.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            for s in l.incoming().take(2) {
+                drop(s);
+            }
+        });
+        let r = run("127.0.0.1", port, "example.com");
+        t.join().unwrap();
+        let last = r.checks.last().unwrap();
+        assert_eq!((last.what.as_str(), last.verdict), ("connect_method", Verdict::Fail));
+        assert!(last.hint.contains("forward"), "{last:?}");
     }
 }
