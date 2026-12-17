@@ -94,6 +94,10 @@ fn lock_down(cfg: &VmConfig, later_shares: &[vroom_config::Share], state_dir: &P
             p.listen_ports.extend(n.port_forwards.iter().map(|f| f.host_port));
         }
     }
+    // Android: the VMM talks adb to its guest through its own forward (the clipboard).
+    if let Ok(a) = vroom_tools::android::adb::target::adb_addr(cfg) {
+        p.loopback_ports.push(a.port());
+    }
     p.helper_pids = helpers;
     // The balloon reads the host's free memory from it (Landlock said no:
     // the "host runs short" inflate never happened on Linux).

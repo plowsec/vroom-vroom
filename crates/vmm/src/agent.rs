@@ -255,11 +255,19 @@ impl Agent {
                     let _ = reply.send(Err(why.into()));
                 }
                 AgentCmd::Update { reply: Some(reply), .. } => { let _ = reply.send(Err(why.into())); }
-                _ => {}
+                // A clipboard-only service (Android) takes the rest; with
+                // none, nobody listens.
+                c => { let _ = self.tx.send(c); }
             }
             return;
         }
         let _ = self.tx.send(cmd);
+    }
+
+    /// A service that only does the clipboard (Android's, over adb):
+    /// commands, files and updates fail with `why`, as with no agent.
+    pub(crate) fn clipboard_only(self, why: &'static str) -> Self {
+        Self { unavailable: Some(why), ..self }
     }
 
     /// A board without an agent transport (x86, Android): no socket or

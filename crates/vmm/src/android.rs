@@ -2,7 +2,8 @@
 //! as its QEMU launcher sets them up, and its bootconfig.
 //!
 //! The vroom guest agent doesn't exist there: the VM has none (see
-//! `machine::build`), nothing waits for one.
+//! `machine::build`), nothing waits for one. The clipboard goes over
+//! adb instead ([`clipboard_agent`]).
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -304,6 +305,152 @@ impl Bootconfig {
         v.truncate(initrd.len());
         vroom_arch::bootconfig::append(&mut v, &last).map_err(|e| Error::Setup(format!("bootconfig {}: {e}", self.path.display())))?;
         Ok(v)
+    }
+}
+
+/// The clipboard for an Android VM: the agent service (its rules: focus,
+/// limits, each direction on or off), fed by a thread that speaks the
+/// agent protocol on one side and drives the helper dex over adb
+/// (vroom_tools::android::clip) on the other. Here, not in a helper
+/// process: the VMM owns the port forward; the sandbox lets it reach
+/// that one loopback port. None (no agent, as before) without an adb
+/// forward, without the helper, or with both directions off.
+pub(crate) fn clipboard_agent(config: &vroom_config::VmConfig, clip: Option<Box<dyn crate::agent::ClipboardProvider>>, screen: crate::agent::Screen, why: &'static str) -> Option<crate::agent::Agent> {
+    let policy = config.clipboard.clone();
+    if !policy.host_to_guest && !policy.guest_to_host {
+        return None;
+    }
+    let addr = match vroom_tools::android::adb::target::adb_addr(config) {
+        Ok(a) => a,
+        Err(e) => {
+            log::info!("android: no clipboard: {e}");
+            return None;
+        }
+    };
+    let dex = match vroom_tools::android::clip::helper_dex() {
+        Ok(d) => d,
+        Err(e) => {
+            log::warn!("android: no clipboard: {e}");
+            return None;
+        }
+    };
+    let (host, ours) = UnixStream::pair().ok()?;
+    let max = policy.max_bytes as usize;
+    let agent = crate::agent::spawn(host, policy, clip, screen).ok()?;
+    std::thread::Builder::new().name("android-clip".into()).spawn(move || clip_bridge(ours, addr, &dex, max)).ok()?;
+    log::info!("android: clipboard over adb ({addr})");
+    Some(agent.clipboard_only(why))
+}
+
+/// Shuttle the clipboard between the agent service (`svc`, the agent
+/// protocol) and the device's helper, reconnecting across guest reboots
+/// and adbd restarts, until the service goes.
+fn clip_bridge(svc: UnixStream, addr: std::net::SocketAddr, dex: &[u8], max: usize) {
+    use std::time::{Duration, Instant};
+    use vroom_proto::{features, Message};
+    use vroom_tools::android::{adb, clip};
+    let limits = adb::Limits { connect: Duration::from_secs(5), idle: Duration::from_secs(30), buffer: 2 * clip::FRAME_MAX };
+    let mut rx = ServiceRx::new(&svc, max);
+    let mut out = match svc.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut send = |m: Message| out.write_all(&m.encode()).is_ok();
+    // Host text that came while the device was away: given once it's back.
+    let mut pending: Option<String> = None;
+    let mut said = String::new();
+    let mut say = |s: String| {
+        if s != said {
+            log::info!("android clipboard: {s}");
+            said = s;
+        }
+    };
+    loop {
+        if !rx.take(&mut pending) {
+            return;
+        }
+        let mut d = match adb::wait_booted(addr, limits, Duration::from_secs(5)) {
+            Ok(d) => d,
+            Err(e) => {
+                say(format!("waiting for adb ({e})"));
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        };
+        let mut b = match clip::Bridge::start(&mut d, dex) {
+            Ok((b, v)) => {
+                say(format!("helper running ({v})"));
+                b
+            }
+            Err(e) => {
+                say(format!("helper won't start: {e}"));
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+        };
+        if !send(Message::Hello { features: features::CLIPBOARD_TEXT, agent: "Android clipboard (adb)".into() }) {
+            return;
+        }
+        loop {
+            if let Some(t) = pending.take() {
+                if b.set(&t).is_err() {
+                    break;
+                }
+            }
+            match b.next(Instant::now() + Duration::from_millis(200)) {
+                Ok(Some(clip::Event::Clip(t))) if t.len() <= max => {
+                    if !send(Message::ClipboardText(t)) {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    say(format!("helper gone ({e}); reconnecting"));
+                    break;
+                }
+            }
+            if !rx.take(&mut pending) {
+                return;
+            }
+        }
+    }
+}
+
+/// What the agent service sends the "guest": only clipboard text matters.
+struct ServiceRx<'a> {
+    s: &'a UnixStream,
+    dec: vroom_proto::Decoder,
+}
+
+impl<'a> ServiceRx<'a> {
+    fn new(s: &'a UnixStream, max: usize) -> Self {
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(1)));
+        ServiceRx { s, dec: vroom_proto::Decoder::new(max + 4096) }
+    }
+
+    /// Read what's there; the latest host text into `pending`. false:
+    /// the service is gone.
+    fn take(&mut self, pending: &mut Option<String>) -> bool {
+        let mut buf = [0u8; 64 << 10];
+        loop {
+            match (&mut &*self.s).read(&mut buf) {
+                Ok(0) => return false,
+                Ok(n) => self.dec.push(&buf[..n]),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => break,
+                Err(_) => return false,
+            }
+        }
+        loop {
+            match self.dec.next() {
+                Ok(Some(vroom_proto::Message::ClipboardText(t))) => *pending = Some(t),
+                Ok(Some(_)) => {}
+                Ok(None) => return true,
+                Err(e) => {
+                    log::warn!("android clipboard: {e}");
+                    return false;
+                }
+            }
+        }
     }
 }
 

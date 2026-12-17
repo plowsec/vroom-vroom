@@ -959,8 +959,14 @@ pub(crate) fn build(
     let viewer = ui.as_ref().map(|d| d.tx());
     let agent = if android {
         // No vroom agent in Android: no port, and nothing waits for one
-        // (`vroom guest` says so; the display keeps its size).
-        Agent::unavailable(NO_ANDROID_AGENT)
+        // (`vroom guest` says so; the display keeps its size). The
+        // clipboard goes over adb.
+        let clip = match &ui {
+            Some(ds) => Some(ds.clipboard()),
+            None => clipboard,
+        };
+        let screen_ctl = agent::Screen { viewer: viewer.clone(), ..agent::Screen::default() };
+        crate::android::clipboard_agent(config, clip, screen_ctl, NO_ANDROID_AGENT).unwrap_or_else(|| Agent::unavailable(NO_ANDROID_AGENT))
     } else {
         // Guest agent channel: /dev/virtio-ports/<agent_port> in the guest.
         let (host_end, dev_end) = UnixStream::pair()?;
