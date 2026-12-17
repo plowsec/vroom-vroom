@@ -13,6 +13,9 @@
 pub mod adb;
 pub mod bootconfig;
 pub mod bootimg;
+pub mod ca;
+pub mod cert;
+pub mod clip;
 pub mod fetch;
 pub mod gpt;
 pub mod kernel;
@@ -164,6 +167,13 @@ pub fn write_boot_files(images: &Path, dir: &Path, knobs: &bootconfig::Knobs) ->
     write("initrd.img", &initrd(&vendor, &init_boot))?;
     write("bootconfig", text.as_bytes())?;
     Ok(Boot { cmdline: cmdline(&vendor, &boot), bootconfig: text })
+}
+
+/// Keys `vroom android key` presses (`input keyevent`): name, Android keycode.
+pub const KEYS: &[(&str, u32)] = &[("back", 4), ("home", 3), ("recents", 187), ("menu", 82), ("power", 26), ("volup", 24), ("voldown", 25)];
+
+pub fn keycode(name: &str) -> Option<u32> {
+    KEYS.iter().find(|k| k.0.eq_ignore_ascii_case(name)).map(|k| k.1)
 }
 
 /// One `[[net]]` of the VM, in the order the guest needs them.

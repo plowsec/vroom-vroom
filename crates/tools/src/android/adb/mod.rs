@@ -649,6 +649,23 @@ pub fn wait_booted(addr: SocketAddr, limits: Limits, timeout: Duration) -> Resul
     }
 }
 
+/// A connection to adbd running as root: asks for it (`root:`) if it
+/// isn't, then connects again.
+pub fn rooted(addr: SocketAddr, limits: Limits) -> Result<Device> {
+    let mut d = Device::connect(addr, limits)?;
+    if d.is_root()? {
+        return Ok(d);
+    }
+    let said = d.root()?;
+    drop(d);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut d = wait_ready(addr, limits, Duration::from_secs(30))?;
+    if !d.is_root()? {
+        return Err(Error::Failed(format!("adbd didn't become root (a user build?): {said}")));
+    }
+    Ok(d)
+}
+
 /// Quote `s` for the device's `sh`.
 pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
