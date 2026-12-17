@@ -5855,6 +5855,7 @@ dependencies = [
  "vroom-sandbox",
  "vroom-snapshot",
  "vroom-state",
+ "vroom-tools",
  "vroom-usb",
  "vroom-video",
  "vroom-virtio",
