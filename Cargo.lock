@@ -5493,6 +5493,7 @@ dependencies = [
  "clap",
  "dispatch2",
  "env_logger",
+ "image",
  "libc",
  "log",
  "objc2 0.6.5",

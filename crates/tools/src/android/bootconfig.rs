@@ -133,7 +133,9 @@ pub fn params(vendor: &str, k: &Knobs) -> Result<Vec<(String, String)>, String> 
     set("androidboot.vendor.apex.com.android.hardware.strongbox", "none");
     set("androidboot.vendor.apex.com.android.hardware.weaver", "none");
     set("androidboot.vendor.apex.com.android.hardware.graphics.composer", "com.android.hardware.graphics.composer.ranchu");
-    set("androidboot.vendor.apex.com.google.emulated.camera.provider.hal", "com.google.emulated.camera.provider.hal");
+    // The V4L2 camera HAL: it serves vroom's virtio-media camera
+    // ([virtual_camera]); the default one only draws a fake scene.
+    set("androidboot.vendor.apex.com.google.emulated.camera.provider.hal", "com.google.emulated.camera.provider.hal.v4l2");
     set("androidboot.wifi_impl", "virt_wifi");
     set("androidboot.cuttlefish_service_bluetooth_checker", "false");
     // Without these two, HALs abort in a loop: the lights HAL binds vsock

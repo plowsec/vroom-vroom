@@ -17,6 +17,7 @@
 | `tpm` | false | TPM 2.0 (swtpm: in vroom.app; built from source, `brew install swtpm`). Windows 11 wants it. |
 | `nested` | false | Guest runs its own VMs. M3+, macOS 15+. Change needs a full shutdown; resume keeps the saved CPU config. No snapshots. Not Windows Hyper-V (no WSL 2, Docker Desktop): macOS gives guests EL2 without VHE, Hyper-V needs VHE; Windows boots without it. |
 | `camera` | false | Mac camera as a USB webcam. Live only while the window is open and a guest app uses it. [GUIDE](GUIDE.md#camera). |
+| `[virtual_camera]` | none | Camera that shows a picture you pick (virtio-media; Android). `facing` (`back`/`front`, default back), `mac` (default false: allow the Mac camera as a source, same gates as `camera`). Set live: `vroom android camera`. [ANDROID](ANDROID.md#camera-and-qr-codes). |
 | `lock_network` | false | Adapters can't change while the VM runs (app, network menu, control socket). For attack VMs that must stay on their internal network. |
 | `virtio_transport` | `auto` | `auto` (MMIO for kernel boot, PCI for UEFI), `mmio`, `pci`. PCI adds four hot plug slots. |
 

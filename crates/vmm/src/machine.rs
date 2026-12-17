@@ -1028,6 +1028,16 @@ pub(crate) fn build(
         };
         add_shares(&mut board, config, env)?;
     }
+    // The virtual camera (virtio-media): a picture we pick, or the Mac's
+    // camera through its helper (same window gate as `camera`).
+    let vcam = match config.virtual_camera {
+        Some(vc) => {
+            let (cam, dev) = crate::vcam::device(&vm, &env.state_dir, vc)?;
+            board.add_virtio(dev)?;
+            Some(cam)
+        }
+        None => None,
+    };
     // Removable shares for USB disks' files (no hotplug: there from the
     // start; a resumed VM has as many as it was saved with).
     let mut usb_files = Vec::new();
@@ -1059,16 +1069,20 @@ pub(crate) fn build(
         }
         // The microphone and camera gates close with the window.
         let cam = camera.as_ref().map(|(c, _)| c.clone());
-        if let Some(c) = &cam {
+        let vcam_mac = vcam.as_ref().and_then(|v| {
+            v.set_viewer(ds.tx());
+            v.helper()
+        });
+        for c in cam.iter().chain(&vcam_mac) {
             c.set_viewer(ds.tx());
             c.set_window(true);
         }
-        let window = (audio.is_some() || cam.is_some()).then(|| {
+        let window = (audio.is_some() || cam.is_some() || vcam_mac.is_some()).then(|| {
             Box::new(move |open| {
                 if let Some(a) = &audio {
                     a.set_window(open);
                 }
-                if let Some(c) = &cam {
+                for c in cam.iter().chain(&vcam_mac) {
                     c.set_window(open);
                 }
             }) as Box<dyn Fn(bool) + Send + Sync>

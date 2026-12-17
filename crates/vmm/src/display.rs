@@ -1074,6 +1074,10 @@ fn handle(
         ToVmm::DragOut { id, end: false } => agent.send(AgentCmd::DragOut { id }),
         ToVmm::DragOut { id, end: true } => agent.send(AgentCmd::DragOutEnd { id }),
         ToVmm::StartApp(name) => agent.send(AgentCmd::StartApp(name)),
+        // The camera answers the viewer itself (ToViewer::CameraState).
+        ToVmm::Camera(c) => {
+            crate::vcam::command(c);
+        }
     }
 }
 

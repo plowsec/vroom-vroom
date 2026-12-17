@@ -170,6 +170,10 @@ impl Shared {
             }
             ToViewer::Mic(on) => self.mic = Some(on),
             ToViewer::Camera(on) => self.camera = Some(on),
+            // The virtual camera's source: no UI for it yet.
+            ToViewer::CameraState(_) => {}
+            // The intercepting proxy's answers: no UI for them yet.
+            ToViewer::Proxy(_) => {}
             ToViewer::Cursor(c) => self.cursor = Some(c),
             m @ (ToViewer::DragReady { .. } | ToViewer::DropDone { .. } | ToViewer::DragOutItems { .. }) => {
                 if self.drag.len() >= MAX_STATUS {

@@ -270,6 +270,7 @@ fn empty_net() -> Net {
         mirror: None,
         mac: None,
         connected: true,
+        proxy: None,
     }
 }
 

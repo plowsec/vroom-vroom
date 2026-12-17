@@ -1,6 +1,7 @@
 //! `vroom` command line.
 
 mod android;
+mod android_camera;
 mod camera;
 mod clip;
 mod disk;

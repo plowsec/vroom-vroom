@@ -249,6 +249,9 @@ pub fn vm_toml(s: &Spec, cmdline: &str) -> String {
         }
     }
     t += &format!("\n[display]\ngpu = \"virtio2d\"\nwidth = {}\nheight = {}\n", s.width, s.height);
+    // The camera apps see: `vroom android camera NAME image FILE | mac | off`.
+    // mac: the Mac's camera may be picked (it is never on otherwise).
+    t += "\n[virtual_camera]\nfacing = \"back\"\nmac = true\n";
     t
 }
 

@@ -34,6 +34,8 @@ vroom-gpu3d.workspace = true
 vroom-tools.workspace = true
 arboard = { version = "3", default-features = false }
 toml_edit = "0.22"
+# `vroom android camera VM image FILE`: PNG and JPEG (already in the tree via slint).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # The camera helper (`vroom camera-helper`): the Mac's camera via AVFoundation.
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -56,7 +56,7 @@ struct FeedState {
 impl CameraFeed {
     /// The guest reads frames at this size and rate (called on each
     /// request for one, so it doubles as "still wanted").
-    fn demand(&self, w: u16, h: u16, fps: u32) {
+    pub fn demand(&self, w: u16, h: u16, fps: u32) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let new = !s.want.is_some_and(|(a, b, c, _)| (a, b, c) == (w, h, fps));
         s.want = Some((w, h, fps, Instant::now()));
@@ -66,7 +66,8 @@ impl CameraFeed {
         }
     }
 
-    fn stop(&self) {
+    /// The guest stopped reading frames.
+    pub fn stop(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.want.take().is_some() {
             s.frame = None;
@@ -103,6 +104,11 @@ impl CameraFeed {
             s.frame = Some((s.seq, w, h, Arc::new(yuy2)));
         }
         ok
+    }
+
+    /// The latest frame, if it is `w` x `h`: its number and pixels.
+    pub fn latest(&self, w: u16, h: u16) -> Option<(u64, Arc<Vec<u8>>)> {
+        self.take_newer(0, w, h)
     }
 
     fn take_newer(&self, seen: u64, w: u16, h: u16) -> Option<(u64, Arc<Vec<u8>>)> {

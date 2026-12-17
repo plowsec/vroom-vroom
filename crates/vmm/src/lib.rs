@@ -48,6 +48,8 @@ mod serial;
 mod snapshot;
 mod tpm;
 mod usb;
+mod vcam;
+mod vcam_pic;
 mod vcpu;
 mod video;
 
@@ -258,7 +260,8 @@ type GoneShares = Vec<(usize, vroom_config::Share)>;
 ///   against the saved adapters), shares' folders, USB devices, clipboard,
 ///   serial, sandbox, identity, the window's size;
 /// - from the save, if the file allows them too: 3D, OpenGL, video
-///   decoding and encoding, nested, TPM, sound, microphone, camera;
+///   decoding and encoding, nested, TPM, sound, microphone, camera, the
+///   virtual camera's Mac source;
 /// - from the save: CPUs, memory, transport, balloon, monitors, sound card.
 ///
 /// What the save has and the file can't honour is refused (boot fresh),
@@ -346,6 +349,9 @@ fn restore_hardware(now: VmConfig, saved: &VmConfig) -> Result<(VmConfig, GoneSh
         nested: opt_in("nested virtualization", saved.nested, now.nested)?,
         audio,
         camera: opt_in("the camera", saved.camera, now.camera)?,
+        // The device as saved (the guest has it); the Mac's camera as
+        // the file allows now.
+        virtual_camera: saved.virtual_camera.map(|v| vroom_config::VirtualCamera { mac: v.mac && now.virtual_camera.is_some_and(|n| n.mac), ..v }),
         shares,
         balloon: saved.balloon,
         tpm: opt_in("the TPM", saved.tpm, now.tpm)?,
