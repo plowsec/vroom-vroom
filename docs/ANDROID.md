@@ -171,7 +171,7 @@ Healed, not avoided: the module (`virtio-media.ko`, `dlkm_loader`) is loaded ~0.
 
 | Symptom | Fix |
 |---|---|
-| no camera, `dumpsys media.camera` hangs | `vroom android shell NAME -- su 0 sh /metadata/vroom/camera.sh now` |
+| no camera, `dumpsys media.camera` hangs | `vroom android shell NAME -- su 0 sh -c 'stop vendor.camera.provider-virtio-media; start vendor.camera.provider-virtio-media'` (init's trigger does the rest; first boot of a new VM: `su 0 sh /metadata/vroom/camera.sh now`) |
 | HAL killed, camera gone | `dumpsys media.camera \| head` (SIGPIPE kills the HAL; init restarts it, camera.sh fixes it). Write to a file: `dumpsys media.camera > /data/local/tmp/c.txt` |
 | VM made before `[virtual_camera]` | add the table above and set the bootconfig key to `com.google.emulated.camera.provider.hal.v4l2` (in the VM folder's `bootconfig`) |
 
