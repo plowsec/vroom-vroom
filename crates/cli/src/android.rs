@@ -21,6 +21,14 @@ pub enum AndroidCmd {
     },
     /// The latest Android build id on ci.android.com.
     Latest,
+    /// What a running VM's camera shows ([virtual_camera]): a picture,
+    /// the Mac's camera, or nothing.
+    Camera {
+        /// VM definition (TOML), or the name of one of the app's VMs.
+        vm: String,
+        #[command(subcommand)]
+        what: crate::android_camera::CameraCmdArg,
+    },
 }
 
 pub fn run(c: AndroidCmd) -> Result<(), String> {
@@ -33,6 +41,7 @@ pub fn run(c: AndroidCmd) -> Result<(), String> {
             bootconfig::append(&mut b, &text)?;
             std::fs::write(&out, &b).map_err(|e| format!("{}: {e}", out.display()))
         }
+        AndroidCmd::Camera { vm, what } => crate::android_camera::run(&vm, what),
         AndroidCmd::Latest => {
             println!("{}", android::fetch::latest_build()?);
             Ok(())

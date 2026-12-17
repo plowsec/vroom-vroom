@@ -27,6 +27,8 @@ struct State {
     /// What the helper runs now.
     on: Option<(u16, u16, u32)>,
     viewer: Option<ViewerTx>,
+    /// Why there are no frames ("denied", "no camera"), until it runs.
+    problem: Option<&'static str>,
 }
 
 pub(crate) struct CameraHelper {
@@ -34,6 +36,8 @@ pub(crate) struct CameraHelper {
     feed: Arc<CameraFeed>,
     state: Mutex<State>,
     child: Mutex<Child>,
+    /// Color bars: no camera, so no gate either.
+    test: bool,
 }
 
 impl std::fmt::Debug for CameraHelper {
@@ -60,7 +64,7 @@ impl CameraHelper {
             .map_err(|e| Error::Setup(format!("camera helper: {e}")))?;
         log::info!("camera: helper {}{}", child.id(), if test { " (test pattern)" } else { "" });
         crate::note_helper(child.id());
-        Ok(Arc::new(CameraHelper { sock: Mutex::new(ours), feed, state: Mutex::default(), child: Mutex::new(child) }))
+        Ok(Arc::new(CameraHelper { sock: Mutex::new(ours), feed, state: Mutex::default(), child: Mutex::new(child), test }))
     }
 
     pub fn set_viewer(&self, tx: ViewerTx) {
@@ -73,6 +77,15 @@ impl CameraHelper {
         self.update();
     }
 
+    pub fn window_open(&self) -> bool {
+        self.lock().window
+    }
+
+    /// Why the camera gives no frames, in words, if we know.
+    pub fn problem(&self) -> Option<&'static str> {
+        self.lock().problem
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -81,7 +94,7 @@ impl CameraHelper {
     fn update(&self) {
         let want = self.feed.wanted();
         let mut s = self.lock();
-        let should = want.filter(|_| s.window);
+        let should = want.filter(|_| s.window || self.test);
         if should == s.on {
             return;
         }
@@ -101,6 +114,15 @@ impl CameraHelper {
     }
 
     fn news(&self, text: &str) {
+        {
+            let mut s = self.lock();
+            match text {
+                "denied" => s.problem = Some("Not allowed: System Settings > Privacy > Camera"),
+                "no camera" => s.problem = Some("This Mac has no camera free"),
+                "on" => s.problem = None,
+                _ => {}
+            }
+        }
         let v = self.lock().viewer.clone();
         let Some(v) = v else { return };
         match text {
@@ -114,16 +136,22 @@ impl CameraHelper {
         }
     }
 
-    /// Follow the guest and pass frames to the controller.
+    /// Follow the guest and pass frames to the USB controller.
     pub fn run(self: &Arc<Self>, xhci: Arc<Mutex<Xhci>>) -> Result<()> {
+        // A guest waiting for a frame doesn't ask again until one comes
+        // (the camera may take seconds: macOS asking for permission):
+        // look at its queued transfer, which says it still wants them.
+        self.run_with(Arc::new(move || xhci.lock().unwrap_or_else(|e| e.into_inner()).camera_frame()))
+    }
+
+    /// The same for any reader of the feed: `poke` runs on each frame,
+    /// and twice a second.
+    pub fn run_with(self: &Arc<Self>, poke: Arc<dyn Fn() + Send + Sync>) -> Result<()> {
         let me = self.clone();
-        let x = xhci.clone();
+        let p = poke.clone();
         std::thread::Builder::new().name("camera-ctl".into()).spawn(move || loop {
             me.feed.wait(Duration::from_millis(500));
-            // A guest waiting for a frame doesn't ask again until one comes
-            // (the camera may take seconds: macOS asking for permission):
-            // look at its queued transfer, which says it still wants them.
-            x.lock().unwrap_or_else(|e| e.into_inner()).camera_frame();
+            p();
             me.update();
         })?;
         let me = self.clone();
@@ -147,7 +175,7 @@ impl CameraHelper {
                             break;
                         }
                         if me.feed.push(w, ht, px) {
-                            xhci.lock().unwrap_or_else(|e| e.into_inner()).camera_frame();
+                            poke();
                         }
                     }
                     2 => {

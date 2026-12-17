@@ -7,6 +7,10 @@
 //! - `FilePut`, then its `size` bytes as they are (no frames) ->
 //!   `FileDone`.
 //! - `FileGet` -> `FileData`..., `FileDone`.
+//!
+//! Or one viewer-protocol frame (`vroom android camera`): `ToVmm::Camera`
+//! -> `ToViewer::CameraState`. Its type byte is never the agent frames'
+//! magic.
 
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -56,9 +60,18 @@ impl Write for Framed {
 
 /// The first frame, read to its end and no further (what follows may be
 /// for someone else), as bytes and decoded.
+#[cfg(test)]
 fn read_frame(s: &mut UnixStream) -> std::io::Result<(Vec<u8>, Message)> {
+    let mut first = [0u8; 1];
+    s.read_exact(&mut first)?;
+    read_frame_after(s, first[0])
+}
+
+/// The same, its first byte read already.
+fn read_frame_after(s: &mut UnixStream, first: u8) -> std::io::Result<(Vec<u8>, Message)> {
     let mut f = vec![0u8; 8];
-    s.read_exact(&mut f)?;
+    f[0] = first;
+    s.read_exact(&mut f[1..])?;
     let len = u32::from_le_bytes([f[4], f[5], f[6], f[7]]) as usize;
     if f[..2] != MAGIC || len > 1 << 20 {
         return Err(std::io::Error::other("not a request"));
@@ -71,9 +84,41 @@ fn read_frame(s: &mut UnixStream) -> std::io::Result<(Vec<u8>, Message)> {
     Ok((f, m))
 }
 
+/// A viewer-protocol frame's type for the camera.
+const CAMERA_FRAME: u8 = 120;
+
+/// `ToVmm::Camera` (its type byte read): answered with the camera's state.
+fn camera(mut s: UnixStream) -> std::io::Result<()> {
+    let mut len = [0u8; 4];
+    s.read_exact(&mut len)?;
+    let n = u32::from_le_bytes(len) as usize;
+    // A picture of the biggest size and its header.
+    if n > vroom_display::CAMERA_PIXELS_MAX as usize * 3 + 64 {
+        return Err(std::io::Error::other("camera: too big"));
+    }
+    s.set_read_timeout(Some(Duration::from_secs(60)))?;
+    let mut f = Vec::with_capacity(5 + n);
+    f.push(CAMERA_FRAME);
+    f.extend_from_slice(&len);
+    f.resize(5 + n, 0);
+    s.read_exact(&mut f[5..])?;
+    let mut d = vroom_display::Decoder::default();
+    d.push(&f);
+    let state = match d.next_to_vmm() {
+        Ok(Some(vroom_display::ToVmm::Camera(c))) => crate::vcam::command(c),
+        _ => vroom_display::CameraState { error: "not a camera command".into(), ..Default::default() },
+    };
+    s.write_all(&vroom_display::ToViewer::CameraState(state).encode())
+}
+
 fn one(mut s: UnixStream, agent: &Agent) -> std::io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let (raw, m) = read_frame(&mut s)?;
+    let mut first = [0u8; 1];
+    s.read_exact(&mut first)?;
+    if first[0] == CAMERA_FRAME {
+        return camera(s);
+    }
+    let (raw, m) = read_frame_after(&mut s, first[0])?;
     // Reject after the request header, before reading bodies or creating a
     // transfer pipe, socket clone, or forwarding thread. A disconnected
     // service still follows the existing agent path below.
@@ -164,6 +209,39 @@ mod tests {
             assert_eq!(client.read(&mut [0]).unwrap(), 0);
             worker.join().unwrap().unwrap();
         }
+    }
+
+    #[test]
+    fn camera_commands_get_the_cameras_answer() {
+        use vroom_display::{CameraCmd, ToViewer, ToVmm};
+        let ask = |bytes: Vec<u8>| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let agent = Agent::unavailable("none");
+            let worker = std::thread::spawn(move || one(server, &agent));
+            client.write_all(&bytes).unwrap();
+            let mut b = Vec::new();
+            client.read_to_end(&mut b).unwrap();
+            let _ = worker.join().unwrap();
+            let mut d = vroom_display::Decoder::default();
+            d.push(&b);
+            d.next_to_viewer().ok().flatten()
+        };
+        // No camera in this process: it says so (agent requests still work
+        // the old way, see above).
+        match ask(ToVmm::Camera(CameraCmd::Status).encode()) {
+            Some(ToViewer::CameraState(st)) => assert!(!st.error.is_empty()),
+            other => panic!("{other:?}"),
+        }
+        // A bad picture: refused with an error, no panic.
+        let mut bad = ToVmm::Camera(CameraCmd::Image { width: 2, height: 1, rgb: vec![0; 6] }).encode();
+        bad.truncate(bad.len() - 1);
+        bad[1] -= 1;
+        match ask(bad) {
+            Some(ToViewer::CameraState(st)) => assert!(!st.error.is_empty()),
+            other => panic!("{other:?}"),
+        }
+        // Too big a length: dropped without an answer.
+        assert_eq!(ask(vec![CAMERA_FRAME, 0xff, 0xff, 0xff, 0x7f]), None);
     }
 
     #[test]
