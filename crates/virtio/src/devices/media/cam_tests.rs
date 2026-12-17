@@ -104,6 +104,8 @@ impl T {
             .drain(..)
             .map(|e| {
                 assert_eq!(get_u32(&e, 0), EVT_DQBUF);
+                // Full size: the guest driver drops shorter events.
+                assert_eq!(e.len(), 8 + BUFFER_SIZE + MAX_PLANES * PLANE_SIZE);
                 let p = 8 + BUFFER_SIZE;
                 (get_u32(&e, 8 + buf::INDEX), get_u32(&e, 8 + buf::FLAGS), get_u32(&e, p + plane::BYTESUSED), get_u32(&e, p + plane::MEM_OFFSET))
             })

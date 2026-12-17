@@ -612,7 +612,8 @@ impl Handler {
         let (off, len) = (b.off, b.len);
         let seq = s.sequence;
         s.sequence = s.sequence.wrapping_add(1);
-        let mut ev = vec![0u8; 8 + BUFFER_SIZE + PLANE_SIZE];
+        // The guest driver takes events of the full size (all planes).
+        let mut ev = vec![0u8; 8 + BUFFER_SIZE + MAX_PLANES * PLANE_SIZE];
         put_u32(&mut ev, 0, EVT_DQBUF);
         put_u32(&mut ev, 4, id);
         let o = 8;

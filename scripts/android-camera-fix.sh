@@ -2,11 +2,12 @@
 # Make the virtual camera ([virtual_camera]) show up on every boot of a
 # userdebug Cuttlefish Android (vroom's `--os android`), over adb. Once per VM.
 #   scripts/android-camera-fix.sh localhost:5555
-# Why: Android's V4L2 camera HAL hangs for good when it finds a camera after
+# Why: Android's V4L2 camera HAL hangs when it finds a camera after
 # cameraserver connected to it (it calls cameraserver back under its own
-# lock); at boot that race is often lost. The fix: an init
-# script, /system/etc/init/vroom-camera.rc, that restarts the HAL, then
-# cameraserver, once booted.
+# lock). That race is often lost at boot and on every HAL restart. The fix:
+# an init script, /system/etc/init/vroom-camera.rc: whenever the HAL starts
+# (once booted), restart cameraserver 2 s later. Killing cameraserver frees
+# a hung HAL; the new one connects after the HAL has its cameras.
 # What it does: adb root, adb remount (overlayfs; first time: verity off and
 # a reboot), writes the .rc, reboots, checks `dumpsys media.camera`.
 # Running it again is harmless.
@@ -69,17 +70,19 @@ if ! a remount 2>&1 | grep -q 'Remount succeeded'; then
 fi
 
 say "writing $RC"
-# One line a command; init has no sleep, so a root shell does the waiting.
-sh_ "cat > $RC" <<EOF
+# init has no sleep: a root shell does the waiting.
+sh_ "cat > $RC" <<'EOF'
 # vroom virtual camera (scripts/android-camera-fix.sh). Android's V4L2 camera
-# HAL hangs when it finds a camera after cameraserver connected: once booted,
-# start it again, then cameraserver once it has listed its cameras.
-on property:sys.boot_completed=1 && property:ro.boot.vendor.apex.com.google.emulated.camera.provider.hal=$HAL
-    exec_background u:r:su:s0 root root -- /system/bin/sh -c "stop cameraserver; stop vendor.camera.provider-virtio-media; start vendor.camera.provider-virtio-media; sleep 2; start cameraserver"
+# HAL hangs when it finds a camera after cameraserver connected: whenever
+# the HAL (re)starts, start cameraserver again once the HAL has its cameras.
+on property:sys.boot_completed=1 && property:init.svc.vendor.camera.provider-virtio-media=running
+    exec_background u:r:su:s0 root root -- /system/bin/sh -c "stop cameraserver; sleep 2; start cameraserver"
 EOF
 sh_ "chmod 0644 $RC; chown root:root $RC; restorecon $RC"
 reboot_wait
 sleep 5
-n=$(sh_ dumpsys media.camera | sed -n 's/^Number of camera devices: //p')
+# dumpsys into a file: a pipe closed early kills the HAL (SIGPIPE).
+sh_ "dumpsys media.camera > /data/local/tmp/vroom-camera.txt"
+n=$(sh_ cat /data/local/tmp/vroom-camera.txt | sed -n 's/^Number of camera devices: //p')
 [ "${n:-0}" -ge 1 ] || die "no camera after the reboot (dumpsys media.camera)"
 say "done: $n camera(s)"
