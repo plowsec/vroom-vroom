@@ -9,6 +9,8 @@
 #                    scripts/build-windows-d3d.sh, run when their inputs
 #                    changed), the virtio-win ARM64 drivers and the WinFsp
 #                    MSI (both pinned, scripts/fetch.sh)
+#   android/         vroom-android.dex: not built here (needs Linux:
+#                    scripts/guest/android-helper/build.sh); left as found
 #   vroom-tools.img  all of it on a FAT32 disk (MBR) labelled VRTOOLS, for
 #                    guests without an agent: the Windows files at the top
 #                    (D:\vroom-setup.cmd), linux/ in a folder

@@ -7,6 +7,8 @@
 //!               GNOME Shell extension: what a Linux guest installs
 //!   windows/    vroom-agent.exe, vroom-setup.cmd, the virtio-win drivers
 //!               (ARM64), the OpenGL driver if built
+//!   android/    vroom-android.dex (scripts/guest/android-helper/build.sh,
+//!               built on Linux; put there by hand): the clipboard helper
 //!   vroom-tools.img   both, on a FAT32 disk image (MBR) labelled VRTOOLS:
 //!               for guests without an agent (a USB stick, or a disk)
 //! ```
@@ -76,7 +78,7 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 fn looks_right(d: &Path) -> bool {
-    d.join("linux").is_dir() || d.join("windows").is_dir() || d.join(IMAGE).is_file()
+    d.join("linux").is_dir() || d.join("windows").is_dir() || d.join("android").is_dir() || d.join(IMAGE).is_file()
 }
 
 /// The disk image holding both systems' tools.

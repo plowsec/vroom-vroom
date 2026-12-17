@@ -30,6 +30,8 @@ vroom-net.workspace = true
 mio.workspace = true
 vroom-audio.workspace = true
 vroom-proto.workspace = true
+# The adb client and Android clipboard helper (android::clipboard_agent).
+vroom-tools.workspace = true
 sha2 = "0.10"
 vroom-display.workspace = true
 vroom-state.workspace = true

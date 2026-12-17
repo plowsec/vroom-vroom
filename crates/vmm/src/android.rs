@@ -2,7 +2,8 @@
 //! as its QEMU launcher sets them up, and its bootconfig.
 //!
 //! The vroom guest agent doesn't exist there: the VM has none (see
-//! `machine::build`), nothing waits for one.
+//! `machine::build`), nothing waits for one. The clipboard goes over
+//! adb instead ([`clipboard_agent`]).
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -252,6 +253,208 @@ pub fn audio_overrides(text: &mut Vec<u8>, output: bool, input: bool) {
     text.extend_from_slice(line("simulate_input", !input).as_bytes());
 }
 
+/// The bootconfig appended to the initrd at each (re)boot. Read again
+/// each time: a change (`vroom android ca` sets `androidboot.init_rc`)
+/// applies at the guest's next reboot, not only at the VM's next start.
+pub(crate) struct Bootconfig {
+    path: PathBuf,
+    /// `[audio]` output, input; Some for Android guests.
+    audio: Option<(bool, bool)>,
+    /// What was read last: used if the file can't be read at a reboot.
+    last: std::sync::Mutex<Vec<u8>>,
+}
+
+impl Bootconfig {
+    pub fn new(path: &Path, audio: Option<(bool, bool)>) -> Result<Bootconfig> {
+        let b = Bootconfig { path: path.to_path_buf(), audio, last: std::sync::Mutex::new(Vec::new()) };
+        let text = b.read()?;
+        vroom_arch::bootconfig::append(&mut Vec::new(), &text).map_err(|e| Error::Setup(format!("{}: {e}", path.display())))?;
+        *b.last.lock().unwrap_or_else(|e| e.into_inner()) = text;
+        Ok(b)
+    }
+
+    fn read(&self) -> Result<Vec<u8>> {
+        let p = &self.path;
+        let mut f = File::open(p).map_err(|e| Error::Setup(format!("bootconfig {}: {e}", p.display())))?;
+        let mut text = Vec::new();
+        (&mut f).take(BOOTCONFIG_MAX + 1).read_to_end(&mut text).map_err(|e| Error::Setup(format!("bootconfig {}: {e}", p.display())))?;
+        if text.len() as u64 > BOOTCONFIG_MAX {
+            return Err(Error::Setup(format!("bootconfig {} too large", p.display())));
+        }
+        if let Some((o, i)) = self.audio {
+            audio_overrides(&mut text, o, i);
+        }
+        Ok(text)
+    }
+
+    /// `initrd` with the bootconfig as the file says now (if it can't
+    /// be read or is bad: as it was last).
+    pub fn append_to(&self, initrd: &[u8]) -> Result<Vec<u8>> {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v = initrd.to_vec();
+        match self.read() {
+            Ok(t) => match vroom_arch::bootconfig::append(&mut v, &t) {
+                Ok(()) => {
+                    *last = t;
+                    return Ok(v);
+                }
+                Err(e) => log::warn!("bootconfig {}: {e}: booting with the one read before", self.path.display()),
+            },
+            Err(e) => log::warn!("{e}: booting with the bootconfig read before"),
+        }
+        v.truncate(initrd.len());
+        vroom_arch::bootconfig::append(&mut v, &last).map_err(|e| Error::Setup(format!("bootconfig {}: {e}", self.path.display())))?;
+        Ok(v)
+    }
+}
+
+/// The clipboard for an Android VM: the agent service (its rules: focus,
+/// limits, each direction on or off), fed by a thread that speaks the
+/// agent protocol on one side and drives the helper dex over adb
+/// (vroom_tools::android::clip) on the other. Here, not in a helper
+/// process: the VMM owns the port forward; the sandbox lets it reach
+/// that one loopback port. None (no agent, as before) without an adb
+/// forward, without the helper, or with both directions off.
+pub(crate) fn clipboard_agent(config: &vroom_config::VmConfig, clip: Option<Box<dyn crate::agent::ClipboardProvider>>, screen: crate::agent::Screen, why: &'static str) -> Option<crate::agent::Agent> {
+    let policy = config.clipboard.clone();
+    if !policy.host_to_guest && !policy.guest_to_host {
+        return None;
+    }
+    let addr = match vroom_tools::android::adb::target::adb_addr(config) {
+        Ok(a) => a,
+        Err(e) => {
+            log::info!("android: no clipboard: {e}");
+            return None;
+        }
+    };
+    let dex = match vroom_tools::android::clip::helper_dex() {
+        Ok(d) => d,
+        Err(e) => {
+            log::warn!("android: no clipboard: {e}");
+            return None;
+        }
+    };
+    let (host, ours) = UnixStream::pair().ok()?;
+    let max = policy.max_bytes as usize;
+    let agent = crate::agent::spawn(host, policy, clip, screen).ok()?;
+    std::thread::Builder::new().name("android-clip".into()).spawn(move || clip_bridge(ours, addr, &dex, max)).ok()?;
+    log::info!("android: clipboard over adb ({addr})");
+    Some(agent.clipboard_only(why))
+}
+
+/// Shuttle the clipboard between the agent service (`svc`, the agent
+/// protocol) and the device's helper, reconnecting across guest reboots
+/// and adbd restarts, until the service goes.
+fn clip_bridge(svc: UnixStream, addr: std::net::SocketAddr, dex: &[u8], max: usize) {
+    use std::time::{Duration, Instant};
+    use vroom_proto::{features, Message};
+    use vroom_tools::android::{adb, clip};
+    let limits = adb::Limits { connect: Duration::from_secs(5), idle: Duration::from_secs(30), buffer: 2 * clip::FRAME_MAX };
+    let mut rx = ServiceRx::new(&svc, max);
+    let mut out = match svc.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut send = |m: Message| out.write_all(&m.encode()).is_ok();
+    // Host text that came while the device was away: given once it's back.
+    let mut pending: Option<String> = None;
+    let mut said = String::new();
+    let mut say = |s: String| {
+        if s != said {
+            log::info!("android clipboard: {s}");
+            said = s;
+        }
+    };
+    loop {
+        if !rx.take(&mut pending) {
+            return;
+        }
+        let mut d = match adb::wait_booted(addr, limits, Duration::from_secs(5)) {
+            Ok(d) => d,
+            Err(e) => {
+                say(format!("waiting for adb ({e})"));
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        };
+        let mut b = match clip::Bridge::start(&mut d, dex) {
+            Ok((b, v)) => {
+                say(format!("helper running ({v})"));
+                b
+            }
+            Err(e) => {
+                say(format!("helper won't start: {e}"));
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+        };
+        if !send(Message::Hello { features: features::CLIPBOARD_TEXT, agent: "Android clipboard (adb)".into() }) {
+            return;
+        }
+        loop {
+            if let Some(t) = pending.take() {
+                if b.set(&t).is_err() {
+                    break;
+                }
+            }
+            match b.next(Instant::now() + Duration::from_millis(200)) {
+                // An emptied clipboard doesn't empty the Mac's.
+                Ok(Some(clip::Event::Clip(t))) if !t.is_empty() && t.len() <= max => {
+                    if !send(Message::ClipboardText(t)) {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    say(format!("helper gone ({e}); reconnecting"));
+                    break;
+                }
+            }
+            if !rx.take(&mut pending) {
+                return;
+            }
+        }
+    }
+}
+
+/// What the agent service sends the "guest": only clipboard text matters.
+struct ServiceRx<'a> {
+    s: &'a UnixStream,
+    dec: vroom_proto::Decoder,
+}
+
+impl<'a> ServiceRx<'a> {
+    fn new(s: &'a UnixStream, max: usize) -> Self {
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(1)));
+        ServiceRx { s, dec: vroom_proto::Decoder::new(max + 4096) }
+    }
+
+    /// Read what's there; the latest host text into `pending`. false:
+    /// the service is gone.
+    fn take(&mut self, pending: &mut Option<String>) -> bool {
+        let mut buf = [0u8; 64 << 10];
+        loop {
+            match (&mut &*self.s).read(&mut buf) {
+                Ok(0) => return false,
+                Ok(n) => self.dec.push(&buf[..n]),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => break,
+                Err(_) => return false,
+            }
+        }
+        loop {
+            match self.dec.next() {
+                Ok(Some(vroom_proto::Message::ClipboardText(t))) => *pending = Some(t),
+                Ok(Some(_)) => {}
+                Ok(None) => return true,
+                Err(e) => {
+                    log::warn!("android clipboard: {e}");
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 /// `cmdline` with `bootconfig` added if it hasn't it: the kernel reads
 /// the initrd's bootconfig only when asked (or built to always).
 pub fn cmdline_with_bootconfig(cmdline: &str) -> String {
@@ -267,6 +470,24 @@ pub fn cmdline_with_bootconfig(cmdline: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootconfig_is_read_at_each_boot() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("bootconfig");
+        std::fs::write(&p, "androidboot.a = 1\n").unwrap();
+        let b = Bootconfig::new(&p, Some((true, false))).unwrap();
+        let has = |v: &[u8], s: &str| v.windows(s.len()).any(|w| w == s.as_bytes());
+        let one = b.append_to(b"INITRD").unwrap();
+        assert!(one.starts_with(b"INITRD") && has(&one, "androidboot.a = 1") && has(&one, "ignore_output := false"));
+        std::fs::write(&p, "androidboot.a = 1\nandroidboot.init_rc = /metadata/vroom/init.rc\n").unwrap();
+        assert!(has(&b.append_to(b"INITRD").unwrap(), "init_rc"), "a change applies at the next boot");
+        std::fs::remove_file(&p).unwrap();
+        assert!(has(&b.append_to(b"INITRD").unwrap(), "init_rc"), "gone: the last one read");
+        std::fs::write(&p, vec![b'x'; BOOTCONFIG_MAX as usize + 1]).unwrap();
+        assert!(has(&b.append_to(b"INITRD").unwrap(), "init_rc"), "too big: the last one read");
+        assert!(Bootconfig::new(&p, None).is_err());
+    }
 
     #[test]
     fn the_table() {

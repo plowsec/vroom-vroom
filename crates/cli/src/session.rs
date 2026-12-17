@@ -72,6 +72,10 @@ fn lock_down(cfg: &VmConfig, later_shares: &[vroom_config::Share], state_dir: &P
             p.rw_files.push(d.path.clone());
         }
     }
+    // Read again at each guest reboot (vroom_vmm::android::Bootconfig).
+    if let vroom_config::Boot::Kernel { bootconfig: Some(b), .. } = &cfg.boot {
+        p.ro_files.push(std::fs::canonicalize(b).unwrap_or_else(|_| b.clone()));
+    }
     for s in cfg.shares.iter().chain(later_shares) {
         // Rules name real paths: the share root may be a symlink.
         let real = std::fs::canonicalize(&s.path).unwrap_or_else(|_| s.path.clone());
@@ -91,6 +95,10 @@ fn lock_down(cfg: &VmConfig, later_shares: &[vroom_config::Share], state_dir: &P
             p.loopback_dns |= vroom_net::nat::host_dns().is_some_and(|a| a.ip().is_loopback());
             p.listen_ports.extend(n.port_forwards.iter().map(|f| f.host_port));
         }
+    }
+    // Android: the VMM talks adb to its guest through its own forward (the clipboard).
+    if let Ok(a) = vroom_tools::android::adb::target::adb_addr(cfg) {
+        p.loopback_ports.push(a.port());
     }
     p.helper_pids = helpers;
     // The balloon reads the host's free memory from it (Landlock said no:
