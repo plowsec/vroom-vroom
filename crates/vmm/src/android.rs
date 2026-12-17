@@ -190,16 +190,26 @@ const RECOVERY: &str = "Rebooting into recovery";
 /// missing (`/metadata` wiped): else init would have no actions at all
 /// and the VM would never boot.
 pub(crate) struct Provision {
+    /// The camera's sensor orientation (`[virtual_camera]`: 90 back, 270
+    /// front): told to the guest in the bootconfig; vroom's init script
+    /// gives it to the camera HAL.
+    orientation: Option<u32>,
     on: std::sync::atomic::AtomicBool,
     marker: PathBuf,
     reset: std::sync::Mutex<Option<std::sync::mpsc::Sender<crate::vcpu::VmEvent>>>,
 }
 
 impl Provision {
-    pub fn new(state_dir: &Path, events: std::sync::mpsc::Sender<crate::vcpu::VmEvent>) -> Arc<Provision> {
+    pub fn new(state_dir: &Path, events: std::sync::mpsc::Sender<crate::vcpu::VmEvent>, orientation: Option<u32>) -> Arc<Provision> {
         let marker = log_dir(state_dir).join("provisioned");
         let on = crate::state::hostile::plain_file(&marker);
-        Arc::new(Provision { on: on.into(), marker, reset: std::sync::Mutex::new(Some(events)) })
+        Arc::new(Provision { orientation, on: on.into(), marker, reset: std::sync::Mutex::new(Some(events)) })
+    }
+
+    /// The HAL reports [`Self::orientation`] (its config is in place):
+    /// the camera's frames are to be turned to match.
+    pub fn camera_turned(&self) -> Option<u32> {
+        self.orientation.filter(|_| self.on())
     }
 
     pub fn on(&self) -> bool {
@@ -535,6 +545,13 @@ impl Bootconfig {
                 }
                 text.extend_from_slice(format!("{BOOT_KEY} = {INIT_RC}\n").as_bytes());
             }
+            if let Some(o) = p.orientation {
+                use vroom_tools::android::provision::ORIENTATION_KEY;
+                if !text.is_empty() && !text.ends_with(b"\n") {
+                    text.push(b'\n');
+                }
+                text.extend_from_slice(format!("{ORIENTATION_KEY} = {o}\n").as_bytes());
+            }
         }
         if let Some((o, i)) = self.audio {
             audio_overrides(&mut text, o, i);
@@ -753,7 +770,7 @@ mod tests {
         // A key `vroom android ca` wrote before: taken as "the files are there".
         std::fs::write(&p, "androidboot.a = 1\nandroidboot.init_rc = /metadata/vroom/init.rc\n").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let prov = Provision::new(t.path(), tx);
+        let prov = Provision::new(t.path(), tx, None);
         assert!(!prov.on());
         let b = Bootconfig::new(&p, Some((false, false)), Some(prov.clone())).unwrap();
         assert!(prov.on());
@@ -776,7 +793,7 @@ mod tests {
         prov.installed();
         assert_eq!(count(&b.append_to(b"I").unwrap()), 1);
         let (tx, _rx) = std::sync::mpsc::channel();
-        assert!(Provision::new(t.path(), tx).on());
+        assert!(Provision::new(t.path(), tx, None).on());
     }
 
     #[test]

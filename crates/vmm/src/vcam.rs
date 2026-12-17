@@ -62,7 +62,14 @@ pub(crate) struct VirtualCamera {
     front: bool,
     /// The Mac's camera, when the VM file allows it.
     mac: Option<(Arc<CameraHelper>, Arc<CameraFeed>)>,
+    /// The sensor orientation the guest's HAL reports now (Android: 90
+    /// back, 270 front, once vroom's config is in place): frames are the
+    /// upright picture turned back by it, so apps that turn them by the
+    /// orientation (all phone apps) show it upright and unstretched.
+    turned: Mutex<Option<Turned>>,
 }
+
+type Turned = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
 
 impl VirtualCamera {
     /// The camera, its saved source and picture back (if any). Becomes
@@ -88,12 +95,18 @@ impl VirtualCamera {
             dir,
             front: cfg.facing == vroom_config::Facing::Front,
             mac,
+            turned: Mutex::new(None),
         });
         if let Some((h, _)) = &me.mac {
             h.run_with(Arc::new(|| {}))?;
         }
         let _ = CAMERA.set(me.clone());
         Ok(me)
+    }
+
+    /// Where the HAL's sensor orientation comes from (Android).
+    pub fn set_turned(&self, f: Turned) {
+        *self.turned.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
     /// The Mac camera's helper (its window gate).
@@ -171,7 +184,8 @@ impl VirtualCamera {
         }
     }
 
-    /// A placeholder or picture frame, cached per size.
+    /// A placeholder or picture frame, cached per size (`w` may carry a
+    /// turn in its top bits).
     fn cached(&self, w: u32, h: u32, make: impl FnOnce() -> Vec<u8>) -> Arc<Vec<u8>> {
         let key = (self.lock().gen, w, h);
         if let Some(c) = self.lock().cache.as_ref().filter(|c| c.key == key) {
@@ -230,11 +244,27 @@ impl FrameSource for VirtualCamera {
         if w < 2 || h < 2 || w > vcam_pic::MAX_SIDE || h > vcam_pic::MAX_SIDE {
             return None;
         }
-        Some(match (source, picture) {
-            (CameraSource::Image, Some(p)) => self.cached(w, h, || vcam_pic::fit(&p, w, h)),
-            (CameraSource::Mac, _) => self.mac_frame(w, h, fps),
-            _ => self.cached(w, h, || vcam_pic::placeholder(w, h, &["No image set", "vroom android camera VM image FILE"])),
-        })
+        // Turned: the upright picture made at h x w, then turned back
+        // (90: counter-clockwise; 270: clockwise).
+        let turn = self.turned.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|f| f()).filter(|t| *t == 90 || *t == 270);
+        let (cw, ch, code) = match turn {
+            Some(t) => (h, w, if t == 90 { 1u32 } else { 2 }),
+            None => (w, h, 0),
+        };
+        let back = move |f: Vec<u8>| if code == 0 { f } else { vcam_pic::rotate_nv12(&f, cw, ch, code == 1).unwrap_or_default() };
+        let frame = match (source, picture) {
+            (CameraSource::Image, Some(p)) => self.cached(w | code << 28, h, || back(vcam_pic::fit(&p, cw, ch))),
+            (CameraSource::Mac, _) => {
+                let f = self.mac_frame(cw, ch, fps);
+                if code == 0 {
+                    f
+                } else {
+                    Arc::new(back(f.to_vec()))
+                }
+            }
+            _ => self.cached(w | code << 28, h, || back(vcam_pic::placeholder(cw, ch, &["No image set", "vroom android camera VM image FILE"]))),
+        };
+        (frame.len() >= vcam_pic::nv12_len(w, h)).then_some(frame)
     }
 
     fn stopped(&self) {

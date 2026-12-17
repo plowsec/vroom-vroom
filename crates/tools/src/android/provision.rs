@@ -27,9 +27,14 @@ pub const CAMERA_SH: &str = "/metadata/vroom/camera.sh";
 /// Bootconfig key that makes init read [`INIT_RC`] (`ro.boot.init_rc`).
 pub const BOOT_KEY: &str = "androidboot.init_rc";
 /// Bump when a fragment changes: devices get the new files.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// The V4L2 camera HAL's service (its APEX's rc).
 pub const CAMERA_HAL: &str = "vendor.camera.provider-virtio-media";
+/// Bootconfig key (set by the VMM) with the camera's sensor orientation.
+pub const ORIENTATION_KEY: &str = "androidboot.vroom.camera_orientation";
+const ORIENTATION_PROP: &str = "vroom.camera_orientation";
+/// The HAL's config file's dir, laid over /vendor/etc.
+pub const VENDOR_ETC: &str = "/metadata/vroom/vendor-etc";
 /// Where the provisioning script goes for a moment (uid shell may write).
 const STAGE: &str = "/data/local/tmp/vroom-provision.sh";
 /// init's log line when the bootconfig names an init script that isn't
@@ -51,10 +56,29 @@ pub fn camera_sh() -> String {
 # starts this again: skipped once (the property). Not waiting for the boot to
 # end: a hung camera stalls system_server's start (BiometricService asks
 # cameraserver) until its watchdog kills it, ~3 minutes.
-if [ "$1" != now ]; then
-  if [ "$(getprop vendor.vroom.camera_restart)" = 1 ]; then setprop vendor.vroom.camera_restart 0; exit 0; fi
-  setprop vendor.vroom.camera_restart 1
-fi
+#
+# "cfg" (init, post-fs-data): the sensor orientation the VMM names
+# (bootconfig {ORIENTATION_KEY}: 90 back, 270 front, as on phones; the VMM
+# turns its frames to match) in the HAL's config file, laid over
+# /vendor/etc (read-only overlayfs, this mount namespace).
+cfg() {{
+  o=$(getprop ro.boot.{ORIENTATION_PROP})
+  case "$o" in 90|180|270) ;; *) return 0;; esac
+  d={VENDOR_ETC}; f=$d/external_camera_config.xml
+  mkdir -p $d && chmod 755 $d || return 1
+  printf '<?xml version="1.0" encoding="utf-8"?>\n<!-- vroom (camera.sh) -->\n<ExternalCamera>\n  <Provider>\n    <ignore>\n    </ignore>\n  </Provider>\n  <Device>\n    <Orientation degree="%s"/>\n  </Device>\n</ExternalCamera>\n' "$o" > $f.new
+  if cmp -s $f.new $f; then rm -f $f.new; else mv -f $f.new $f; fi
+  chmod 644 $f; chcon -R u:object_r:vendor_configs_file:s0 $d
+  grep -q "^overlay /vendor/etc overlay .*lowerdir=$d:" /proc/self/mounts ||
+    {{ mount -t overlay -o ro,lowerdir=$d:/vendor/etc overlay /vendor/etc && echo "vroom-camera: mounted orientation $o"; }}
+}}
+case "$1" in
+  cfg) cfg; exit 0;;
+  now) nsenter -t 1 -m -- sh {CAMERA_SH} cfg;;
+  *)
+    if [ "$(getprop vendor.vroom.camera_restart)" = 1 ]; then setprop vendor.vroom.camera_restart 0; exit 0; fi
+    setprop vendor.vroom.camera_restart 1;;
+esac
 stop cameraserver
 stop {CAMERA_HAL}
 start {CAMERA_HAL}
@@ -84,7 +108,8 @@ pub fn fragments() -> Vec<Fragment> {
             name: "camera",
             // No dollar signs: init expands them.
             rc: format!(
-                "on property:init.svc.{CAMERA_HAL}=running\n    exec_background u:r:su:s0 root root -- /system/bin/sh {CAMERA_SH}\n"
+                "on post-fs-data\n    exec u:r:su:s0 root root -- /system/bin/sh {CAMERA_SH} cfg\n\
+                 on property:init.svc.{CAMERA_HAL}=running\n    exec_background u:r:su:s0 root root -- /system/bin/sh {CAMERA_SH}\n"
             ),
         },
     ]
@@ -216,11 +241,14 @@ pub fn apply(d: &mut Device, camera: bool) -> adb::Result<Report> {
     let changed = field("changed=").parse().unwrap_or(0);
     let active = field("active=") == INIT_RC;
     let mut camera_now = false;
+    // The orientation's config (the init script does it at boot; a boot
+    // without it, or one from before it: now, then the HAL restarted).
+    let mounted = camera && r.run(&format!("nsenter -t 1 -m -- sh {CAMERA_SH} cfg"))?.contains("vroom-camera: mounted");
+    if camera && (!active || mounted) && r.run(&format!("getprop init.svc.{CAMERA_HAL}"))? == "running" {
+        r.run(&format!("sh {CAMERA_SH} now"))?;
+        camera_now = true;
+    }
     if !active {
-        if camera && r.run(&format!("getprop init.svc.{CAMERA_HAL}"))? == "running" {
-            r.run(&format!("sh {CAMERA_SH} now"))?;
-            camera_now = true;
-        }
         let certs = super::ca::CERTS;
         r.run(&format!("[ -z \"$(ls {certs} 2>/dev/null)\" ] || sh {} all >/dev/null", super::ca::SCRIPT))?;
     }

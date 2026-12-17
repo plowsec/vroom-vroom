@@ -136,6 +136,38 @@ pub fn fit(p: &Picture, w: u32, h: u32) -> Vec<u8> {
     rgb_to_nv12(&rgb, w, h)
 }
 
+/// NV12 `src` (`w` x `h`, even sides) turned a quarter: counter-clockwise
+/// (`ccw`) or clockwise. The result is `h` x `w`. A short `src`: None.
+pub fn rotate_nv12(src: &[u8], w: u32, h: u32, ccw: bool) -> Option<Vec<u8>> {
+    let (w, h) = (w as usize, h as usize);
+    if src.len() < w * h + w * h / 2 {
+        return None;
+    }
+    // Destination (x, y), dw = h: counter-clockwise takes source
+    // (w-1-y, x); clockwise (y, h-1-x).
+    let mut out = vec![0u8; w * h + w * h / 2];
+    let (dw, dh) = (h, w);
+    for y in 0..dh {
+        for x in 0..dw {
+            let (sx, sy) = if ccw { (w - 1 - y, x) } else { (y, h - 1 - x) };
+            out[y * dw + x] = src[sy * w + sx];
+        }
+    }
+    // Chroma: (w/2) x (h/2) pairs, turned the same way.
+    let (cw, ch) = (w / 2, h / 2);
+    let (uv, ouv) = (&src[w * h..], w * h);
+    let (dcw, dch) = (ch, cw);
+    for y in 0..dch {
+        for x in 0..dcw {
+            let (sx, sy) = if ccw { (cw - 1 - y, x) } else { (y, ch - 1 - x) };
+            let (s, d) = ((sy * cw + sx) * 2, ouv + (y * dcw + x) * 2);
+            out[d] = uv[s];
+            out[d + 1] = uv[s + 1];
+        }
+    }
+    Some(out)
+}
+
 /// The Mac camera's YUY2 (`w` x `h`, even sides) as NV12.
 pub fn yuy2_to_nv12(src: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
     let (w, h) = (w as usize, h as usize);
@@ -257,6 +289,23 @@ fn glyph(c: char) -> [u8; 7] {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn quarter_turns() {
+        // 4x2 luma 0..8, chroma 2x1 pairs (10,11) (12,13).
+        let src: Vec<u8> = (0..8).chain([10, 11, 12, 13]).collect();
+        // Counter-clockwise: the right column becomes the top row.
+        let l = rotate_nv12(&src, 4, 2, true).unwrap();
+        assert_eq!(&l[..8], &[3, 7, 2, 6, 1, 5, 0, 4]);
+        assert_eq!(&l[8..], &[12, 13, 10, 11]);
+        let r = rotate_nv12(&src, 4, 2, false).unwrap();
+        assert_eq!(&r[..8], &[4, 0, 5, 1, 6, 2, 7, 3]);
+        assert_eq!(&r[8..], &[10, 11, 12, 13]);
+        // Back and forth: the same frame.
+        assert_eq!(rotate_nv12(&l, 2, 4, false).unwrap(), src);
+        assert!(rotate_nv12(&src[..5], 4, 2, true).is_none());
+    }
+
     use super::*;
 
     fn y_at(f: &[u8], w: u32, x: u32, y: u32) -> u8 {

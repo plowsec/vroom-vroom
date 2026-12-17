@@ -868,7 +868,11 @@ pub(crate) fn build(
     }
     // vroom's files on the device and its init script's bootconfig key
     // (android::Provision): the kernel log port watches init for it.
-    let provision = android.then(|| crate::android::Provision::new(&env.state_dir, events.clone()));
+    let provision = android.then(|| crate::android::Provision::new(
+        &env.state_dir,
+        events.clone(),
+        config.virtual_camera.as_ref().map(|c| if c.facing == vroom_config::Facing::Front { 270 } else { 90 }),
+    ));
     if android {
         // hvc0.. (kernel log, logcat...): see android::HVC.
         board.add_virtio(Box::new(Console::with_ports(crate::android::hvc_ports(&env.state_dir, provision.clone())?)?))?;
@@ -1040,6 +1044,11 @@ pub(crate) fn build(
         Some(vc) => {
             let (cam, dev) = crate::vcam::device(&vm, &env.state_dir, vc)?;
             board.add_virtio(dev)?;
+            // Android: frames turned once the HAL reports the orientation.
+            if let Some(p) = &provision {
+                let p = p.clone();
+                cam.set_turned(Arc::new(move || p.camera_turned()));
+            }
             Some(cam)
         }
         None => None,
