@@ -34,9 +34,9 @@ fn ipc_err(e: vroom_ipc::Error) -> Error {
     }
 }
 pub use proto::{
-    usb_label_ok, CameraCmd, CameraSource, CameraState, Command, Decoder, Forward, GuestApp, GuestCursor, GuestWindow, NetKind, NetLive, NetPort, ToViewer, ToVmm, UsbDev, UsbHow, UsbPort, WindowOp,
+    usb_label_ok, CameraCmd, CameraSource, CameraState, Command, Decoder, Forward, GuestApp, GuestCursor, GuestWindow, NetKind, NetLive, NetPort, ToViewer, ToVmm, TouchPoint, UsbDev, UsbHow, UsbPort, WindowOp,
     CAMERA_PIXELS_MAX, CAMERA_SIDE_MAX, CURSOR_MAX, FILES_PORT0,
-    DRAG_ITEMS_MAX, FORWARDS_MAX, NET_PORTS_MAX, POINTER_MAX, SCALE_MAX, SCALE_MIN, USB_PORTS_MAX,
+    DRAG_ITEMS_MAX, FORWARDS_MAX, NET_PORTS_MAX, POINTER_MAX, SCALE_MAX, SCALE_MIN, TOUCH_FINGERS, USB_PORTS_MAX,
 };
 
 #[derive(Debug, thiserror::Error)]
