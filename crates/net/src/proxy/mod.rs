@@ -568,7 +568,7 @@ impl Observed {
                 let line_end = self.first_down.iter().position(|&c| c == b'\r' || c == b'\n').unwrap_or(self.first_down.len());
                 let line = http::printable(&self.first_down[..line_end], http::STATUS_MAX);
                 match http::parse_reply(&self.first_down) {
-                    http::Reply::Head { code: 502 | 503 | 504, .. } => (Outcome::UpstreamFailed, line),
+                    http::Reply::Head { code: 502..=504, .. } => (Outcome::UpstreamFailed, line),
                     _ => (Outcome::Intercepted, line),
                 }
             }
@@ -701,7 +701,7 @@ pub fn failures(records: &[Record]) -> Vec<(Outcome, String, Vec<String>, u64)> 
         .into_iter()
         .map(|((o, d), (names, n))| {
             let mut names: Vec<_> = names.into_iter().collect();
-            names.sort_by(|a, b| b.1.cmp(&a.1));
+            names.sort_by_key(|n| std::cmp::Reverse(n.1));
             (o, d, names.into_iter().take(5).map(|(n, _)| n).collect(), n)
         })
         .collect();

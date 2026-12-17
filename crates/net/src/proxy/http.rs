@@ -122,7 +122,7 @@ mod tests {
         assert!(matches!(parse_reply(b"HTTP/1.0 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n"), Reply::Head { code: 407, .. }));
         assert!(matches!(parse_reply(b"SSH-2.0-OpenSSH\r\n"), Reply::Garbage(_)));
         assert!(matches!(parse_reply(b"HTTP/1.1 abc\r\n\r\n"), Reply::Garbage(_)));
-        assert!(matches!(parse_reply(&vec![b'H'; 3]), Reply::More));
+        assert!(matches!(parse_reply(&[b'H'; 3]), Reply::More));
         let long = [b"HTTP/1.1 200 OK\r\nX: ".as_slice(), &vec![b'a'; REPLY_MAX]].concat();
         assert!(matches!(parse_reply(&long), Reply::Garbage(_)));
         match parse_reply(b"HTTP/1.1 502 Bad\x00\x1b[31m\r\n\r\n") {

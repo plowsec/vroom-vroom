@@ -1140,10 +1140,9 @@ mod tests {
         let s = ToViewer::Surface { gen: 3, slot: 2, x: 0, y: 10, w: 640, h: 20 };
         d.push(&s.encode());
         assert_eq!(d.next_to_viewer().unwrap(), Some(s));
-        for m in [ToVmm::Proxy(r#"{"op":"status"}"#.into())] {
-            d.push(&m.encode());
-            assert_eq!(d.next_to_vmm().unwrap(), Some(m));
-        }
+        let m = ToVmm::Proxy(r#"{"op":"status"}"#.into());
+        d.push(&m.encode());
+        assert_eq!(d.next_to_vmm().unwrap(), Some(m));
         let p = ToViewer::Proxy(r#"{"reply":"error","why":"x"}"#.into());
         d.push(&p.encode());
         assert_eq!(d.next_to_viewer().unwrap(), Some(p));

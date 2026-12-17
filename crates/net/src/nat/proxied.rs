@@ -232,7 +232,7 @@ pub(super) fn before_tunnel(c: &mut TcpConn, s: &mut tcp::Socket<'static>, h: &H
             Step::Go
         }
         http::Reply::Head { code, line, .. } => {
-            let o = if matches!(code, 502 | 503 | 504) { Outcome::UpstreamFailed } else { Outcome::ProxyRefused };
+            let o = if matches!(code, 502..=504) { Outcome::UpstreamFailed } else { Outcome::ProxyRefused };
             p.fail(o, line)
         }
     }

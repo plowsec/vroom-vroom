@@ -12,6 +12,7 @@ mod log_limit;
 mod mcp;
 mod net;
 mod new;
+mod proxy;
 mod session;
 mod snap;
 mod term;
@@ -123,6 +124,9 @@ enum Cmd {
     /// A running VM's guest, through its agent.
     #[command(subcommand)]
     Guest(guest::GuestCmd),
+    /// Send a VM's traffic through Burp / mitmproxy (NAT), and say why
+    /// interception fails.
+    Proxy(proxy::ProxyArgs),
     /// MCP server: an AI agent makes and drives VMs in a playground folder.
     Mcp(mcp::McpArgs),
 }
@@ -203,6 +207,7 @@ fn main() -> ExitCode {
         Cmd::Import(a) => import::run(a),
         Cmd::GuestTools(c) => tools::run(c),
         Cmd::Guest(c) => guest::run(c, load, default_state_dir),
+        Cmd::Proxy(a) => proxy::run(a, load),
         Cmd::Mcp(a) => mcp::run(a),
         Cmd::AudioOut { input } => audio_out(input),
         Cmd::CameraHelper => camera::helper(),
