@@ -16,6 +16,13 @@
 //!          before zygote starts, so every app has it
 //! ```
 //! SELinux stays enforcing. Needs a userdebug build (root through su).
+//!
+//! Only Conscrypt's dir: `/system/etc/security/cacerts` is left stock.
+//! Chromium (WebView, browsers) calls a CA found there a "known root"
+//! and then wants Certificate Transparency, which a proxy's certificates
+//! never have. Conscrypt (Android 16+) wants CT too for CAs of its store:
+//! while vroom has CAs, an empty read-only tmpfs hides the CT log list
+//! (`/data/misc/keychain/ct`); with no log list CT isn't checked.
 
 use super::adb::{self, quote, Device, Error};
 use super::cert::Cert;
@@ -24,7 +31,11 @@ use super::provision::{self, Root};
 pub const CERTS: &str = "/metadata/vroom/cacerts";
 pub const SCRIPT: &str = "/metadata/vroom/ca.sh";
 /// The store dirs covered.
-pub const STORES: [&str; 2] = ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"];
+pub const STORES: [&str; 1] = ["/apex/com.android.conscrypt/cacerts"];
+/// Covered by vroom before: its overlays there are taken down.
+const OLD_STORES: [&str; 1] = ["/system/etc/security/cacerts"];
+/// The CT log list's dir: hidden while vroom has CAs.
+pub const CT_DIR: &str = "/data/misc/keychain/ct";
 /// The stock store's files' label: apps may read it.
 pub(crate) const LABEL: &str = "u:object_r:system_security_cacerts_file:s0";
 /// Most CAs vroom keeps.
@@ -39,11 +50,21 @@ pub fn script() -> String {
 # mount namespace; "all": in every process's too.
 add={CERTS}
 apply() {{
-  for d in {stores}; do
+  for d in {stores} {old}; do
     [ -d "$d" ] || continue
     while grep -q "^overlay $d overlay .*lowerdir=$add:" /proc/self/mounts; do umount "$d" || break; done
+    case " {stores} " in *" $d "*) ;; *) continue;; esac
     if [ -n "$(ls "$add" 2>/dev/null)" ]; then mount -t overlay -o "ro,lowerdir=$add:$d" overlay "$d" || echo "vroom-ca: $d: mount failed"; fi
   done
+  # No CT log list while there are CAs (Conscrypt then skips CT).
+  ct={CT_DIR}
+  if [ -n "$(ls "$add" 2>/dev/null)" ]; then
+    if [ -d "$ct" ] && ! grep -q "^vroom-ct $ct " /proc/self/mounts; then
+      mount -t tmpfs -o ro,nosuid,nodev,noexec,mode=0755,context=u:object_r:keychain_data_file:s0 vroom-ct "$ct" || echo "vroom-ca: $ct: hiding the CT log list failed"
+    fi
+  else
+    while grep -q "^vroom-ct $ct " /proc/self/mounts; do umount "$ct" || break; done
+  fi
 }}
 apply
 [ "$1" = all ] || exit 0
@@ -56,7 +77,8 @@ for p in /proc/[0-9]*; do
 done
 echo "vroom-ca: namespaces=$n"
 "#,
-        stores = STORES.join(" ")
+        stores = STORES.join(" "),
+        old = OLD_STORES.join(" ")
     )
 }
 
@@ -207,7 +229,7 @@ mod tests {
     #[test]
     fn scripts() {
         let s = script();
-        assert!(s.contains("lowerdir=$add:$d") && s.contains("/apex/com.android.conscrypt/cacerts /system/etc/security/cacerts"));
+        assert!(s.contains("lowerdir=$add:$d") && s.contains("for d in /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts; do") && s.contains("vroom-ct /data/misc/keychain/ct"));
         assert!(s.contains("nsenter -t \"${p#/proc/}\" -m -- sh /metadata/vroom/ca.sh"));
     }
 }

@@ -188,7 +188,7 @@ The VMM keeps a few files in `/metadata/vroom` over its own adb connection, once
 | `init.rc` | the stock init scripts (imports), then vroom's fragments: `ca` (`on zygote-start`: `ca.sh`), `camera` (HAL started: `camera.sh`) |
 | `ca.sh`, `cacerts/` | the CA overlay ([CA certificates](#ca-certificates-system-store)) |
 | `camera.sh` | [the HAL's boot race](#the-hals-boot-race-vroom-handles-it) |
-| `version` | `2` |
+| `version` | `3` |
 
 | | |
 |---|---|

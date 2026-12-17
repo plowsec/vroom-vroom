@@ -27,7 +27,7 @@ pub const CAMERA_SH: &str = "/metadata/vroom/camera.sh";
 /// Bootconfig key that makes init read [`INIT_RC`] (`ro.boot.init_rc`).
 pub const BOOT_KEY: &str = "androidboot.init_rc";
 /// Bump when a fragment changes: devices get the new files.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// The V4L2 camera HAL's service (its APEX's rc).
 pub const CAMERA_HAL: &str = "vendor.camera.provider-virtio-media";
 /// Where the provisioning script goes for a moment (uid shell may write).
