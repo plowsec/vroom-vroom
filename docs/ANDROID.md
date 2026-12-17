@@ -411,7 +411,7 @@ vroom android pentest VM [--proxy http://127.0.0.1:8080] [--ca burp.der] [--json
 | `store` | the CA in the system store (`vroom android ca install`) | |
 | `check` | the helper's Java TLS client (system CAs only, as an app with targetSdk 24+) to https://example.com/ through the proxy, and the NAT's record for it: `intercepted` | CA not trusted (`cert_rejected`), not proxied, no helper dex |
 
-Exit 0 only if every step passes. Each step: `ok`/`warn`/`FAIL`/`info`, a line, and `->` what to do. `--json`: `{vm, ok, proxy, product, ca, steps: [{step, verdict, line, next}]}`.
+Exit 0 only if every step passes. Each step: `ok`/`warn`/`FAIL`/`info`, a line, and `->` what to do. `--json`: one line, one object: `{vm, ok, proxy, product, ca, steps: [{step, verdict, line, next}]}` (verdict `ok`/`warn`/`fail`/`info`).
 
 `vroom new --os android` writes `proxy = { url = "http://127.0.0.1:8080", enabled = false }` on eth2: the sandbox allows port 8080 from the start, so Burp's default listener turns on without a restart. Other ports: in the VM file before the start, or restart.
 
