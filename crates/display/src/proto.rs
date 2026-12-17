@@ -3,6 +3,116 @@
 use crate::{Error, Result, MAX_HEADS};
 pub use vroom_proto::{GuestApp, GuestWindow, WindowOp};
 
+/// Biggest virtual camera picture: sides, and pixels in all (RGB).
+pub const CAMERA_SIDE_MAX: u32 = 4096;
+pub const CAMERA_PIXELS_MAX: u64 = 4 << 20;
+
+/// What the virtual camera (`[virtual_camera]`) should show. Over the
+/// viewer socket (`ToVmm::Camera`) or the control socket (`vroom android
+/// camera`); the VMM answers with `ToViewer::CameraState`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CameraCmd {
+    /// A still picture, shown whole on a light border: RGB, 8 bits a
+    /// channel, rows top down. Sides 1..=CAMERA_SIDE_MAX, at most
+    /// CAMERA_PIXELS_MAX pixels (decode and shrink it first).
+    Image { width: u32, height: u32, rgb: Vec<u8> },
+    /// The Mac's camera (if the VM file allows it; only while the window
+    /// is open).
+    Mac,
+    /// A placeholder that says no picture is set.
+    Off,
+    /// Change nothing; just answer.
+    Status,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CameraSource {
+    #[default]
+    Off,
+    Image,
+    Mac,
+}
+
+/// The virtual camera now.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CameraState {
+    pub source: CameraSource,
+    /// The picture's size (source Image), else 0x0.
+    pub width: u32,
+    pub height: u32,
+    /// The guest reads frames: width, height, frames a second.
+    pub streaming: Option<(u32, u32, u32)>,
+    /// The VM file allows the Mac's camera.
+    pub mac_allowed: bool,
+    pub front: bool,
+    /// Why the last command did nothing, or "".
+    pub error: String,
+}
+
+impl CameraState {
+    fn encode(&self) -> Vec<u8> {
+        let (sw, sh, fps) = self.streaming.unwrap_or((0, 0, 0));
+        let src = match self.source {
+            CameraSource::Off => 0,
+            CameraSource::Image => 1,
+            CameraSource::Mac => 2,
+        };
+        let mut p = vec![src, self.mac_allowed as u8 | (self.front as u8) << 1 | (self.streaming.is_some() as u8) << 2];
+        p.extend_from_slice(&u32s(&[self.width, self.height, sw, sh, fps]));
+        p.extend_from_slice(self.error.as_bytes());
+        p
+    }
+
+    fn decode(p: &[u8]) -> Result<CameraState> {
+        if p.len() < 22 {
+            return Err(Error::Proto("camera state"));
+        }
+        let source = match p[0] {
+            0 => CameraSource::Off,
+            1 => CameraSource::Image,
+            2 => CameraSource::Mac,
+            _ => return Err(Error::Proto("camera source")),
+        };
+        let q = &p[2..22];
+        let streaming = (p[1] & 4 != 0).then(|| -> Result<_> { Ok((get_u32(q, 2)?, get_u32(q, 3)?, get_u32(q, 4)?)) }).transpose()?;
+        let error = text(&p[22..])?.chars().take(256).collect();
+        Ok(CameraState { source, width: get_u32(q, 0)?, height: get_u32(q, 1)?, streaming, mac_allowed: p[1] & 1 != 0, front: p[1] & 2 != 0, error })
+    }
+}
+
+impl CameraCmd {
+    fn encode(&self) -> Vec<u8> {
+        match self {
+            CameraCmd::Image { width, height, rgb } => {
+                let mut p = vec![1];
+                p.extend_from_slice(&u32s(&[*width, *height]));
+                p.extend_from_slice(rgb);
+                p
+            }
+            CameraCmd::Mac => vec![2],
+            CameraCmd::Off => vec![0],
+            CameraCmd::Status => vec![3],
+        }
+    }
+
+    fn decode(p: &[u8]) -> Result<CameraCmd> {
+        Ok(match p {
+            [0] => CameraCmd::Off,
+            [2] => CameraCmd::Mac,
+            [3] => CameraCmd::Status,
+            [1, rest @ ..] if rest.len() >= 8 => {
+                let (w, h) = (get_u32(rest, 0)?, get_u32(rest, 1)?);
+                let rgb = &rest[8..];
+                if w == 0 || h == 0 || w > CAMERA_SIDE_MAX || h > CAMERA_SIDE_MAX || w as u64 * h as u64 > CAMERA_PIXELS_MAX || rgb.len() as u64 != w as u64 * h as u64 * 3 {
+                    return Err(Error::Proto("camera picture"));
+                }
+                CameraCmd::Image { width: w, height: h, rgb: rgb.to_vec() }
+            }
+            _ => return Err(Error::Proto("camera command")),
+        })
+    }
+}
+
 /// Absolute pointer range (like a USB tablet).
 pub const POINTER_MAX: u16 = 32767;
 /// Window scales a resize may carry, in percent (0 = none).
@@ -247,6 +357,8 @@ pub enum ToViewer {
     Mic(bool),
     /// The host camera is on for the guest (true) or off.
     Camera(bool),
+    /// The virtual camera's source changed, or a `ToVmm::Camera`'s answer.
+    CameraState(CameraState),
     /// The guest's pointer, for the viewer to show as its own.
     Cursor(GuestCursor),
     /// The guest is ready for files dragged over the window (`DragEnter`).
@@ -413,6 +525,9 @@ pub enum ToVmm {
     /// for them): send `ToViewer::Surface` instead of pixels. False: back
     /// to pixels in the shared frame buffer.
     Surfaces(bool),
+    /// The virtual camera's picture (`[virtual_camera]`): the VMM answers
+    /// with `ToViewer::CameraState`.
+    Camera(CameraCmd),
 }
 
 fn frame(ty: u8, payload: &[u8]) -> Vec<u8> {
@@ -499,6 +614,8 @@ impl ToViewer {
                 frame(7, &p)
             }
             ToViewer::Camera(on) => frame(10, &[*on as u8]),
+            // Well above the others (other work adds types).
+            ToViewer::CameraState(c) => frame(120, &c.encode()),
             ToViewer::DragReady { id, live } => {
                 let mut p = id.to_le_bytes().to_vec();
                 p.push(*live as u8);
@@ -577,6 +694,7 @@ impl ToViewer {
                 _ => return Err(Error::Proto("unknown cursor")),
             }),
             10 => ToViewer::Camera(*p.first().ok_or(Error::Proto("short"))? != 0),
+            120 => ToViewer::CameraState(CameraState::decode(p)?),
             8 if p.len() == 5 => ToViewer::DragReady { id: get_u32(p, 0)?, live: p[4] != 0 },
             14 => {
                 let (id, items) = parse_items(p)?;
@@ -724,6 +842,7 @@ impl ToVmm {
             // Well above the others.
             ToVmm::AgentUpdate => frame(91, &[]),
             ToVmm::Surfaces(on) => frame(110, &[*on as u8]),
+            ToVmm::Camera(c) => frame(120, &c.encode()),
             ToVmm::NetAdd { live, mac, port_mac } => {
                 let mut p = mac.to_vec();
                 p.extend_from_slice(port_mac);
@@ -868,6 +987,7 @@ impl ToVmm {
                 ToVmm::NetAdd { live, mac, port_mac }
             }
             96 if p.len() == 1 && (p[0] as usize) < NET_PORTS_MAX => ToVmm::NetRemove { nic: p[0] },
+            120 => ToVmm::Camera(CameraCmd::decode(p)?),
             41 if p.len() >= 7 && (p[0] as usize) < NET_PORTS_MAX => {
                 let mut port_mac = [0u8; 6];
                 port_mac.copy_from_slice(&p[1..7]);
@@ -981,6 +1101,8 @@ mod tests {
             ToViewer::Cursor(GuestCursor::Unset),
             ToViewer::DragReady { id: 4, live: true },
             ToViewer::Camera(true),
+            ToViewer::CameraState(CameraState::default()),
+            ToViewer::CameraState(CameraState { source: CameraSource::Image, width: 3, height: 2, streaming: Some((1280, 720, 30)), mac_allowed: true, front: false, error: "no".into() }),
             ToViewer::DropDone { id: 4, ok: false, place: "Desktop".into() },
             ToViewer::Usb(vec![]),
             ToViewer::Usb(vec![
@@ -1088,6 +1210,34 @@ mod tests {
         assert!(d.next_to_viewer().is_err(), "how 3");
         d.push(&frame(13, &[1, 2]));
         assert!(d.next_to_vmm().is_err());
+    }
+
+    #[test]
+    fn camera_commands_roundtrip_and_are_checked() {
+        let msgs = [
+            ToVmm::Camera(CameraCmd::Off),
+            ToVmm::Camera(CameraCmd::Mac),
+            ToVmm::Camera(CameraCmd::Status),
+            ToVmm::Camera(CameraCmd::Image { width: 2, height: 1, rgb: vec![1, 2, 3, 4, 5, 6] }),
+        ];
+        let mut d = Decoder::default();
+        for m in &msgs {
+            d.push(&m.encode());
+            assert_eq!(d.next_to_vmm().unwrap().as_ref(), Some(m));
+        }
+        let pic = |w: u32, h: u32, n: usize| {
+            let mut p = vec![1];
+            p.extend_from_slice(&u32s(&[w, h]));
+            p.extend(std::iter::repeat_n(0u8, n));
+            frame(120, &p)
+        };
+        // Short pixels, zero or too big sides, too many pixels, junk.
+        for bad in [pic(2, 1, 5), pic(0, 1, 0), pic(CAMERA_SIDE_MAX + 1, 1, (CAMERA_SIDE_MAX as usize + 1) * 3), pic(4096, 1025, 0), frame(120, &[9]), frame(120, &[])] {
+            d.push(&bad);
+            assert!(d.next_to_vmm().is_err());
+        }
+        d.push(&frame(120, &[3, 0]));
+        assert!(d.next_to_viewer().is_err(), "short state");
     }
 
     fn nat(forwards: Vec<Forward>) -> NetLive {

@@ -83,6 +83,10 @@ pub struct VmConfig {
     /// window is open; macOS asks for permission the first time.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub camera: bool,
+    /// A camera whose picture vroom picks (a still image, the Mac's
+    /// camera, or a placeholder): virtio-media, for Android's camera HAL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_camera: Option<VirtualCamera>,
     /// Host folders the guest can mount (virtio-fs).
     #[serde(default, rename = "share")]
     pub shares: Vec<Share>,
@@ -584,6 +588,29 @@ pub enum DiskFormat {
     Auto,
     Raw,
     Qcow2,
+}
+
+/// `[virtual_camera]`: what the guest's virtio-media camera is. The
+/// picture is chosen while the VM runs (`vroom android camera`, the
+/// window); the Mac's camera only if `mac`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtualCamera {
+    /// Which way it looks: apps scanning codes open the back camera.
+    #[serde(default)]
+    pub facing: Facing,
+    /// The Mac's camera may be its picture (as `camera`: only while the
+    /// window is open; macOS asks the first time).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mac: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Facing {
+    #[default]
+    Back,
+    Front,
 }
 
 /// Sound. The microphone is a separate opt-in (`input`).
