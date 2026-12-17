@@ -494,7 +494,11 @@ pub fn net_view(key: &str) -> Option<NetView> {
 /// Adapter `i` of the VM file changed: make the running one match, as
 /// far as it can while the VM runs.
 pub fn net_apply(key: &str, i: usize) {
-    with(key, |c| c.net_apply(i));
+    with(key, |c| {
+        c.net_apply(i);
+        // Its proxy too (Android windows).
+        c.proxy_apply();
+    });
 }
 
 /// Adapter `i` was taken out of the VM file: unplug it now.
@@ -593,6 +597,11 @@ fn guest_size(w: u32, h: u32, sf: f32, hidpi: bool) -> (u32, u32, u32) {
 
 pub fn command(key: &str, cmd: &str) {
     with(key, |c| c.command(cmd));
+}
+
+/// An Android VM's window (the phone's buttons, proxy, camera).
+pub fn is_phone(key: &str) -> bool {
+    with(key, |c| c.phone.is_some()).unwrap_or(false)
 }
 
 /// Narrowest window for a portrait guest: the bar's buttons still fit.

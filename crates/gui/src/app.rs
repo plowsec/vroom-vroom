@@ -666,6 +666,17 @@ impl App {
                 note: s(note),
                 any_mac: n.interface.as_deref().is_some_and(|i| any_mac.as_ref().is_some_and(|l| crate::rootd::iface_matches(l, i))),
                 any_mac_known: any_mac.is_some() && n.mode == NetKind::Bridged && n.interface.is_some(),
+                proxy_on: n.proxy.as_ref().is_some_and(|p| p.enabled),
+                proxy_url: s(n.proxy.as_ref().map(|p| p.url.clone()).unwrap_or_default()),
+                proxy_ports: match n.proxy.as_ref().map(|p| &p.ports) {
+                    Some(vroom_config::ProxyPorts::All) => 1,
+                    Some(vroom_config::ProxyPorts::List(l)) if *l != [80, 443] => 2,
+                    _ => 0,
+                },
+                proxy_list: s(match n.proxy.as_ref().map(|p| &p.ports) {
+                    Some(vroom_config::ProxyPorts::List(l)) => l.iter().map(u16::to_string).collect::<Vec<_>>().join(","),
+                    _ => String::new(),
+                }),
             })
             .collect();
         let shares: Vec<ShareRow> = c
@@ -1387,6 +1398,13 @@ impl App {
                     console::tools_act(&v.key.clone());
                     self.last_settings = None;
                     self.push_all();
+                }
+            }
+            a if a.starts_with("phone.") || a == "proxy-menu" || a == "camera.choose" => {
+                if let Some(v) = self.cur() {
+                    let k = v.key.clone();
+                    console::show(&k);
+                    console::command(&k, a);
                 }
             }
             "show" | "pause" | "resume" | "snapshot" | "suspend" | "shutdown" | "reset" => {
@@ -2430,6 +2448,21 @@ impl App {
                         all.push(e(format!("{act} guest tools in {n}"), "VM", "package", format!("vm:{i}:tools")));
                     }
                     all.push(e(format!("Suspend {n}"), "VM", "moon", format!("vm:{i}:suspend")));
+                    if console::is_phone(&v.key) {
+                        for (t, hint, icon, a) in [
+                            ("Back", "Esc", "phone-back", "phone.back"),
+                            ("Home", "⌘⇧H", "phone-home", "phone.home"),
+                            ("Recent apps", "⌘O", "phone-recents", "phone.recents"),
+                            ("Power button", "⌘P", "power", "phone.power"),
+                            ("Volume up", "⌘=", "volume-up", "phone.volup"),
+                            ("Volume down", "⌘-", "volume-down", "phone.voldown"),
+                            ("Screenshot", "⌘S", "screenshot", "phone.shot"),
+                            ("Proxy", "", "proxy", "proxy-menu"),
+                            ("Camera picture", "", "image", "camera.choose"),
+                        ] {
+                            all.push(e(format!("{t}: {n}"), hint, icon, format!("vm:{i}:{a}")));
+                        }
+                    }
                 }
                 _ => {}
             }
