@@ -86,6 +86,9 @@ pub enum ProxyCmd {
 type Load = fn(&Path) -> Result<VmConfig, String>;
 
 pub fn run(a: ProxyArgs, load: Load) -> Result<(), String> {
+    // `vroom proxy VM log | head`: exit quietly, don't panic on EPIPE.
+    // SAFETY: setting a signal disposition to the default; no handler.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let path = crate::guest::find(&a.vm);
     let cfg = load(&path)?;
     let dir = a.state_dir.clone().unwrap_or_else(|| cfg.default_state_dir(&path));
