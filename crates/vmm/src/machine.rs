@@ -866,9 +866,12 @@ pub(crate) fn build(
             }
         }
     }
+    // vroom's files on the device and its init script's bootconfig key
+    // (android::Provision): the kernel log port watches init for it.
+    let provision = android.then(|| crate::android::Provision::new(&env.state_dir, events.clone()));
     if android {
         // hvc0.. (kernel log, logcat...): see android::HVC.
-        board.add_virtio(Box::new(Console::with_ports(crate::android::hvc_ports(&env.state_dir)?)?))?;
+        board.add_virtio(Box::new(Console::with_ports(crate::android::hvc_ports(&env.state_dir, provision.clone())?)?))?;
         add_disks(&mut board, config, disks)?;
         board.add_virtio(Box::new(Rng::new()))?;
     }
@@ -967,6 +970,9 @@ pub(crate) fn build(
             None => clipboard,
         };
         let screen_ctl = agent::Screen { viewer: viewer.clone(), ..agent::Screen::default() };
+        if let Some(p) = &provision {
+            crate::android::provisioner(config, p.clone());
+        }
         crate::android::clipboard_agent(config, clip, screen_ctl, NO_ANDROID_AGENT).unwrap_or_else(|| Agent::unavailable(NO_ANDROID_AGENT))
     } else {
         // Guest agent channel: /dev/virtio-ports/<agent_port> in the guest.
@@ -1160,7 +1166,7 @@ pub(crate) fn build(
                     let sound = config.sound_device() == Some(vroom_config::SoundDevice::Virtio);
                     (sound && config.audio.output, sound && config.audio.input)
                 });
-                bc = Some(crate::android::Bootconfig::new(p, audio)?);
+                bc = Some(crate::android::Bootconfig::new(p, audio, provision.clone())?);
                 cmdline = crate::android::cmdline_with_bootconfig(&cmdline);
             }
             BootImage::Kernel {

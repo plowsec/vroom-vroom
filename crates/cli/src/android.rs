@@ -253,13 +253,11 @@ fn run_ca(c: CaCmd) -> Result<(), String> {
         CaCmd::Install { vm, cert } => {
             let b = std::fs::read(&cert).map_err(|e| format!("{}: {e}", cert.display()))?;
             let cert = android::cert::Cert::parse(&b)?;
-            let (name, addr) = resolve(&vm)?;
-            let mut d = adb::rooted(addr, Limits::default()).map_err(|e| format!("{name}: {e}"))?;
+            let mut d = connect(&vm)?;
             let r = ca::install(&mut d, &cert)?;
             println!("{}: {} ({})", r.file, cert.subject_text, if r.added { "added" } else { "there already" });
             println!("in the store now: init, zygotes and {} running app namespaces", r.namespaces);
-            let changed = boot_key(&vm, true)?;
-            println!("after reboots too ({}bootconfig: {})", if changed { "set in the VM's " } else { "the VM's " }, ca::BOOT_KEY);
+            println!("{}", at_boot_note(r.at_boot));
             Ok(())
         }
         CaCmd::List(vm) => {
@@ -271,38 +269,22 @@ fn run_ca(c: CaCmd) -> Result<(), String> {
             Ok(())
         }
         CaCmd::Remove { vm, name } => {
-            let (vm_name, addr) = resolve(&vm)?;
-            let mut d = adb::rooted(addr, Limits::default()).map_err(|e| format!("{vm_name}: {e}"))?;
+            let mut d = connect(&vm)?;
             for f in ca::remove(&mut d, &name)? {
                 println!("removed {f}");
-            }
-            if ca::list(&mut d)?.is_empty() && boot_key(&vm, false)? {
-                println!("the VM's bootconfig: {} dropped", ca::BOOT_KEY);
             }
             Ok(())
         }
     }
 }
 
-/// Set or drop the CA store's bootconfig key in the VM's bootconfig
-/// file; whether it changed.
-fn boot_key(vm: &Vm, on: bool) -> Result<bool, String> {
-    let config = crate::guest::find(&vm.vm);
-    let cfg = crate::load(&config)?;
-    let vroom_config::Boot::Kernel { bootconfig: Some(p), .. } = &cfg.boot else {
-        return Err(format!("{}: no [boot] bootconfig file: can't keep the CAs across reboots", cfg.name));
-    };
-    let old = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let new = ca::boot_key(&old, on);
-    if new == old {
-        return Ok(false);
+/// Whether CAs come back after a reboot.
+pub(crate) fn at_boot_note(at_boot: bool) -> &'static str {
+    if at_boot {
+        "after reboots too (vroom's init script runs)"
+    } else {
+        "after reboots from the next boot on (the VMM sets the bootconfig key for vroom's init script)"
     }
-    bootconfig::render(&bootconfig::parse(&new)?)?;
-    // Beside it, then renamed: never a half-written bootconfig.
-    let tmp = p.with_extension("vroom-new");
-    std::fs::write(&tmp, &new).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, p).map_err(|e| format!("{}: {e}", p.display()))?;
-    Ok(true)
 }
 
 fn run_clip(c: ClipCmd) -> Result<(), String> {

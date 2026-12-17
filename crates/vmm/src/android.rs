@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use vroom_virtio::devices::console::{LogFile, PortSpec, Sink, LOG_CAP};
 
@@ -72,9 +73,11 @@ pub fn log_dir(state_dir: &Path) -> PathBuf {
 
 /// The console device's ports, the log files opened (before the sandbox;
 /// they are in the state dir, which it lets the VMM write anyway).
-pub fn hvc_ports(state_dir: &Path) -> Result<Vec<PortSpec>> {
+/// `watch`: hvc0 (the kernel log, init's words) also goes through it.
+pub fn hvc_ports(state_dir: &Path, watch: Option<Arc<Provision>>) -> Result<Vec<PortSpec>> {
     let dir = log_dir(state_dir);
     crate::state::hostile::ensure_dir(&dir, 0o700).map_err(|e| Error::Setup(format!("{}: {e}", dir.display())))?;
+    let mut watch = watch;
     HVC.iter()
         .enumerate()
         .map(|(i, (_, role))| {
@@ -92,12 +95,224 @@ pub fn hvc_ports(state_dir: &Path) -> Result<Vec<PortSpec>> {
                 HvcRole::Log(name) => {
                     let p = dir.join(name);
                     let f = open_log(&p).map_err(|e| Error::Setup(format!("{}: {e}", p.display())))?;
-                    Sink::File(LogFile::new(f, LOG_CAP).map_err(|e| Error::Setup(format!("{}: {e}", p.display())))?)
+                    match (i, watch.take()) {
+                        (0, Some(w)) => {
+                            let (host, dev) = UnixStream::pair().map_err(|e| Error::Setup(format!("hvc{i}: {e}")))?;
+                            let len = f.metadata().map_err(|e| Error::Setup(format!("{}: {e}", p.display())))?.len();
+                            let mut log = Watched { file: f, len, cap: LOG_CAP, tail: Vec::new() };
+                            std::thread::Builder::new()
+                                .name(format!("hvc{i}"))
+                                .spawn(move || log.serve(host, &w))
+                                .map_err(|e| Error::Setup(format!("hvc{i}: {e}")))?;
+                            Sink::Pipe(dev)
+                        }
+                        _ => Sink::File(LogFile::new(f, LOG_CAP).map_err(|e| Error::Setup(format!("{}: {e}", p.display())))?),
+                    }
                 }
             };
             Ok(PortSpec::console(sink))
         })
         .collect()
+}
+
+/// The kernel log port: appended to its file as `LogFile` does (emptied
+/// at the cap), and read for init's complaint that vroom's init script
+/// is missing.
+struct Watched {
+    file: File,
+    len: u64,
+    cap: u64,
+    /// The end of what came before: a line cut between two reads.
+    tail: Vec<u8>,
+}
+
+impl Watched {
+    fn append(&mut self, data: &[u8]) -> std::io::Result<()> {
+        let data = &data[..data.len().min(self.cap as usize / 2)];
+        if self.len + data.len() as u64 > self.cap {
+            self.file.set_len(0)?;
+            let note = format!("[vroom: log emptied at {} MiB]\n", self.cap >> 20);
+            self.file.write_all(note.as_bytes())?;
+            self.len = note.len() as u64;
+        }
+        self.file.write_all(data)?;
+        self.len += data.len() as u64;
+        Ok(())
+    }
+
+    /// Whether `data` (with what came before) has `needle`.
+    fn saw(&mut self, data: &[u8], needle: &[u8]) -> bool {
+        self.tail.extend_from_slice(data);
+        let hit = self.tail.windows(needle.len()).any(|w| w == needle);
+        let keep = needle.len().saturating_sub(1);
+        if self.tail.len() > keep {
+            self.tail.drain(..self.tail.len() - keep);
+        }
+        hit
+    }
+
+    fn serve(&mut self, mut s: UnixStream, p: &Provision) {
+        let needle = vroom_tools::android::provision::init_rc_missing_line();
+        let mut b = [0u8; 16 << 10];
+        loop {
+            match s.read(&mut b) {
+                Ok(0) => return,
+                Ok(n) => {
+                    if let Err(e) = self.append(&b[..n]) {
+                        log::warn!("android: kernel log: {e}");
+                    }
+                    if self.saw(&b[..n], needle.as_bytes()) {
+                        p.init_rc_missing();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// vroom's files on the device (vroom_tools::android::provision) and
+/// whether the bootconfig names its init script. Set once the VMM put
+/// the files there (kept in `<state>/android/provisioned` for the next
+/// start); cleared, and the VM reset, when init says the script is
+/// missing (`/metadata` wiped): else init would have no actions at all
+/// and the VM would never boot.
+pub(crate) struct Provision {
+    on: std::sync::atomic::AtomicBool,
+    marker: PathBuf,
+    reset: std::sync::Mutex<Option<std::sync::mpsc::Sender<crate::vcpu::VmEvent>>>,
+}
+
+impl Provision {
+    pub fn new(state_dir: &Path, events: std::sync::mpsc::Sender<crate::vcpu::VmEvent>) -> Arc<Provision> {
+        let marker = log_dir(state_dir).join("provisioned");
+        let on = crate::state::hostile::plain_file(&marker);
+        Arc::new(Provision { on: on.into(), marker, reset: std::sync::Mutex::new(Some(events)) })
+    }
+
+    pub fn on(&self) -> bool {
+        self.on.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The files are on the device: name the script from the next boot.
+    fn installed(&self) {
+        if !self.on.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let v = format!("{}\n", vroom_tools::android::provision::VERSION);
+            if let Err(e) = crate::state::hostile::write_atomic(&self.marker, v.as_bytes(), 0o600) {
+                log::warn!("android: {}: {e}", self.marker.display());
+            }
+        }
+    }
+
+    /// A bootconfig file that had the key (`vroom android ca` wrote it
+    /// before the VMM took it over): the files were there.
+    fn file_had_key(&self) {
+        self.on.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// init can't read the script: boot again without it.
+    fn init_rc_missing(&self) {
+        if !self.on.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let _ = std::fs::remove_file(&self.marker);
+        log::warn!(
+            "android: init can't read {} (/metadata wiped?): rebooting without it; vroom puts it back once Android is up",
+            vroom_tools::android::provision::INIT_RC
+        );
+        if let Some(tx) = self.reset.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = tx.send(crate::vcpu::VmEvent::Reset);
+        }
+    }
+}
+
+/// Keep vroom's files on the device: once per guest boot, after
+/// `sys.boot_completed`, over the VM's adb forward (the sandbox allows
+/// that port). Quiet unless something changes.
+pub(crate) fn provisioner(config: &vroom_config::VmConfig, p: Arc<Provision>) {
+    let addr = match vroom_tools::android::adb::target::adb_addr(config) {
+        Ok(a) => a,
+        Err(e) => {
+            log::info!("android: no provisioning (camera fix, CA hook): {e}");
+            return;
+        }
+    };
+    let camera = config.virtual_camera.is_some();
+    let r = std::thread::Builder::new().name("android-provision".into()).spawn(move || provision_loop(addr, &p, camera));
+    if let Err(e) = r {
+        log::warn!("android: no provisioning: {e}");
+    }
+}
+
+fn provision_loop(addr: std::net::SocketAddr, p: &Provision, camera: bool) {
+    use std::time::{Duration, Instant};
+    use vroom_tools::android::{adb, provision};
+    let limits = adb::Limits { connect: Duration::from_secs(5), idle: Duration::from_secs(30), buffer: 1 << 20 };
+    let mut done = String::new();
+    let mut said = String::new();
+    let mut say = |s: String, warn: bool| {
+        if s != said {
+            if warn {
+                log::warn!("android: {s}");
+            } else {
+                log::info!("android: {s}");
+            }
+            said = s;
+        }
+    };
+    loop {
+        let mut d = match adb::wait_booted(addr, limits, Duration::from_secs(30)) {
+            Ok(d) => d,
+            Err(_) => {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        };
+        let boot = d.shell("cat /proc/sys/kernel/random/boot_id", limits.idle, 256).map(|o| o.stdout_text()).unwrap_or_default();
+        if boot.is_empty() {
+            std::thread::sleep(Duration::from_secs(5));
+            continue;
+        }
+        if boot != done {
+            match provision::apply(&mut d, camera) {
+                Ok(r) => {
+                    p.installed();
+                    done = boot.clone();
+                    let mut s = format!("vroom's files (v{}) on the device", provision::VERSION);
+                    if r.changed > 0 {
+                        s += &format!(", {} written", r.changed);
+                    }
+                    s += if r.active { "; its init script runs" } else { "; its init script runs from the next boot" };
+                    if r.camera_now {
+                        s += "; camera HAL restarted now";
+                    }
+                    say(s, false);
+                }
+                Err(adb::Error::Failed(e)) if e.contains("debuggable") => {
+                    say(format!("no provisioning (camera fix, CA hook): {e}"), true);
+                    return;
+                }
+                Err(e) => {
+                    say(format!("provisioning failed ({e}); trying again"), true);
+                    std::thread::sleep(Duration::from_secs(10));
+                    continue;
+                }
+            }
+        }
+        // Wait on one shell stream until it ends: a guest reboot, adbd
+        // restarting (`adb root`), suspend/restore cutting the forward.
+        let Ok(mut s) = d.open("shell:while sleep 10; do echo; done") else {
+            std::thread::sleep(Duration::from_secs(5));
+            continue;
+        };
+        loop {
+            match s.read_until(Instant::now() + Duration::from_secs(30)) {
+                Ok(adb::Got::Data(_)) => {}
+                _ => break,
+            }
+        }
+    }
 }
 
 /// Which Cuttlefish host service an [`HvcRole::Answer`] port stands in for.
@@ -260,13 +475,21 @@ pub(crate) struct Bootconfig {
     path: PathBuf,
     /// `[audio]` output, input; Some for Android guests.
     audio: Option<(bool, bool)>,
+    /// Android: whether to name vroom's init script. The file's own
+    /// `androidboot.init_rc` lines are dropped (the VMM decides).
+    provision: Option<Arc<Provision>>,
     /// What was read last: used if the file can't be read at a reboot.
     last: std::sync::Mutex<Vec<u8>>,
 }
 
 impl Bootconfig {
-    pub fn new(path: &Path, audio: Option<(bool, bool)>) -> Result<Bootconfig> {
-        let b = Bootconfig { path: path.to_path_buf(), audio, last: std::sync::Mutex::new(Vec::new()) };
+    pub fn new(path: &Path, audio: Option<(bool, bool)>, provision: Option<Arc<Provision>>) -> Result<Bootconfig> {
+        let b = Bootconfig { path: path.to_path_buf(), audio, provision, last: std::sync::Mutex::new(Vec::new()) };
+        if let Some(p) = &b.provision {
+            if std::fs::read(path).is_ok_and(|t| vroom_tools::android::provision::has_boot_key(&t)) {
+                p.file_had_key();
+            }
+        }
         let text = b.read()?;
         vroom_arch::bootconfig::append(&mut Vec::new(), &text).map_err(|e| Error::Setup(format!("{}: {e}", path.display())))?;
         *b.last.lock().unwrap_or_else(|e| e.into_inner()) = text;
@@ -280,6 +503,16 @@ impl Bootconfig {
         (&mut f).take(BOOTCONFIG_MAX + 1).read_to_end(&mut text).map_err(|e| Error::Setup(format!("bootconfig {}: {e}", p.display())))?;
         if text.len() as u64 > BOOTCONFIG_MAX {
             return Err(Error::Setup(format!("bootconfig {} too large", p.display())));
+        }
+        if let Some(p) = &self.provision {
+            use vroom_tools::android::provision::{strip_boot_key, BOOT_KEY, INIT_RC};
+            text = strip_boot_key(&text);
+            if p.on() {
+                if !text.is_empty() && !text.ends_with(b"\n") {
+                    text.push(b'\n');
+                }
+                text.extend_from_slice(format!("{BOOT_KEY} = {INIT_RC}\n").as_bytes());
+            }
         }
         if let Some((o, i)) = self.audio {
             audio_overrides(&mut text, o, i);
@@ -330,7 +563,8 @@ pub(crate) fn clipboard_agent(config: &vroom_config::VmConfig, clip: Option<Box<
     let dex = match vroom_tools::android::clip::helper_dex() {
         Ok(d) => d,
         Err(e) => {
-            log::warn!("android: no clipboard: {e}");
+            // One line, said once per start: what is missing, what stops working.
+            log::warn!("android: {e}: no clipboard sync (the rest works)");
             return None;
         }
     };
@@ -476,7 +710,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("bootconfig");
         std::fs::write(&p, "androidboot.a = 1\n").unwrap();
-        let b = Bootconfig::new(&p, Some((true, false))).unwrap();
+        let b = Bootconfig::new(&p, Some((true, false)), None).unwrap();
         let has = |v: &[u8], s: &str| v.windows(s.len()).any(|w| w == s.as_bytes());
         let one = b.append_to(b"INITRD").unwrap();
         assert!(one.starts_with(b"INITRD") && has(&one, "androidboot.a = 1") && has(&one, "ignore_output := false"));
@@ -486,7 +720,41 @@ mod tests {
         assert!(has(&b.append_to(b"INITRD").unwrap(), "init_rc"), "gone: the last one read");
         std::fs::write(&p, vec![b'x'; BOOTCONFIG_MAX as usize + 1]).unwrap();
         assert!(has(&b.append_to(b"INITRD").unwrap(), "init_rc"), "too big: the last one read");
-        assert!(Bootconfig::new(&p, None).is_err());
+        assert!(Bootconfig::new(&p, None, None).is_err());
+    }
+
+    #[test]
+    fn the_init_script_key_is_the_vmms() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("android")).unwrap();
+        let p = t.path().join("bootconfig");
+        // A key `vroom android ca` wrote before: taken as "the files are there".
+        std::fs::write(&p, "androidboot.a = 1\nandroidboot.init_rc = /metadata/vroom/init.rc\n").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let prov = Provision::new(t.path(), tx);
+        assert!(!prov.on());
+        let b = Bootconfig::new(&p, Some((false, false)), Some(prov.clone())).unwrap();
+        assert!(prov.on());
+        let count = |v: &[u8]| String::from_utf8_lossy(v).matches("androidboot.init_rc").count();
+        assert_eq!(count(&b.append_to(b"I").unwrap()), 1);
+        // init says the script is missing: no key, one reset, once.
+        let mut w = Watched { file: tempfile::tempfile().unwrap(), len: 0, cap: 1 << 20, tail: Vec::new() };
+        let needle = vroom_tools::android::provision::init_rc_missing_line();
+        let line = format!("[    0.26][    T1] {needle}: open() failed\n");
+        let (a, z) = line.as_bytes().split_at(40);
+        assert!(!w.saw(a, needle.as_bytes()));
+        assert!(w.saw(z, needle.as_bytes()), "found across two reads");
+        assert!(!w.saw(b"init: Parsing file /system/etc/init\n", needle.as_bytes()));
+        prov.init_rc_missing();
+        prov.init_rc_missing();
+        assert!(matches!(rx.try_recv(), Ok(crate::vcpu::VmEvent::Reset)));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(count(&b.append_to(b"I").unwrap()), 0);
+        // Installed again: back, and kept for the next start.
+        prov.installed();
+        assert_eq!(count(&b.append_to(b"I").unwrap()), 1);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        assert!(Provision::new(t.path(), tx).on());
     }
 
     #[test]
@@ -554,7 +822,7 @@ mod tests {
     #[test]
     fn the_thread_answers_over_the_port() {
         let t = tempfile::tempdir().unwrap();
-        let mut ports = hvc_ports(t.path()).unwrap();
+        let mut ports = hvc_ports(t.path(), None).unwrap();
         let Sink::Pipe(mut s) = std::mem::replace(&mut ports[18].sink, Sink::Null) else { panic!("hvc18 not a pipe") };
         s.write_all(&msg(0, b"list-sensors")).unwrap();
         let mut b = [0u8; 10];
@@ -565,7 +833,7 @@ mod tests {
     #[test]
     fn ports_and_their_files() {
         let t = tempfile::tempdir().unwrap();
-        let ports = hvc_ports(t.path()).unwrap();
+        let ports = hvc_ports(t.path(), None).unwrap();
         assert_eq!(ports.len(), 32);
         assert!(ports.iter().all(|p| p.console && p.name.is_none()));
         assert!(matches!(ports[0].sink, Sink::File(_)) && matches!(ports[2].sink, Sink::File(_)));
@@ -575,7 +843,7 @@ mod tests {
         }
         // Again (a restart): the files are kept, appended to.
         std::fs::write(t.path().join("android/kernel.log"), b"before\n").unwrap();
-        hvc_ports(t.path()).unwrap();
+        hvc_ports(t.path(), None).unwrap();
         assert_eq!(std::fs::read(t.path().join("android/kernel.log")).unwrap(), b"before\n");
     }
 
@@ -587,15 +855,15 @@ mod tests {
         let dir = t.path().join("android");
         std::fs::create_dir(&dir).unwrap();
         std::os::unix::fs::symlink(&victim, dir.join("kernel.log")).unwrap();
-        assert!(hvc_ports(t.path()).is_err());
+        assert!(hvc_ports(t.path(), None).is_err());
         std::fs::remove_file(dir.join("kernel.log")).unwrap();
         std::fs::hard_link(&victim, dir.join("kernel.log")).unwrap();
-        assert!(hvc_ports(t.path()).is_err());
+        assert!(hvc_ports(t.path(), None).is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
         // The dir itself a link elsewhere: refused too.
         let t2 = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(t.path(), t2.path().join("android")).unwrap();
-        assert!(hvc_ports(t2.path()).is_err());
+        assert!(hvc_ports(t2.path(), None).is_err());
     }
 
     #[test]

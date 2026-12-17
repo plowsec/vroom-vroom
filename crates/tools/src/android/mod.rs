@@ -20,6 +20,7 @@ pub mod fetch;
 pub mod gpt;
 pub mod kernel;
 pub mod lz4;
+pub mod provision;
 pub mod sparse;
 
 use std::path::{Path, PathBuf};

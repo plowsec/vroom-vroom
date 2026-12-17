@@ -33,7 +33,7 @@ pub fn helper_path() -> Option<PathBuf> {
 
 /// The helper's bytes, checked to be a dex.
 pub fn helper_dex() -> Result<Vec<u8>, String> {
-    let p = helper_path().ok_or("no Android helper (guest-tools/android/vroom-android.dex): build it with scripts/guest/android-helper/build.sh")?;
+    let p = helper_path().ok_or("no Android helper dex (guest-tools/android/vroom-android.dex, or VROOM_ANDROID_HELPER): build it with scripts/build-android-helper.sh (docs/ANDROID.md)")?;
     let len = std::fs::metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?.len();
     if len > DEX_MAX {
         return Err(format!("{}: too big for the helper", p.display()));
