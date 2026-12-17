@@ -231,10 +231,16 @@ pub struct Counts {
     pub dns_failures: u64,
 }
 
+/// Record changes, numbered across adapters (one `since` for all).
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_seq() -> u64 {
+    SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 struct Diag {
     ring: VecDeque<Record>,
     next_id: u64,
-    seq: u64,
     counts: Counts,
     names: HashMap<Ipv4Addr, String>,
     names_order: VecDeque<Ipv4Addr>,
@@ -289,7 +295,6 @@ impl Handle {
             diag: Mutex::new(Diag {
                 ring: VecDeque::new(),
                 next_id: 1,
-                seq: 0,
                 counts: Counts::default(),
                 names: HashMap::new(),
                 names_order: VecDeque::new(),
@@ -333,10 +338,9 @@ impl Handle {
         d.counts.proxied += 1;
         let id = d.next_id;
         d.next_id += 1;
-        d.seq += 1;
         let r = Record {
             id,
-            seq: d.seq,
+            seq: next_seq(),
             nic: self.0.nic,
             start_ms: unix_ms(),
             guest_port,
@@ -364,9 +368,8 @@ impl Handle {
         let mut d = self.diag();
         let Some(front) = d.ring.front().map(|r| r.id) else { return };
         let Some(i) = id.checked_sub(front).map(|i| i as usize) else { return };
-        d.seq += 1;
-        let seq = d.seq;
         let Some(r) = d.ring.get_mut(i) else { return };
+        let seq = next_seq();
         let before = r.outcome;
         f(r);
         r.seq = seq;
@@ -427,15 +430,17 @@ impl Handle {
         }
     }
 
-    /// Records changed after `since` (at most `max`), and the newest seq.
+    /// Records changed after `since` (at most `max`, the latest), and
+    /// the newest seq of all adapters.
     pub fn log(&self, since: u64, max: usize) -> (Vec<Record>, u64) {
         let d = self.diag();
+        let seq = SEQ.load(Ordering::Relaxed);
         let mut v: Vec<Record> = d.ring.iter().filter(|r| r.seq > since).cloned().collect();
         v.sort_by_key(|r| r.seq);
         if v.len() > max {
             v.drain(..v.len() - max);
         }
-        (v, d.seq)
+        (v, seq)
     }
 
     pub fn counts(&self) -> Counts {

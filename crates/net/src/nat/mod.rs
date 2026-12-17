@@ -70,7 +70,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Whether `dst` is one of this host's own addresses, asked now (they change while a VM runs).
 /// Connecting a UDP socket sends nothing; the kernel picks `dst` itself as source when it is local.
 /// No route: not ours. No bind (`connected_udp`): the sandbox refuses it (macOS) or kills us (Linux).
-fn host_owns(dst: Ipv4Addr) -> io::Result<bool> {
+pub fn host_owns(dst: Ipv4Addr) -> io::Result<bool> {
     match connected_udp(SocketAddr::V4(SocketAddrV4::new(dst, 9))) {
         Ok(s) => Ok(s.local_addr()?.ip() == std::net::IpAddr::V4(dst)),
         Err(e) if matches!(e.kind(), io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable) => Ok(false),

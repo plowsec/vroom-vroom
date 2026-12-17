@@ -7,9 +7,13 @@
 //! - `FilePut`, then its `size` bytes as they are (no frames) ->
 //!   `FileDone`.
 //! - `FileGet` -> `FileData`..., `FileDone`.
+//!
+//! Or one JSON line (first byte `{`): a `vroom_net::proxy::Request`
+//! (`vroom proxy`), answered with a `Reply` line. No agent needed.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use vroom_proto::{Decoder, ExecEnd, Message, FILE_CHUNK, MAGIC};
@@ -19,12 +23,16 @@ use crate::agent::{Agent, ExecReq};
 /// Where the `vroom` command finds the socket: this file in the state dir.
 pub const CONTROL_FILE: &str = "control";
 
-pub(crate) fn serve(l: UnixListener, agent: Agent) -> std::io::Result<()> {
+/// The network adapters, once the machine has them.
+pub(crate) type Nets = Arc<OnceLock<Arc<crate::net::NetPorts>>>;
+
+pub(crate) fn serve(l: UnixListener, agent: Agent, nets: Nets) -> std::io::Result<()> {
     std::thread::Builder::new().name("control".into()).spawn(move || {
         for s in l.incoming().flatten() {
             let agent = agent.clone();
+            let nets = nets.clone();
             let _ = std::thread::Builder::new().name("control-req".into()).spawn(move || {
-                if let Err(e) = one(s, &agent) {
+                if let Err(e) = first(s, &agent, &nets) {
                     log::info!("control: {e}");
                 }
             });
@@ -54,11 +62,41 @@ impl Write for Framed {
     }
 }
 
+/// A proxy request line or an agent frame, by its first byte.
+fn first(mut s: UnixStream, agent: &Agent, nets: &Nets) -> std::io::Result<()> {
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut b = [0u8; 1];
+    s.read_exact(&mut b)?;
+    if b[0] == b'{' {
+        return proxy(s, nets);
+    }
+    one(s, b[0], agent)
+}
+
+/// One proxy request line, one reply line.
+fn proxy(s: UnixStream, nets: &Nets) -> std::io::Result<()> {
+    use vroom_net::proxy::{Reply, Request, LINE_MAX};
+    let mut line = vec![b'{'];
+    std::io::BufReader::new(s.try_clone()?).take(LINE_MAX as u64).read_until(b'\n', &mut line)?;
+    let reply = match serde_json::from_slice::<Request>(&line) {
+        Err(e) => Reply::Error { why: format!("not a proxy request: {e}") },
+        Ok(req) => match nets.get() {
+            Some(n) => n.proxy(req),
+            None => Reply::Error { why: "the VM is still starting".into() },
+        },
+    };
+    let mut out = serde_json::to_vec(&reply).map_err(std::io::Error::other)?;
+    out.push(b'\n');
+    let mut s = s;
+    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    s.write_all(&out)
+}
+
 /// The first frame, read to its end and no further (what follows may be
-/// for someone else), as bytes and decoded.
-fn read_frame(s: &mut UnixStream) -> std::io::Result<(Vec<u8>, Message)> {
-    let mut f = vec![0u8; 8];
-    s.read_exact(&mut f)?;
+/// for someone else), as bytes and decoded. Its first byte is read.
+fn read_frame(s: &mut UnixStream, b0: u8) -> std::io::Result<(Vec<u8>, Message)> {
+    let mut f = vec![b0; 8];
+    s.read_exact(&mut f[1..])?;
     let len = u32::from_le_bytes([f[4], f[5], f[6], f[7]]) as usize;
     if f[..2] != MAGIC || len > 1 << 20 {
         return Err(std::io::Error::other("not a request"));
@@ -71,9 +109,9 @@ fn read_frame(s: &mut UnixStream) -> std::io::Result<(Vec<u8>, Message)> {
     Ok((f, m))
 }
 
-fn one(mut s: UnixStream, agent: &Agent) -> std::io::Result<()> {
+fn one(mut s: UnixStream, b0: u8, agent: &Agent) -> std::io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let (raw, m) = read_frame(&mut s)?;
+    let (raw, m) = read_frame(&mut s, b0)?;
     // Reject after the request header, before reading bodies or creating a
     // transfer pipe, socket clone, or forwarding thread. A disconnected
     // service still follows the existing agent path below.
@@ -154,15 +192,41 @@ mod tests {
         for (request, expected) in cases {
             let (mut client, server) = UnixStream::pair().unwrap();
             let agent = Agent::unavailable(why);
-            let worker = std::thread::spawn(move || one(server, &agent));
+            let worker = std::thread::spawn(move || first(server, &agent, &Nets::default()));
             client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
             client.write_all(&request.encode()).unwrap();
             // No body and no write shutdown: unavailable must not wait for EOF.
-            let (_, reply) = read_frame(&mut client).unwrap();
+            let mut b0 = [0u8; 1];
+            client.read_exact(&mut b0).unwrap();
+            let (_, reply) = read_frame(&mut client, b0[0]).unwrap();
             assert_eq!(reply, expected);
             // No transfer forwarder retains a clone of the request socket.
             assert_eq!(client.read(&mut [0]).unwrap(), 0);
             worker.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn proxy_lines_need_no_agent() {
+        let ask = |nets: &Nets, line: &[u8]| {
+            let (mut cli, vmm) = UnixStream::pair().unwrap();
+            let n = nets.clone();
+            let t = std::thread::spawn(move || first(vmm, &Agent::unavailable("no agent"), &n));
+            cli.write_all(line).unwrap();
+            let mut b = String::new();
+            std::io::BufReader::new(&mut cli).read_line(&mut b).unwrap();
+            t.join().unwrap().unwrap();
+            serde_json::from_str::<vroom_net::proxy::Reply>(&b).unwrap()
+        };
+        let none = Nets::default();
+        assert!(matches!(ask(&none, b"{\"op\":\"status\"}\n"), vroom_net::proxy::Reply::Error { why } if why.contains("starting")));
+        let nets: Nets = Default::default();
+        let _ = nets.set(crate::net::NetPorts::new(Vec::new(), None, Default::default(), Default::default(), false, false));
+        assert!(matches!(ask(&nets, b"{\"op\":\"status\"}\n"), vroom_net::proxy::Reply::Status(s) if s.adapters.is_empty()));
+        assert!(matches!(ask(&nets, b"{\"op\":\"nope\"}\n"), vroom_net::proxy::Reply::Error { .. }));
+        match ask(&nets, b"{\"op\":\"set\",\"url\":\"http://127.0.0.1:8080\"}\n") {
+            vroom_net::proxy::Reply::Error { why } => assert!(why.contains("no connections out"), "{why}"),
+            r => panic!("{r:?}"),
         }
     }
 
@@ -203,7 +267,7 @@ mod tests {
         let talk = |ms: &[Message], raw: &[u8]| {
             let (mut cli, vmm) = UnixStream::pair().unwrap();
             let a = agent.clone();
-            let t = std::thread::spawn(move || one(vmm, &a));
+            let t = std::thread::spawn(move || first(vmm, &a, &Nets::default()));
             for m in ms {
                 cli.write_all(&m.encode()).unwrap();
             }

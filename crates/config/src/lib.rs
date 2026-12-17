@@ -1094,6 +1094,14 @@ impl Net {
         }
     }
 
+    /// The proxy's port when one is set, on or off: the VMM's sandbox lets
+    /// it reach that port on host loopback (a proxy there, or on one of
+    /// the host's own addresses, is reachable then).
+    pub fn proxy_port(&self) -> Option<u16> {
+        let p = self.proxy.as_ref().filter(|_| self.mode == NetKind::Nat)?;
+        proxy_addr(&p.url).ok().map(|(_, port)| port)
+    }
+
     /// `mirror` as network and prefix length.
     pub fn mirror_net(&self) -> Result<Option<(std::net::Ipv4Addr, u8)>> {
         let Some(m) = &self.mirror else { return Ok(None) };

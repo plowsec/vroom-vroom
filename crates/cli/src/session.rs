@@ -86,6 +86,8 @@ fn lock_down(cfg: &VmConfig, later_shares: &[vroom_config::Share], state_dir: &P
             p.network_outbound = true;
             p.loopback |= n.allow_host_loopback;
             p.loopback_ports.extend(&n.host_ports);
+            // The proxy (NAT intercepting proxy): the VMM connects there.
+            p.loopback_ports.extend(n.proxy_port());
             p.loopback_dns |= vroom_net::nat::host_dns().is_some_and(|a| a.ip().is_loopback());
             p.listen_ports.extend(n.port_forwards.iter().map(|f| f.host_port));
         }
