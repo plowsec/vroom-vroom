@@ -151,18 +151,21 @@ mac = true        # `mac` source allowed; never on unless picked
 | kept | `<state>/camera/source` + `picture.png`: survives VMM restart, suspend/resume, reboot |
 | `mac` | the Mac camera helper, same gates as `camera = true`: VM window open, macOS permission. Headless: placeholder says "Open the VM's window". `VROOM_CAMERA_TEST=1`: color bars, no camera, no window needed |
 | sizes | 1920x1080, 1280x720, 640x480; NV12; 30/15/5 fps. The HAL caps 1080p at 5 fps, 720p at 7.5 (its webcam defaults) |
-| reported | `LENS_FACING` back, orientation 0, FULL level, no autofocus (AF modes OFF/AUTO accepted, no-op), "flash" listed but does nothing |
+| reported | `LENS_FACING` back, FULL level, no autofocus (AF modes OFF/AUTO accepted, no-op), "flash" listed but does nothing |
+| orientation | 90 (back) / 270 (front), as on phones: frames are the picture turned a quarter, apps turn it back, so previews are upright and not stretched. Set once vroom's files are on the device (bootconfig `androidboot.vroom.camera_orientation`, `camera.sh cfg` lays `external_camera_config.xml` over `/vendor/etc`); before that (first seconds of a new VM's first boot): 0, unturned |
 | guest | virtio-media device; Cuttlefish's V4L2 camera HAL (`com.google.emulated.camera.provider.hal.v4l2`, picked by bootconfig). No image change |
 
-Proof (build 17174557): Camera app preview shows the QR; its photo (1920x1080 JPEG) decodes with `zbarimg` to the exact payload; `image` while the app runs changes the preview; works after suspend/resume and reboot; SELinux enforcing.
+Proof (build 17174557, SELinux enforcing): Camera app preview square and upright; its photo decodes with `zbarimg`; Binary Eye 1.77.0 (F-Droid) decodes a 200 px QR (17 bytes) and a dense one (300 bytes) from the live preview in < 10 s; 5 cold boots, 3 HAL kills, reboot, power off/on, suspend/resume, snapshot/restore.
 
 ### The HAL's boot race (vroom handles it)
 
 The V4L2 HAL hangs for good if it finds its camera after cameraserver connected to it: it calls cameraserver back under its own lock, cameraserver calls in again. At boot the race is often lost (2 of 4 boots): `dumpsys media.camera` hangs, apps wait forever. Killing cameraserver alone doesn't free a hung HAL.
 
-A hung camera also holds the boot up: system_server's BiometricService asks cameraserver and waits until its watchdog kills system_server (~3 min, then a second try boots).
+A hung camera also holds the boot up: system_server's BiometricService asks cameraserver and waits until its watchdog kills system_server (~3.5 min, then a second try boots).
 
-vroom's init script ([below](#vroms-files-on-the-device)) runs `/metadata/vroom/camera.sh` whenever the HAL starts (boot, crash; not waiting for the boot to end): stop cameraserver, restart the HAL, start cameraserver 2 s later. On the first boot of a new VM (the script isn't read yet) the VMM runs it over adb as soon as the HAL and cameraserver run. No remount, verity on.
+vroom's init script ([below](#vroms-files-on-the-device)) runs `/metadata/vroom/camera.sh` whenever the HAL starts (boot, crash; not waiting for the boot to end): stop cameraserver, restart the HAL, start cameraserver 2 s later. No remount, verity on.
+
+A new VM's first boot has no init script yet: ~1 in 3 first boots stall ~3.5 min (watchdog, then boots by itself; the VMM then fixes the camera and writes the files). adb can't help earlier: adbd's TCP port waits for system_server. The console shell (`androidboot.console`) can't either: SELinux gives the `console` service `/dev/null` for an hvc port. Every later boot: no stall (measured: 15 cold boots, 0 stalls).
 
 Healed, not avoided: the module (`virtio-media.ko`, `dlkm_loader`) is loaded ~0.8 s before the HAL starts and `/dev/video1` is there, so device order or a wait on the node changes nothing; the HAL finds the camera late by itself. Holding cameraserver back until then would mean overriding its stock service definition (not tried).
 
@@ -174,7 +177,6 @@ Healed, not avoided: the module (`virtio-media.ko`, `dlkm_loader`) is loaded ~0.
 
 Limits:
 
-- Camera app (AOSP Camera2) preview is stretched: sensor orientation 0 on a portrait screen. Photos and the frames scanners read are right (16:9, square QR).
 - One camera; back or front, not both.
 - Apps that refuse non-certified devices (Play Integrity) or check for a real camera model may still refuse.
 - No torch, no autofocus, fixed exposure.
@@ -185,15 +187,18 @@ The VMM keeps a few files in `/metadata/vroom` over its own adb connection, once
 
 | File | What |
 |---|---|
-| `init.rc` | the stock init scripts (imports), then vroom's fragments: `ca` (`on zygote-start`: `ca.sh`), `camera` (HAL started: `camera.sh`) |
+| `init.rc` | the stock init scripts (imports), then vroom's fragments: `ca` (`on zygote-start`: `ca.sh`), `camera` (`on post-fs-data`: `camera.sh cfg`; HAL started: `camera.sh`) |
 | `ca.sh`, `cacerts/` | the CA overlay ([CA certificates](#ca-certificates-system-store)) |
-| `camera.sh` | [the HAL's boot race](#the-hals-boot-race-vroom-handles-it) |
-| `version` | `3` |
+| `camera.sh` | [the HAL's boot race](#the-hals-boot-race-vroom-handles-it); `cfg`: the sensor orientation |
+| `vendor-etc/` | `external_camera_config.xml` (orientation), laid over `/vendor/etc` (read-only overlayfs, init's namespace) |
+| `no-ct/` | empty dir laid over the CT log list while vroom has CAs ([CA certificates](#ca-certificates-system-store)) |
+| `version` | `4` |
 
 | | |
 |---|---|
 | bootconfig | the VMM adds `androidboot.init_rc = /metadata/vroom/init.rc` at each (re)boot once the files are there (`<state>/android/provisioned`); the VM file's own `androidboot.init_rc` lines are dropped |
-| first boot | files written, camera fixed live; `init.rc` is read from the next boot on |
+| first boot | files written, camera fixed and turned live; `init.rc` is read from the next boot on |
+| older files | rewritten at the next boot; the camera's config mounted and the HAL restarted live |
 | `/metadata` wiped (or `init.rc` gone) | init logs `Unable to read config file '/metadata/vroom/init.rc'` (hvc0): the VMM drops the key, resets the VM (one extra boot), writes the files again |
 | log | `vroom run`: warnings only (`RUST_LOG=info` for each step) |
 
@@ -326,12 +331,20 @@ vroom android ca remove VM HASH.0|all
 
 Trusted like a stock CA by every app (Java/Conscrypt, OkHttp, WebView), running ones included. SELinux stays enforcing, verity stays on, stock CAs stay. Shown in Settings → Security → Trusted credentials → System.
 
+Certificate Transparency (Android 16+): a proxy's certificates have no SCTs.
+
+| Client | Wants CT for | vroom |
+|---|---|---|
+| Conscrypt (apps targeting new SDKs, system services: `NOT_ENOUGH_SCTS`) | CAs in its store | hides the CT log list (`/data/misc/keychain/ct`) with an empty dir while vroom has CAs: no log list, no CT check |
+| Chromium (WebView, browsers) | "known roots": CAs in `/system/etc/security/cacerts` | adds to Conscrypt's dir only, `/system/etc/security/cacerts` stays stock |
+
 How:
 
 | Piece | Where |
 |---|---|
 | certs | `/metadata/vroom/cacerts/HASH.0` (PEM), labelled `system_security_cacerts_file` |
-| overlay | read-only overlayfs `lowerdir=/metadata/vroom/cacerts:STORE` on `/apex/com.android.conscrypt/cacerts` and `/system/etc/security/cacerts` |
+| overlay | read-only overlayfs `lowerdir=/metadata/vroom/cacerts:STORE` on `/apex/com.android.conscrypt/cacerts` (Android 14+ reads only that) |
+| CT | bind mount of `/metadata/vroom/no-ct` (empty, root 0555) on `/data/misc/keychain/ct`, same namespaces; the stock list is back once no vroom CA is left |
 | running apps | `ca.sh all` mounts it in every mount namespace (`nsenter`): init, zygotes, each app |
 | reboot | vroom's `init.rc` ([files on the device](#vroms-files-on-the-device)): `on zygote-start`, runs `ca.sh` as `u:r:su:s0` (init itself may not mount there) |
 | root | `su 0` from adb's shell: adbd isn't restarted |
@@ -342,7 +355,7 @@ Limits:
 - userdebug only (`ro.debuggable=1`, `su`). Up to 64 certs.
 - Installed on a VM's first boot: in every app now; after reboots from the next boot on (`init.rc` isn't read yet).
 - Wiping `/metadata`: the CAs go with it; the VMM recovers the boot ([above](#vroms-files-on-the-device)).
-- WebView/Chrome treat system CAs as public roots: a cert for an IP or an internal name (`.local`, private IPs) fails with `net_error -210` (`ERR_CERT_NON_UNIQUE_NAME`), not `-202`. Use a public-looking DNS name. Java/Conscrypt clients don't care.
+- Certificate pinning isn't touched: F-Droid pins `f-droid.org` (`cert_rejected`), its mirrors go through.
 - An app that already validated a host may reuse its session: restart it to see a change.
 
 ## Clipboard
@@ -380,6 +393,7 @@ Limits:
 - Text only. No helper, no adb forward or both directions off: no clipboard (logged once).
 - Android shows "Shell pasted from your clipboard" when an app reads text that came from the Mac.
 - An emptied Android clipboard doesn't empty the Mac's.
+- `vroom android clip set` doesn't reach the Mac (Android doesn't tell the shell-uid listener about a shell-uid change); copies in apps do.
 - Needs adbd up (any boot after `sys.boot_completed`); a locked screen doesn't matter.
 
 ## Pentest: one command
@@ -432,7 +446,9 @@ Pentest limits:
 | Play Integrity | fails (device and strong verdicts): apps that require it refuse. KeyMint is software (no hardware attestation) |
 | telephony | no SIM, no SMS, no calls (no modem simulator): SMS OTP flows need another phone |
 | 32-bit apps | don't install: arm64-only image |
-| camera | 5 fps at 1080p, 7.5 at 720p (the HAL's caps); preview stretched in the Camera app; no autofocus/torch |
+| camera | 5 fps at 1080p, 7.5 at 720p (the HAL's caps; QR scanners still decode in seconds); no autofocus/torch |
+| first boot | ~1 in 3 new VMs' first boot stalls ~3.5 min (camera HAL race; recovers by itself) |
+| CT | system-store CAs need CT on Android 16+: vroom turns the CT log list off while it has CAs ([CA certificates](#ca-certificates-system-store)) |
 | clipboard | Android shows "Shell pasted from your clipboard" when an app reads Mac text |
 | TLS 1.3 | `cert_rejected` for TLS 1.3 is inferred (the alert is encrypted): the client closed right after the proxy's certificate |
 | proxies | tested with mitmproxy 8.1.1 only; Burp untested (same CONNECT and `http://burp/cert` paths) |
