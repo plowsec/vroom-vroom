@@ -103,6 +103,8 @@ pub fn usb_label_ok(s: &str) -> bool {
 pub const NET_PORTS_MAX: usize = 8;
 /// Most port forwards one adapter lists.
 pub const FORWARDS_MAX: usize = 64;
+/// Most bytes of a `Proxy` message's JSON.
+pub const PROXY_JSON_MAX: usize = 1 << 20;
 
 /// What a network adapter is plugged into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,6 +294,9 @@ pub enum ToViewer {
     /// generation `gen` (the app got the surfaces from the VMM as mach
     /// ports); the rect changed. Only after `ToVmm::Surfaces(true)`.
     Surface { gen: u32, slot: u32, x: u32, y: u32, w: u32, h: u32 },
+    /// The intercepting proxy: a `vroom_net::proxy::Reply` as JSON, the
+    /// answer to `ToVmm::Proxy`, and a `Status` after any change.
+    Proxy(String),
 }
 
 /// What the guest's pointer looks like.
@@ -408,6 +413,9 @@ pub enum ToVmm {
     /// viewer writes them into, as guest agent frames (`UpdateBegin`,
     /// then `UpdateData`), which the VMM checks and passes on.
     AgentUpdate,
+    /// The intercepting proxy (NAT adapters): a `vroom_net::proxy::Request`
+    /// as JSON (set, off, status, log). Answered with `ToViewer::Proxy`.
+    Proxy(String),
     /// macOS: the viewer shows the first monitor's GL frames from the
     /// IOSurfaces the VMM passes it (it started the VMM, with a mach port
     /// for them): send `ToViewer::Surface` instead of pixels. False: back
@@ -534,6 +542,7 @@ impl ToViewer {
             ToViewer::HeadMode { head, width, height } => frame(16, &u32s(&[*head, *width, *height])),
             ToViewer::HeadDamage { head, x, y, w, h } => frame(17, &u32s(&[*head, *x, *y, *w, *h])),
             ToViewer::Surface { gen, slot, x, y, w, h } => frame(110, &u32s(&[*gen, *slot, *x, *y, *w, *h])),
+            ToViewer::Proxy(j) => frame(150, j.as_bytes()),
             ToViewer::Net { nat_ok, hotplug, ports } => {
                 let mut p = vec![*nat_ok as u8 | (*hotplug as u8) << 1, ports.len() as u8];
                 for n in ports {
@@ -549,6 +558,7 @@ impl ToViewer {
 
     fn decode(ty: u8, p: &[u8]) -> Result<Self> {
         Ok(match ty {
+            150 if p.len() <= PROXY_JSON_MAX => ToViewer::Proxy(text(p)?),
             16 if p.len() == 12 => ToViewer::HeadMode { head: head(get_u32(p, 0)?)?, width: get_u32(p, 1)?, height: get_u32(p, 2)? },
             17 if p.len() == 20 => {
                 ToViewer::HeadDamage { head: head(get_u32(p, 0)?)?, x: get_u32(p, 1)?, y: get_u32(p, 2)?, w: get_u32(p, 3)?, h: get_u32(p, 4)? }
@@ -731,6 +741,7 @@ impl ToVmm {
                 frame(95, &p)
             }
             ToVmm::NetRemove { nic } => frame(96, &[*nic]),
+            ToVmm::Proxy(j) => frame(150, j.as_bytes()),
         }
     }
 
@@ -868,6 +879,7 @@ impl ToVmm {
                 ToVmm::NetAdd { live, mac, port_mac }
             }
             96 if p.len() == 1 && (p[0] as usize) < NET_PORTS_MAX => ToVmm::NetRemove { nic: p[0] },
+            150 if p.len() <= PROXY_JSON_MAX => ToVmm::Proxy(text(p)?),
             41 if p.len() >= 7 && (p[0] as usize) < NET_PORTS_MAX => {
                 let mut port_mac = [0u8; 6];
                 port_mac.copy_from_slice(&p[1..7]);
@@ -1128,6 +1140,16 @@ mod tests {
         let s = ToViewer::Surface { gen: 3, slot: 2, x: 0, y: 10, w: 640, h: 20 };
         d.push(&s.encode());
         assert_eq!(d.next_to_viewer().unwrap(), Some(s));
+        let m = ToVmm::Proxy(r#"{"op":"status"}"#.into());
+        d.push(&m.encode());
+        assert_eq!(d.next_to_vmm().unwrap(), Some(m));
+        let p = ToViewer::Proxy(r#"{"reply":"error","why":"x"}"#.into());
+        d.push(&p.encode());
+        assert_eq!(d.next_to_viewer().unwrap(), Some(p));
+        d.push(&frame(150, &vec![b'a'; PROXY_JSON_MAX + 1]));
+        assert!(d.next_to_vmm().is_err(), "proxy JSON capped");
+        d.push(&frame(150, &[0xff]));
+        assert!(d.next_to_viewer().is_err(), "proxy JSON is UTF-8");
         d.push(&frame(110, &[2]));
         assert!(d.next_to_vmm().is_err(), "surfaces is a bool");
         // Bad: adapter 8, a name for NAT, no name for bridged, odd names,

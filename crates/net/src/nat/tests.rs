@@ -182,6 +182,7 @@ fn pending_connect_expires_and_refuses_guest() {
             host_wr_closed: false,
             created: Instant::now() - CONNECT_TIMEOUT,
             buf: 0,
+            proxied: None,
         },
     );
     n.tick();
@@ -296,4 +297,313 @@ fn only_a_few_connections_get_big_buffers() {
     n.release_buf(TCP_BUF);
     assert_eq!(n.new_tcp_socket().1, TCP_BUF_BIG);
     assert_eq!(n.new_tcp_socket().1, TCP_BUF);
+}
+
+// ---- the intercepting proxy ------------------------------------------------
+
+/// A guest TCP/IP stack on the other end of a Nat.
+struct Guest {
+    n: Nat,
+    poll: Poll,
+    pipe: Pipe,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    epoch: Instant,
+    /// Frames the guest got that smoltcp doesn't take (ICMP errors).
+    other: Vec<Vec<u8>>,
+}
+
+impl Guest {
+    fn new(cfg: NatConfig) -> Guest {
+        let mut n = Nat::new(cfg).unwrap();
+        let poll = Poll::new().unwrap();
+        n.register(poll.registry()).unwrap();
+        let mut pipe = Pipe::default();
+        let mut icfg = IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress(MAC)));
+        icfg.random_seed = 7;
+        let epoch = Instant::now();
+        let mut iface = Interface::new(icfg, &mut pipe, smol_now(epoch));
+        iface.update_ip_addrs(|a| {
+            a.push(IpCidr::new(IpAddress::Ipv4(GUEST), 24)).unwrap();
+        });
+        iface.routes_mut().add_default_ipv4_route(GATEWAY).unwrap();
+        Guest { n, poll, pipe, iface, sockets: SocketSet::new(Vec::new()), epoch, other: Vec::new() }
+    }
+
+    fn connect(&mut self, dst: SocketAddrV4, port: u16) -> SocketHandle {
+        let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; TCP_BUF]), tcp::SocketBuffer::new(vec![0u8; TCP_BUF]));
+        s.connect(self.iface.context(), (IpAddress::Ipv4(*dst.ip()), dst.port()), port).unwrap();
+        self.sockets.add(s)
+    }
+
+    fn step(&mut self) {
+        self.iface.poll(smol_now(self.epoch), &mut self.pipe, &mut self.sockets);
+        while let Some(f) = self.pipe.tx.pop_front() {
+            self.n.send_frame(&f);
+        }
+        drive(&mut self.n, &mut self.poll);
+        while let Some(f) = self.n.recv_frame() {
+            let tcp = parse_ipv4(&f).is_some_and(|ip| ip.proto == PROTO_TCP);
+            if tcp || parse_arp(&f).is_some() {
+                self.pipe.rx.push_back(f);
+            } else {
+                self.other.push(f);
+            }
+        }
+    }
+
+    fn sock(&mut self, h: SocketHandle) -> &mut tcp::Socket<'static> {
+        self.sockets.get_mut::<tcp::Socket>(h)
+    }
+
+    /// Run until `done` or 5 s.
+    fn until(&mut self, mut done: impl FnMut(&mut Guest) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            self.step();
+            if done(self) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn read_all(&mut self, h: SocketHandle, into: &mut Vec<u8>) {
+        let s = self.sock(h);
+        while s.can_recv() {
+            s.recv(|b| {
+                into.extend_from_slice(b);
+                (b.len(), ())
+            })
+            .unwrap();
+        }
+    }
+}
+
+/// A fake intercepting proxy: answers one CONNECT with `answer`, then
+/// sends `then` and returns the CONNECT head and what came after it.
+fn fake_proxy(answer: &'static [u8], then: Vec<u8>, read_after: usize) -> (SocketAddr, std::thread::JoinHandle<(String, Vec<u8>)>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if s.read(&mut b).unwrap_or(0) == 0 {
+                break;
+            }
+            head.push(b[0]);
+        }
+        s.write_all(answer).unwrap();
+        let mut after = vec![0u8; read_after];
+        let _ = s.read_exact(&mut after);
+        s.write_all(&then).unwrap();
+        // Keep it open a moment so the guest reads it all.
+        std::thread::sleep(Duration::from_millis(300));
+        (String::from_utf8_lossy(&head).into_owned(), after)
+    });
+    (addr, t)
+}
+
+fn with_proxy(addr: SocketAddr, ports: proxy::Ports) -> NatConfig {
+    let mut cfg = NatConfig::new(MAC);
+    cfg.proxy = proxy::Handle::new(2);
+    cfg.proxy.set(Some(proxy::Settings { url: format!("http://{addr}"), addr, ports, block_quic: true }));
+    cfg
+}
+
+const SITE: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(93, 184, 215, 14), 443);
+
+#[test]
+fn tls_goes_to_the_proxy_by_sni_and_a_tls12_alert_is_logged() {
+    let hello = crate::proxy::tls::tests::hello("api.bank.example");
+    // The proxy's ServerHello (TLS 1.2) and a certificate record.
+    let mut flight = vec![22, 3, 3, 0, 42, 2, 0, 0, 38, 3, 3];
+    flight.extend_from_slice(&[9; 32]);
+    flight.extend_from_slice(&[0, 0xc0, 0x2f, 0]);
+    flight.extend_from_slice(&[22, 3, 3, 0, 4, 11, 0, 0, 0]);
+    let (addr, t) = fake_proxy(b"HTTP/1.1 200 Connection established\r\n\r\n", flight.clone(), hello.len());
+    let cfg = with_proxy(addr, proxy::Ports::List(vec![80, 443]));
+    let h = cfg.proxy.clone();
+    let mut g = Guest::new(cfg);
+    let c = g.connect(SITE, 40001);
+    assert!(g.until(|g| g.sock(c).may_send()), "guest connected");
+    g.sock(c).send_slice(&hello).unwrap();
+    let mut got = Vec::new();
+    assert!(g.until(|g| {
+        g.read_all(c, &mut got);
+        got.len() >= flight.len()
+    }));
+    assert_eq!(got, flight, "the proxy's bytes reach the guest");
+    // unknown_ca, then the guest hangs up.
+    g.sock(c).send_slice(&[21, 3, 3, 0, 2, 2, 48]).unwrap();
+    g.sock(c).close();
+    let (head, after) = t.join().unwrap();
+    assert!(head.starts_with("CONNECT api.bank.example:443 HTTP/1.1\r\n"), "{head}");
+    assert_eq!(after, hello, "the held ClientHello follows CONNECT");
+    assert!(g.until(|g| { g.sock(c).state() == tcp::State::Closed || !h.log(0, 10).0[0].open }));
+    let (log, _) = h.log(0, 10);
+    let r = &log[0];
+    assert_eq!((r.name.as_str(), r.name_from, r.dst.as_str(), r.nic), ("api.bank.example", proxy::NameFrom::Sni, "93.184.215.14:443", 2));
+    assert!(g.until(|_| !h.log(0, 10).0[0].open), "closed: {:?}", h.log(0, 10).0);
+    let r = &h.log(0, 10).0[0];
+    assert_eq!(r.outcome, proxy::Outcome::CertRejected, "{r:?}");
+    assert!(r.detail.contains("48 unknown_ca") && r.tls == "1.2", "{r:?}");
+    assert_eq!(h.counts().outcomes.get("cert_rejected"), Some(&1));
+}
+
+#[test]
+fn plain_http_by_host_header() {
+    let req = b"GET /x HTTP/1.1\r\nHost: shop.example\r\n\r\n".to_vec();
+    let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi".to_vec();
+    let (addr, t) = fake_proxy(b"HTTP/1.1 200 OK\r\n\r\n", resp.clone(), req.len());
+    let cfg = with_proxy(addr, proxy::Ports::List(vec![80, 443]));
+    let h = cfg.proxy.clone();
+    let mut g = Guest::new(cfg);
+    let c = g.connect(SocketAddrV4::new(*SITE.ip(), 80), 40002);
+    assert!(g.until(|g| g.sock(c).may_send()));
+    g.sock(c).send_slice(&req).unwrap();
+    let mut got = Vec::new();
+    assert!(g.until(|g| {
+        g.read_all(c, &mut got);
+        got.len() >= resp.len()
+    }));
+    assert_eq!(got, resp);
+    let (head, after) = t.join().unwrap();
+    assert!(head.starts_with("CONNECT shop.example:80 "), "{head}");
+    assert_eq!(after, req);
+    let r = &h.log(0, 10).0[0];
+    assert_eq!((r.outcome, r.name_from, r.detail.as_str()), (proxy::Outcome::Intercepted, proxy::NameFrom::Host, "HTTP/1.1 200 OK"));
+}
+
+#[test]
+fn server_first_waits_then_uses_the_dns_name() {
+    let (addr, t) = fake_proxy(b"HTTP/1.1 200 OK\r\n\r\n", b"220 hello\r\n".to_vec(), 0);
+    let cfg = with_proxy(addr, proxy::Ports::All);
+    let h = cfg.proxy.clone();
+    h.dns(&proxy::dns::Answer { name: Some("mail.example".into()), rcode: 0, qtype: 1, addrs: vec![*SITE.ip()] });
+    let mut g = Guest::new(cfg);
+    let c = g.connect(SocketAddrV4::new(*SITE.ip(), 25), 40003);
+    let t0 = Instant::now();
+    let mut got = Vec::new();
+    assert!(g.until(|g| {
+        g.read_all(c, &mut got);
+        !got.is_empty()
+    }));
+    assert!(t0.elapsed() >= crate::proxy::HELLO_WAIT, "waited for guest bytes first");
+    assert_eq!(got, b"220 hello\r\n");
+    let (head, _) = t.join().unwrap();
+    assert!(head.starts_with("CONNECT mail.example:25 "), "{head}");
+    assert_eq!(h.log(0, 10).0[0].name_from, proxy::NameFrom::Dns);
+}
+
+#[test]
+fn proxy_refusal_and_proxy_down_reset_the_guest_and_say_why() {
+    let (addr, t) = fake_proxy(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n", Vec::new(), 0);
+    let cfg = with_proxy(addr, proxy::Ports::List(vec![443]));
+    let h = cfg.proxy.clone();
+    let mut g = Guest::new(cfg);
+    let c = g.connect(SITE, 40004);
+    assert!(g.until(|g| g.sock(c).may_send()));
+    g.sock(c).send_slice(&crate::proxy::tls::tests::hello("a.example")).unwrap();
+    assert!(g.until(|g| g.sock(c).state() == tcp::State::Closed), "reset");
+    t.join().unwrap();
+    let r = &h.log(0, 10).0[0];
+    assert_eq!((r.outcome, r.detail.as_str(), r.open), (proxy::Outcome::ProxyRefused, "HTTP/1.1 407 Proxy Authentication Required", false));
+    assert!(r.outcome.hint(&r.detail).contains("login"));
+
+    // Nothing listening there any more.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    h.set(Some(proxy::Settings { url: String::new(), addr: dead, ports: proxy::Ports::List(vec![443]), block_quic: true }));
+    let c = g.connect(SITE, 40005);
+    assert!(g.until(|g| g.sock(c).state() == tcp::State::Closed), "refused");
+    let log = h.log(0, 10).0;
+    let r = log.iter().find(|r| r.guest_port == 40005).unwrap();
+    assert_eq!(r.outcome, proxy::Outcome::ProxyUnreachable, "{r:?}");
+    assert!(r.detail.contains("refused"), "{r:?}");
+
+    // A port forward with nothing behind it: accepts, then closes.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let fwd = l.local_addr().unwrap();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let _ = s.read(&mut [0u8; 512]);
+    });
+    h.set(Some(proxy::Settings { url: String::new(), addr: fwd, ports: proxy::Ports::List(vec![443]), block_quic: true }));
+    let c = g.connect(SITE, 40006);
+    assert!(g.until(|g| g.sock(c).may_send()));
+    g.sock(c).send_slice(&crate::proxy::tls::tests::hello("b.example")).unwrap();
+    assert!(g.until(|g| g.sock(c).state() == tcp::State::Closed), "reset");
+    t.join().unwrap();
+    let log = h.log(0, 10).0;
+    let r = log.iter().find(|r| r.guest_port == 40006).unwrap();
+    assert_eq!(r.outcome, proxy::Outcome::ProxyUnreachable, "{r:?}");
+}
+
+#[test]
+fn other_ports_go_direct_and_are_counted_quic_is_refused() {
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let cfg = with_proxy(dead, proxy::Ports::List(vec![80, 443]));
+    let h = cfg.proxy.clone();
+    let mut g = Guest::new(cfg);
+    g.connect(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 8443), 40006);
+    g.step();
+    g.step();
+    assert_eq!(h.counts().direct.get(&8443), Some(&1));
+    assert_eq!(h.counts().proxied, 0);
+    // QUIC: an ICMP error back, counted.
+    let quic = build_udp(GATEWAY_MAC, MAC, (GUEST, 5000), (*SITE.ip(), 443), &[0xc0; 1200]);
+    g.n.send_frame(&quic);
+    g.step();
+    let f = g.other.pop().expect("an ICMP error");
+    let ip = parse_ipv4(&f).unwrap();
+    assert_eq!((ip.proto, &ip.payload[..2]), (PROTO_ICMP, &[3u8, 13][..]));
+    assert_eq!(h.counts().quic_blocked, 1);
+    assert!(g.n.udp.is_empty());
+    // Proxy off: as before, nothing counted.
+    h.set(None);
+    g.n.send_frame(&quic);
+    g.step();
+    assert_eq!(h.counts().quic_blocked, 1);
+    assert_eq!(g.n.udp.len(), 1);
+}
+
+#[test]
+fn a_guest_half_close_waits_for_the_answer() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let req = b"GET / HTTP/1.1\r\nHost: h.example\r\n\r\n".to_vec();
+    let n = req.len();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut head = [0u8; 256];
+        let mut got = 0;
+        while !head[..got].ends_with(b"\r\n\r\n") {
+            got += s.read(&mut head[got..]).unwrap();
+        }
+        s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        let mut r = vec![0u8; n];
+        s.read_exact(&mut r).unwrap();
+        // Like mitmproxy: a client EOF before the answer drops it.
+        s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let eof = matches!(s.read(&mut [0u8; 1]), Ok(0));
+        if !eof {
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+        }
+        eof
+    });
+    let mut g = Guest::new(with_proxy(addr, proxy::Ports::List(vec![80])));
+    let c = g.connect(SocketAddrV4::new(*SITE.ip(), 80), 40010);
+    assert!(g.until(|g| g.sock(c).may_send()));
+    g.sock(c).send_slice(&req).unwrap();
+    g.sock(c).close();
+    let mut got = Vec::new();
+    assert!(g.until(|g| {
+        g.read_all(c, &mut got);
+        !got.is_empty()
+    }));
+    assert!(!t.join().unwrap(), "the proxy saw the FIN before it answered");
+    assert!(got.starts_with(b"HTTP/1.1 200 OK"));
 }

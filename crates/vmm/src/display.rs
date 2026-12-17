@@ -905,6 +905,17 @@ fn serve(stream: UnixStream, c: &Serve) {
                         c.tx.send(&ToViewer::Status(format!("Network: adapter {}: {e}", nic + 1)));
                     }
                 }
+                Ok(Some(ToVmm::Proxy(j))) => {
+                    use vroom_net::proxy::Reply;
+                    let reply = match (serde_json::from_str(&j), &c.net) {
+                        (Err(e), _) => Reply::Error { why: format!("not a proxy request: {e}") },
+                        (Ok(_), None) => Reply::Error { why: "no network adapters".into() },
+                        (Ok(req), Some(n)) => n.proxy(req),
+                    };
+                    if let Ok(j) = serde_json::to_string(&reply) {
+                        c.tx.send(&ToViewer::Proxy(j));
+                    }
+                }
                 Ok(Some(ToVmm::Surfaces(on))) => c.tx.set_surfaces(on),
                 Ok(Some(ToVmm::AgentUpdate)) => match (!fds.is_empty()).then(|| fds.remove(0)) {
                     Some(from) => c.agent.send(AgentCmd::Update { from, reply: None }),
@@ -1055,6 +1066,7 @@ fn handle(
         | ToVmm::NetSet { .. }
         | ToVmm::NetAdd { .. }
         | ToVmm::NetRemove { .. }
+        | ToVmm::Proxy(_)
         | ToVmm::Surfaces(_)
         | ToVmm::AgentUpdate => {}
         ToVmm::Coherence(on) => agent.send(AgentCmd::Coherence(on)),

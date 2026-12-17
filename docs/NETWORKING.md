@@ -32,6 +32,50 @@ Policy:
 
 `mirror`: guest IPv4 frames to that network come straight back, MACs and addresses swapped (checksums unchanged), fragments one by one. A guest client reaches the guest's own services as a remote peer, through the NIC's receive path.
 
+## Intercepting proxy (Burp, mitmproxy)
+
+One setting per NAT adapter. The NAT sends the guest's TCP on chosen ports to an HTTP proxy as `CONNECT name:port`. The guest needs no proxy setting and can't bypass it. Pentest workflow: [PENTEST.md](PENTEST.md#mobile-apps-through-burp).
+
+```bash
+vroom proxy VM set http://127.0.0.1:8080              # live + VM file; every NAT adapter
+vroom proxy VM set http://127.0.0.1:8080 --ports all --nic 3 --quic allow --once
+vroom proxy VM off                                    # file keeps the URL, enabled = false
+vroom proxy VM status                                 # setting, counters, top failures
+vroom proxy VM log [-f] [--failed] [--json] [-n 50]   # one line per connection
+vroom proxy VM doctor [--json] [--site example.com]   # checks the proxy from the host + what the VM saw
+```
+
+| Step | What happens |
+|---|---|
+| Guest SYN to a proxied port | NAT connects to the proxy instead; proxy down: guest gets RST, logged `proxy_unreachable` |
+| Guest's first bytes | held (≤20 KiB, ≤1 s): TLS ClientHello → SNI; HTTP request → `Host` |
+| Name | SNI, else Host, else the name the guest's last DNS answer gave that address (our relay), else the IP |
+| `CONNECT name:port` | 2xx: held bytes go on, then a plain tunnel. Other status: guest gets RST, logged with the status line |
+| Port 80 | CONNECT too, plain HTTP inside: mitmproxy and Burp show it as HTTP flows |
+| Guest half-close | held until the proxy is quiet 3 s (proxies drop a request whose client half-closed) |
+| UDP to a proxied port (QUIC) | `quic = "block"` (default): ICMP admin-prohibited, client falls back to TCP. DNS (53) never |
+| Other ports, gateway, DNS alias | as before (direct; `allow_host_loopback`, `host_ports` rules) |
+
+- Live: set/off/ports/QUIC change new connections; open ones stay.
+- Sandbox: the VMM connects to the proxy. Proxy on host loopback (or one of the host's addresses): its port must be in the VM file at start (`proxy`, on or off); else `set` says to restart. A LAN proxy: any time, if the VM started with a NAT adapter.
+- Name lookups: the VMM can't resolve after start; `vroom proxy` resolves and sends the IP.
+- Control: one JSON line on the VM's control socket (`vroom_net::proxy::Request` / `Reply`); the window: `ToVmm::Proxy` / `ToViewer::Proxy` (same JSON).
+
+### Outcomes (`log`, `status`, `doctor`)
+
+| Outcome | Means |
+|---|---|
+| `intercepted` | TLS finished and app data flowed (or an HTTP answer came back) |
+| `cert_rejected` | TLS 1.2: client alert 42/43/44/45/46/48 (code shown). TLS 1.3: client closed or sent one short encrypted record right after the proxy's certificate (inferred) |
+| `proxy_unreachable` | refused, timed out, no route, sandbox, no answer to CONNECT in 15 s |
+| `proxy_refused` | CONNECT answered 407, 403, other (status line kept), or not HTTP |
+| `upstream_failed` | 502/503/504; proxy hung up or sent a TLS alert after CONNECT |
+| `tls_failed` | other client alert (40 handshake_failure...) |
+| `not_tls` | not TLS on 443, tunneled as is |
+| `tunneled`, `no_data` | other protocol passed through; closed with nothing exchanged |
+
+Counters: `quic_blocked`, `direct` (TCP to ports not proxied, by port: "the app talks on 8443"), `dns_failures` (error rcodes, unsendable queries, last 16 names). Ring: 512 records per adapter; names 4096 addresses.
+
 ## Changing adapters while the VM runs
 
 Bar's network button or settings page; both write the VM file.
@@ -143,6 +187,7 @@ network = "acme"       # default "internal"
 ## Limits
 
 - NAT: IPv4 only. No IPv6, RA, DHCPv6, NAT64. Bridged, host-only and internal carry IPv6 (the LAN's, or a gateway VM's).
+- Proxy: TCP only (QUIC blocked or around it). Names from DNS over TCP, DoH, DoT: not seen (SNI and Host still are). No proxy logins. TLS 1.3 rejections are inferred. Burp: CONNECT + plain HTTP on 80 untested here (mitmproxy tested).
 - Port forwards: TCP only.
 - ICMP: echo relay only. No remote ICMP errors, traceroute, guest path MTU discovery.
 - DNS doesn't follow macOS scoped/split resolvers or host network changes.

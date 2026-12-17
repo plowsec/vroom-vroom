@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use vroom_config::{Identity, NetKind as ConfigKind, NetMode, VmConfig};
 use vroom_display::{Forward, NetKind, NetLive, NetPort, ToViewer};
 use vroom_net::nat::{Nat, NatConfig, NatPolicy, TcpForward};
+use vroom_net::proxy;
 use vroom_net::socket::FrameSocket;
 use vroom_net::{netd, NetBackend};
 use vroom_virtio::devices::net::{Net, NetControl};
@@ -106,9 +107,10 @@ pub(crate) fn label(l: &NetLive) -> String {
 /// Where the NAT of adapter `idx` lives (its own /24) and where its DNS
 /// relay asks. `dns`: found before the sandbox (it can't read
 /// /etc/resolv.conf after).
-fn nat_config(ident: &Identity, idx: usize, mac: [u8; 6], policy: NatPolicy, dns: Option<SocketAddr>) -> Result<NatConfig> {
+fn nat_config(ident: &Identity, idx: usize, mac: [u8; 6], policy: NatPolicy, dns: Option<SocketAddr>, ph: &proxy::Handle) -> Result<NatConfig> {
     let mut cfg = NatConfig::new(mac);
     cfg.dns_upstream = dns;
+    cfg.proxy = ph.clone();
     // Adapter N: the first adapter's /24 plus N (10.0.(2+N).0/24 by
     // default): two NICs never share a subnet in the guest's routing
     // table.
@@ -118,8 +120,37 @@ fn nat_config(ident: &Identity, idx: usize, mac: [u8; 6], policy: NatPolicy, dns
     Ok(cfg)
 }
 
+/// Where the proxy is: `addr` if the caller resolved it, else the URL's
+/// host if it is an address, else a lookup (before the sandbox only).
+fn proxy_target(url: &str, addr: Option<&str>) -> std::result::Result<SocketAddr, String> {
+    let (host, port) = vroom_config::proxy_addr(url).map_err(|e| e.to_string())?;
+    if let Some(a) = addr {
+        return a.parse().map_err(|_| format!("proxy address {a:?}: not IP:port"));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    use std::net::ToSocketAddrs;
+    (host.as_str(), port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next())
+        .ok_or_else(|| format!("can't resolve {host}: give the proxy's IP address"))
+}
+
+/// The NAT's view of an adapter's `proxy` (None: unset or off).
+pub(crate) fn proxy_settings(p: Option<&vroom_config::NetProxy>) -> std::result::Result<Option<proxy::Settings>, String> {
+    let Some(p) = p.filter(|p| p.enabled) else { return Ok(None) };
+    let ports = match &p.ports {
+        vroom_config::ProxyPorts::All => proxy::Ports::All,
+        vroom_config::ProxyPorts::List(l) => proxy::Ports::List(l.clone()),
+    };
+    let addr = proxy_target(&p.url, None)?;
+    Ok(Some(proxy::Settings { url: p.url.clone(), addr, ports, block_quic: p.quic == vroom_config::ProxyQuic::Block }))
+}
+
 /// The backend adapter `idx` starts with, and the MAC it passes
-/// (vroom-netd's on macOS: vmnet picks it).
+/// (vroom-netd's on macOS: vmnet picks it). `ph`: the adapter's proxy.
 pub(crate) fn boot_backend(
     vm: &str,
     ident: &Identity,
@@ -127,6 +158,7 @@ pub(crate) fn boot_backend(
     n: &vroom_config::Net,
     mac: [u8; 6],
     dns: Option<SocketAddr>,
+    ph: &proxy::Handle,
 ) -> Result<(Box<dyn NetBackend>, [u8; 6])> {
     let via_netd = |attach: netd::Attach| -> Result<(Box<dyn NetBackend>, [u8; 6])> {
         let sock = std::env::var_os("VROOM_NETD_SOCKET")
@@ -140,8 +172,17 @@ pub(crate) fn boot_backend(
     match n.mode()? {
         NetMode::Nat { port_forwards } => {
             let policy = NatPolicy { allow_host_loopback: n.allow_host_loopback, host_ports: n.host_ports.clone(), block_private: n.block_private };
-            let mut cfg = nat_config(ident, idx, mac, policy, dns)?;
+            let mut cfg = nat_config(ident, idx, mac, policy, dns, ph)?;
             cfg.mirror = n.mirror_net()?;
+            match proxy_settings(n.proxy.as_ref()) {
+                Ok(s) => {
+                    if let Some(s) = &s {
+                        log::info!("net: adapter {}: TCP to ports {} through the proxy at {} ({})", idx + 1, s.ports, s.url, s.addr);
+                    }
+                    ph.set(s);
+                }
+                Err(e) => log::warn!("net: adapter {}: proxy off: {e}", idx + 1),
+            }
             for p in port_forwards {
                 let ip: std::net::IpAddr =
                     p.host_addr.parse().map_err(|_| Error::Setup(format!("bad host_addr {}", p.host_addr)))?;
@@ -167,11 +208,13 @@ pub(crate) struct Nic {
     net: vroom_config::Net,
     /// The hot plug slot it is in (added while the VM ran).
     port: Option<usize>,
+    /// Its intercepting proxy, whichever NAT it is on.
+    proxy: proxy::Handle,
 }
 
 impl Nic {
-    pub fn new(ctl: NetControl, live: NetLive, net: vroom_config::Net, port: Option<usize>) -> Self {
-        Nic { ctl, live, parked: None, net, port }
+    pub fn new(ctl: NetControl, live: NetLive, net: vroom_config::Net, port: Option<usize>, proxy: proxy::Handle) -> Self {
+        Nic { ctl, live, parked: None, net, port, proxy }
     }
 }
 
@@ -194,6 +237,7 @@ fn net_of(l: &NetLive, mac: [u8; 6]) -> vroom_config::Net {
         mirror: None,
         mac: Some(vroom_config::format_mac(&mac)),
         connected: true,
+        proxy: None,
     }
 }
 
@@ -212,6 +256,8 @@ pub(crate) struct Reach {
     pub nat: bool,
     /// The host's loopback too (`allow_host_loopback` at start).
     pub loopback: bool,
+    /// ... or these of its ports (`host_ports`, proxies' ports).
+    pub loopback_ports: Vec<u16>,
     pub dns: Option<SocketAddr>,
 }
 
@@ -220,7 +266,34 @@ impl Reach {
     /// builds it the same way).
     pub fn of<'a>(nets: impl Iterator<Item = &'a vroom_config::Net> + Clone, sandbox: bool) -> Reach {
         let nat = |f: fn(&vroom_config::Net) -> bool| !sandbox || nets.clone().any(|n| n.mode == ConfigKind::Nat && f(n));
-        Reach { nat: nat(|_| true), loopback: nat(|n| n.allow_host_loopback), dns: vroom_net::nat::host_dns() }
+        let loopback_ports = nets
+            .clone()
+            .filter(|n| n.mode == ConfigKind::Nat)
+            .flat_map(|n| n.host_ports.iter().copied().chain(n.proxy_port()))
+            .collect();
+        Reach { nat: nat(|_| true), loopback: nat(|n| n.allow_host_loopback), loopback_ports, dns: vroom_net::nat::host_dns() }
+    }
+
+    /// Why the sandbox won't let the VMM connect to `a`, if it won't.
+    /// Host loopback and the host's own addresses are "localhost" to it.
+    pub fn refuses(&self, a: SocketAddr) -> Option<String> {
+        if !self.nat {
+            return Some("the VM started without a NAT adapter, so its sandbox allows no connections out: restart it".into());
+        }
+        let local = match a.ip() {
+            std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_unspecified() || vroom_net::nat::host_owns(ip).unwrap_or(true),
+            std::net::IpAddr::V6(ip) => ip.is_loopback() || ip.is_unspecified(),
+        };
+        if !local || self.loopback || self.loopback_ports.contains(&a.port()) {
+            return None;
+        }
+        let ports = match self.loopback_ports.as_slice() {
+            [] => "none".into(),
+            l => l.iter().map(u16::to_string).collect::<Vec<_>>().join(", "),
+        };
+        Some(format!(
+            "{a} is this host: the VMM's sandbox reaches its loopback only on ports set at start ({ports}). Put the proxy in the VM file and restart the VM"
+        ))
     }
 }
 
@@ -293,13 +366,14 @@ impl NetPorts {
         }
         let i = nics.len();
         let label = label(&want);
+        let ph = proxy::Handle::new(i as u8);
         let (backend, mac, live): (Box<dyn NetBackend>, [u8; 6], NetLive) = match want.kind {
             NetKind::Nat => {
                 if !self.reach.nat {
                     return Err("NAT needs the VM restarted: it started without a NAT adapter, so its sandbox allows no connections out".into());
                 }
                 let policy = NatPolicy { allow_host_loopback: want.loopback && self.reach.loopback, host_ports: Vec::new(), block_private: want.block_private };
-                let cfg = nat_config(&self.ident, i, mac, policy.clone(), self.reach.dns).map_err(|e| e.to_string())?;
+                let cfg = nat_config(&self.ident, i, mac, policy.clone(), self.reach.dns, &ph).map_err(|e| e.to_string())?;
                 let nat = Nat::new(cfg).map_err(|e| format!("NAT: {e}"))?;
                 let live = NetLive { forwards: Vec::new(), loopback: policy.allow_host_loopback, ..want };
                 (Box::new(nat), mac, live)
@@ -323,7 +397,7 @@ impl NetPorts {
         let ctl = dev.control();
         let port = hot.add(Box::new(dev))?;
         let net = net_of(&live, mac);
-        nics.push(Nic { ctl, live, parked: None, net, port: Some(port) });
+        nics.push(Nic { ctl, live, parked: None, net, port: Some(port), proxy: ph });
         log::info!("net: adapter {} added ({label}), in hot plug slot {}", i + 1, port + 1);
         drop(nics);
         self.tell();
@@ -395,7 +469,7 @@ impl NetPorts {
                         }
                         _ => {
                             let mac = n.ctl.mac();
-                            let cfg = nat_config(&self.ident, i, mac, policy.clone(), self.reach.dns).map_err(|e| e.to_string())?;
+                            let cfg = nat_config(&self.ident, i, mac, policy.clone(), self.reach.dns, &n.proxy).map_err(|e| e.to_string())?;
                             (Box::new(Nat::new(cfg).map_err(|e| format!("NAT: {e}"))?) as Box<dyn NetBackend>, Vec::new())
                         }
                     };
@@ -422,6 +496,128 @@ impl NetPorts {
         log::info!("net: adapter {} now {label}", i + 1);
         drop(nics);
         self.tell();
+        Ok(())
+    }
+}
+
+impl NetPorts {
+    /// The intercepting proxy: a request from the control socket or the
+    /// viewer. Set and off answer with the status, and the viewer hears
+    /// of the change.
+    pub fn proxy(&self, req: proxy::Request) -> proxy::Reply {
+        let changed = matches!(req, proxy::Request::Set { .. } | proxy::Request::Off { .. });
+        let r = match req {
+            proxy::Request::Set { nic, url, addr, ports, quic } => self.proxy_set(nic, &url, addr.as_deref(), ports.as_deref(), quic.as_deref()),
+            proxy::Request::Off { nic } => self.proxy_off(nic),
+            proxy::Request::Status => Ok(()),
+            proxy::Request::Log { since, max } => {
+                let mut records = Vec::new();
+                let mut seq = 0;
+                for n in self.lock().iter() {
+                    let (r, s) = n.proxy.log(since, max as usize);
+                    records.extend(r);
+                    seq = seq.max(s);
+                }
+                records.sort_by_key(|r| r.seq);
+                let max = (max as usize).min(proxy::RING_MAX * vroom_display::NET_PORTS_MAX);
+                if records.len() > max {
+                    records.drain(..records.len() - max);
+                }
+                return proxy::Reply::Log { records, seq };
+            }
+        };
+        match r {
+            Ok(()) => {
+                let st = proxy::Reply::Status(self.proxy_status());
+                if changed {
+                    if let (Some(v), Ok(j)) = (&self.viewer, serde_json::to_string(&st)) {
+                        v.send(&ToViewer::Proxy(j));
+                    }
+                }
+                st
+            }
+            Err(why) => proxy::Reply::Error { why },
+        }
+    }
+
+    pub fn proxy_status(&self) -> proxy::Status {
+        let adapters = self.lock().iter().map(|n| proxy::Adapter::of(&n.proxy, n.live.kind == NetKind::Nat)).collect();
+        let loopback_ports = (!self.reach.loopback).then(|| self.reach.loopback_ports.clone());
+        proxy::Status { adapters, loopback_ports, nat_ok: self.reach.nat }
+    }
+
+    /// The adapters a request is for: `nic`, or every one on NAT.
+    fn proxy_nics(nics: &[Nic], nic: Option<u8>) -> std::result::Result<Vec<usize>, String> {
+        match nic {
+            Some(i) => {
+                let n = nics.get(i as usize).ok_or_else(|| format!("no adapter {}", i as usize + 1))?;
+                if n.live.kind != NetKind::Nat {
+                    return Err(format!("adapter {} isn't on NAT: the proxy works on NAT only", i as usize + 1));
+                }
+                Ok(vec![i as usize])
+            }
+            None => {
+                let v: Vec<usize> = (0..nics.len()).filter(|&i| nics[i].live.kind == NetKind::Nat).collect();
+                if v.is_empty() {
+                    return Err("no adapter on NAT: the proxy works on NAT only".into());
+                }
+                Ok(v)
+            }
+        }
+    }
+
+    fn proxy_set(&self, nic: Option<u8>, url: &str, addr: Option<&str>, ports: Option<&str>, quic: Option<&str>) -> std::result::Result<(), String> {
+        if self.locked {
+            return Err(LOCKED.into());
+        }
+        let target = proxy_target(url, addr)?;
+        if let Some(why) = self.reach.refuses(target) {
+            return Err(why);
+        }
+        let ports = ports
+            .map(|p| vroom_config::ProxyPorts::parse(p).map_err(|e| e.to_string()))
+            .transpose()?
+            .map(|p| match p {
+                vroom_config::ProxyPorts::All => proxy::Ports::All,
+                vroom_config::ProxyPorts::List(l) => proxy::Ports::List(l),
+            });
+        let block_quic = match quic {
+            None => None,
+            Some("block") => Some(true),
+            Some("allow") => Some(false),
+            Some(q) => return Err(format!("quic {q:?}: \"block\" or \"allow\"")),
+        };
+        let nics = self.lock();
+        for i in Self::proxy_nics(&nics, nic)? {
+            let h = &nics[i].proxy;
+            let old = h.get();
+            let s = proxy::Settings {
+                url: url.to_string(),
+                addr: target,
+                ports: ports.clone().or_else(|| old.as_ref().map(|o| o.ports.clone())).unwrap_or(proxy::Ports::List(vec![80, 443])),
+                block_quic: block_quic.or(old.as_ref().map(|o| o.block_quic)).unwrap_or(true),
+            };
+            log::info!("net: adapter {}: TCP to ports {} through the proxy at {url} ({target})", i + 1, s.ports);
+            h.set(Some(s));
+        }
+        Ok(())
+    }
+
+    fn proxy_off(&self, nic: Option<u8>) -> std::result::Result<(), String> {
+        if self.locked {
+            return Err(LOCKED.into());
+        }
+        let nics = self.lock();
+        let which: Vec<usize> = match nic {
+            Some(_) => Self::proxy_nics(&nics, nic)?,
+            None => (0..nics.len()).collect(),
+        };
+        for i in which {
+            if nics[i].proxy.get().is_some() {
+                log::info!("net: adapter {}: proxy off", i + 1);
+            }
+            nics[i].proxy.set(None);
+        }
         Ok(())
     }
 }

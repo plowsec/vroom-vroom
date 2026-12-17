@@ -361,6 +361,7 @@ fn unplugged(p: crate::net::Planned) -> crate::net::Planned {
         mirror: None,
         mac: p.net.mac,
         connected: false,
+        proxy: None,
     };
     crate::net::Planned { net, ..p }
 }
@@ -967,8 +968,10 @@ pub(crate) fn build(
         agent
     };
     // `vroom guest exec` reaches the guest agent through it.
+    // ... and `vroom proxy` the network adapters, once they are made.
+    let control_nets = Arc::new(std::sync::OnceLock::new());
     match user_socket(&env.state_dir, "ctl", crate::control::CONTROL_FILE) {
-        Ok(l) => crate::control::serve(l, agent.clone())?,
+        Ok(l) => crate::control::serve(l, agent.clone(), control_nets.clone())?,
         Err(e) => log::warn!("no control socket ({e}): `vroom guest exec` can't reach this VM"),
     }
     // Network adapters (right after the console: the device order is the
@@ -978,13 +981,14 @@ pub(crate) fn build(
     let mut nics = Vec::new();
     let mut nets = Vec::new();
     for (i, p) in planned.into_iter().enumerate() {
+        let ph = vroom_net::proxy::Handle::new(i as u8);
         let backend = if p.removed {
             Box::new(Unplugged) as Box<dyn vroom_net::NetBackend>
         } else {
             // The guest keeps the VM file's MAC whatever the port passes
             // (vmnet picks its own): a guest set up by MAC (cloud-init's
             // netplan) finds its NIC on any network.
-            let (b, port_mac) = crate::net::boot_backend(&config.name, ident, i, &p.net, p.mac, reach.dns)?;
+            let (b, port_mac) = crate::net::boot_backend(&config.name, ident, i, &p.net, p.mac, reach.dns, &ph)?;
             vroom_net::mac::MacXlate::wrap(b, p.mac, port_mac)
         };
         let live = crate::net::live_of(&p.net)?;
@@ -993,7 +997,7 @@ pub(crate) fn build(
             dev = dev.without_ctrl();
         }
         let port = env.hot_nets.get(&i).copied();
-        nics.push(crate::net::Nic::new(dev.control(), live, p.net.clone(), port));
+        nics.push(crate::net::Nic::new(dev.control(), live, p.net.clone(), port, ph));
         match port {
             Some(port) if board.use_pci => board.hot.push((port, Box::new(dev))),
             Some(_) => return Err(Error::Setup("the snapshot has an adapter in a hot plug slot, and this VM isn't on PCI".into())),
@@ -1031,6 +1035,7 @@ pub(crate) fn build(
         crate::usb::test_seam(u);
     }
     let net_ports = crate::net::NetPorts::new(nics, viewer.clone(), reach, ident.clone(), env.net_ctrl, config.lock_network);
+    let _ = control_nets.set(net_ports.clone());
     let mut display = None;
     if let Some(ds) = ui {
         if screen.is_none() {

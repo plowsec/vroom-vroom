@@ -158,6 +158,7 @@ Cable and network change live ([NETWORKING.md](NETWORKING.md#changing-adapters-w
 - **Port forwards** need listening sockets, never allowed by the sandbox: new ones wait for next start. Start-time NAT kept (forwards included) while the adapter is on another network: listeners stay open, a forwarded connection waits until the adapter is back on NAT.
 - **MAC translation**: vmnet port passing another MAC than the guest's (macOS bridged and host-only, at start and after a switch): VMM rewrites in frames: Ethernet, ARP, DHCP client address, IPv6 ND options (`vroom-net/src/mac.rs`). Every offset checked; unparseable frames pass unchanged. netd still drops frames whose source isn't the port's MAC: no sending as another machine.
 - Cable out: VMM drops frames both ways on that adapter.
+- **Intercepting proxy** (`proxy` on a NAT adapter): who asks: the VM file, the control socket (owner-only, one `{"op":...}` JSON line, ≤1 MiB), the window (`ToVmm::Proxy`, type 150, JSON ≤1 MiB). Guest can't. Sandbox: the proxy's port on host loopback is allowed at start for every NAT adapter with `proxy` (on or off) and only that port; `set` to another loopback port is refused ("restart"). Doctor runs in the CLI/app, not the VMM. Guest-controlled bytes (SNI, Host, DNS answers) are parsed with bounds, held ≤20 KiB, logged as printable text ≤ fixed sizes; a name is used only if it is a host name (letters, digits, `.-_`, ≤253), else the IP.
 
 ### PCI hot plug slots
 

@@ -115,6 +115,7 @@ port_forwards = [{ host_port = 2222, guest_port = 22 }]
 | `allow_host_loopback` | nat | Guest reaches host 127.0.0.1 services. Off by default: those often have no auth. |
 | `host_ports` | nat | Only these host 127.0.0.1 ports, at the gateway (`10.0.2.2`). E.g. `host_ports = [8000]`: a local model server, nothing else. |
 | `block_private` | nat | Internet only, not your LAN. |
+| `proxy` | nat | Intercepting proxy: `"http://127.0.0.1:8080"`, or `{ url = "...", ports = [80, 443] \| "all", quic = "block" \| "allow", enabled = false }`. Defaults: ports 80,443, QUIC blocked. [NETWORKING](NETWORKING.md#intercepting-proxy-burp-mitmproxy). |
 | `mirror` | nat | `"10.99.0.0/24"`: guest traffic there comes back through its NIC, from that address: its own services seen as from a remote peer (fuzzing). |
 | `interface` | bridged | Host interface, e.g. `en0`. |
 | `network` | host-only, internal | Host-only: name in `/etc/vroom/netd.toml`. Default `lab`: 192.168.77.0/24, Mac `.1`, DHCP for guests. Internal: any name, default `internal`. VMs on one network see each other. |
@@ -124,6 +125,7 @@ port_forwards = [{ host_port = 2222, guest_port = 22 }]
 - Bridged, host-only, internal: need `vroom-netd` ([GUIDE](GUIDE.md#the-root-helper-vroom-netd)).
 - Host-only minimum: `mode = "host-only"`; `vroom net` shows the guest's address.
 - Live in the app: `connected`, `mode`, `interface`, `network`, `block_private`.
+- Live with `vroom proxy`: `proxy` (on/off, URL, ports, QUIC). A proxy on the host's loopback needs its port in the file at start (sandbox).
 - Next start: port forwards, `allow_host_loopback`, `host_ports`, `mirror`, `mac`.
 - Adapters: [NETWORKING.md](NETWORKING.md#changing-adapters-while-the-vm-runs).
 

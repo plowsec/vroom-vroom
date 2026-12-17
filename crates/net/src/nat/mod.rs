@@ -10,6 +10,7 @@
 
 mod fragment;
 mod ping;
+mod proxied;
 
 /// Pure guest-input parsers, exposed for the fuzz targets only.
 #[doc(hidden)]
@@ -40,6 +41,7 @@ use smoltcp::socket::tcp;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
 
 use crate::packet::*;
+use crate::proxy;
 use crate::NetBackend;
 
 /// Default addresses (10.0.2.0/24). The VM's `[identity]` can change them;
@@ -68,7 +70,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Whether `dst` is one of this host's own addresses, asked now (they change while a VM runs).
 /// Connecting a UDP socket sends nothing; the kernel picks `dst` itself as source when it is local.
 /// No route: not ours. No bind (`connected_udp`): the sandbox refuses it (macOS) or kills us (Linux).
-fn host_owns(dst: Ipv4Addr) -> io::Result<bool> {
+pub fn host_owns(dst: Ipv4Addr) -> io::Result<bool> {
     match connected_udp(SocketAddr::V4(SocketAddrV4::new(dst, 9))) {
         Ok(s) => Ok(s.local_addr()?.ip() == std::net::IpAddr::V4(dst)),
         Err(e) if matches!(e.kind(), io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable) => Ok(false),
@@ -110,6 +112,8 @@ pub struct NatConfig {
     /// Network and prefix length: datagrams the guest sends there come
     /// back to it, source and destination swapped.
     pub mirror: Option<(Ipv4Addr, u8)>,
+    /// The adapter's intercepting proxy: its setting and its log.
+    pub proxy: proxy::Handle,
 }
 
 impl NatConfig {
@@ -124,6 +128,7 @@ impl NatConfig {
             dns: DNS,
             gateway_mac: GATEWAY_MAC,
             mirror: None,
+            proxy: proxy::Handle::default(),
         }
     }
 }
@@ -221,6 +226,8 @@ struct TcpConn {
     created: Instant,
     /// Size of its smoltcp buffers (0 before it has a socket).
     buf: usize,
+    /// Through the proxy.
+    proxied: Option<Box<proxied::Proxied>>,
 }
 
 struct UdpFlow {
@@ -259,6 +266,8 @@ pub struct Nat {
     scratch: Vec<u8>,
     /// Connections holding TCP_BUF_BIG buffers.
     big_bufs: usize,
+    /// The proxy setting as last read.
+    proxy_now: proxy::Cached,
 }
 
 impl std::fmt::Debug for Nat {
@@ -312,6 +321,7 @@ impl Nat {
             pings: HashMap::new(),
             scratch: vec![0u8; 64 << 10],
             big_bufs: 0,
+            proxy_now: proxy::Cached::default(),
         })
     }
 
@@ -401,15 +411,39 @@ impl Nat {
         }
     }
 
-    fn handle_udp(&mut self, ip: &Ipv4<'_>, u: &Udp<'_>) {
+    fn handle_udp(&mut self, frame: &[u8], ip: &Ipv4<'_>, u: &Udp<'_>) {
         let key = FlowKey { guest_port: u.src_port, dst: SocketAddrV4::new(ip.dst, u.dst_port) };
+        let is_dns = ip.dst == self.cfg.dns && u.dst_port == 53;
+        if !is_dns && ip.dst != self.cfg.gateway {
+            let h = self.cfg.proxy.clone();
+            if h.current(&mut self.proxy_now).is_some_and(|s| s.blocks_udp(u.dst_port)) {
+                // QUIC around the proxy: refused, so the client falls back to TCP.
+                h.quic_blocked();
+                if let Some((t, mut f)) = self.udp.remove(&key) {
+                    if let Some(r) = &self.registry {
+                        let _ = r.deregister(&mut f.sock);
+                    }
+                    self.owners.remove(&t);
+                }
+                self.error_to_guest(frame, 3, 13);
+                return;
+            }
+        }
         if !self.udp.contains_key(&key) {
             let Some(real) = self.resolve(ip.dst, u.dst_port) else { return };
             if self.udp.len() >= MAX_UDP {
                 self.expire_udp(true);
             }
             let Some(reg) = self.registry.as_ref().and_then(|r| r.try_clone().ok()) else { return };
-            let Ok(mut sock) = connected_udp(real) else { return };
+            let mut sock = match connected_udp(real) {
+                Ok(s) => s,
+                Err(e) => {
+                    if is_dns {
+                        self.cfg.proxy.dns_unsent(&format!("upstream unreachable: {e}"));
+                    }
+                    return;
+                }
+            };
             let t = self.alloc_token(Owner::Udp(key));
             if reg.register(&mut sock, Token(t), Interest::READABLE).is_err() {
                 self.owners.remove(&t);
@@ -419,7 +453,11 @@ impl Nat {
         }
         if let Some((_, flow)) = self.udp.get_mut(&key) {
             flow.last = Instant::now();
-            let _ = flow.sock.send(u.payload);
+            if let Err(e) = flow.sock.send(u.payload) {
+                if is_dns && e.kind() != io::ErrorKind::WouldBlock {
+                    self.cfg.proxy.dns_unsent(&format!("upstream unreachable: {e}"));
+                }
+            }
         }
     }
 
@@ -432,6 +470,12 @@ impl Nat {
                 match flow.sock.recv(&mut buf) {
                     Ok(n) => {
                         flow.last = Instant::now();
+                        if *flow.key.dst.ip() == self.cfg.dns && flow.key.dst.port() == 53 {
+                            // What the guest will think these addresses are called.
+                            if let Some(a) = proxy::dns::answer(&buf[..n]) {
+                                self.cfg.proxy.dns(&a);
+                            }
+                        }
                         if n <= 65507 {
                             out.push(build_udp(
                                 self.guest_mac,
@@ -515,7 +559,31 @@ impl Nat {
         }
         let Some(real) = self.resolve(ip.dst, t.dst_port) else { return refuse(self) };
         let Some(reg) = self.registry.as_ref().and_then(|r| r.try_clone().ok()) else { return };
-        let Ok(mut stream) = TcpStream::connect(real) else { return refuse(self) };
+        // Through the proxy: not the host aliases (loopback, DNS), which
+        // stay governed by their own rules.
+        let h = self.cfg.proxy.clone();
+        let via = match h.current(&mut self.proxy_now) {
+            Some(s) if ip.dst != self.cfg.gateway && ip.dst != self.cfg.dns => {
+                if s.ports.contains(t.dst_port) {
+                    Some(s.addr)
+                } else {
+                    h.direct(t.dst_port);
+                    None
+                }
+            }
+            _ => None,
+        };
+        let mut proxied = via.map(|_| Box::new(proxied::Proxied::new(h.begin(t.src_port, key.dst), key.dst)));
+        let mut stream = match TcpStream::connect(via.unwrap_or(real)) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(mut p) = proxied.take() {
+                    p.failed = Some(proxied::unreachable(&e));
+                    p.finish(&h);
+                }
+                return refuse(self);
+            }
+        };
         let tok = self.alloc_token(Owner::Tcp);
         if reg.register(&mut stream, Token(tok), Interest::READABLE | Interest::WRITABLE).is_err() {
             self.owners.remove(&tok);
@@ -534,6 +602,7 @@ impl Nat {
                 host_wr_closed: false,
                 created: Instant::now(),
                 buf: 0,
+                proxied,
             },
         );
         self.tcp_by_key.insert(key, tok);
@@ -565,15 +634,20 @@ impl Nat {
         c.host_readable = true;
         let Some((syn, seq)) = c.pending_syn.clone() else { return };
         let failed = match c.stream.take_error() {
-            Ok(Some(_)) | Err(_) => true,
+            Ok(Some(e)) | Err(e) => Some(e),
             Ok(None) => match c.stream.peer_addr() {
-                Ok(_) => false,
+                Ok(_) => None,
                 Err(e) if e.kind() == io::ErrorKind::NotConnected => return,
-                Err(_) => true,
+                Err(e) => Some(e),
             },
         };
         let Some(key) = c.key else { return };
-        if failed {
+        match (&mut c.proxied, &failed) {
+            (Some(p), Some(e)) => p.failed = Some(proxied::unreachable(e)),
+            (Some(p), None) => p.connected(),
+            _ => {}
+        }
+        if failed.is_some() {
             let rst = build_tcp_rst(
                 self.guest_mac,
                 self.cfg.gateway_mac,
@@ -641,6 +715,7 @@ impl Nat {
                     host_wr_closed: false,
                     created: Instant::now(),
                     buf: size,
+                    proxied: None,
                 },
             );
         }
@@ -660,6 +735,9 @@ impl Nat {
             }
             self.owners.remove(&tok);
             self.release_buf(c.buf);
+            if let Some(p) = c.proxied {
+                p.finish(&self.cfg.proxy);
+            }
         }
     }
 
@@ -668,10 +746,21 @@ impl Nat {
         let mut dead = Vec::new();
         let mut buf = std::mem::take(&mut self.scratch);
         buf.resize(64 << 10, 0);
+        let ph = &self.cfg.proxy;
         for (&tok, c) in self.tcp.iter_mut() {
             let Some(h) = c.handle else { continue };
             let s = self.sockets.get_mut::<tcp::Socket>(h);
+            match proxied::before_tunnel(c, s, ph, &mut buf) {
+                proxied::Step::Go => {}
+                proxied::Step::Wait => continue,
+                proxied::Step::Dead => {
+                    s.abort();
+                    dead.push(tok);
+                    continue;
+                }
+            }
             // guest -> host
+            let start = c.to_host.len();
             while c.to_host.len() < c.buf && s.can_recv() {
                 let room = c.buf - c.to_host.len();
                 let r = s.recv(|b| {
@@ -681,6 +770,12 @@ impl Nat {
                 });
                 if !matches!(r, Ok(n) if n > 0) {
                     break;
+                }
+            }
+            if let Some(p) = c.proxied.as_mut() {
+                if c.to_host.len() > start {
+                    p.obs.guest_sent(&c.to_host[start..]);
+                    p.check(ph);
                 }
             }
             while !c.to_host.is_empty() {
@@ -699,7 +794,12 @@ impl Nat {
             }
             let established_once =
                 !matches!(s.state(), tcp::State::Listen | tcp::State::SynReceived | tcp::State::SynSent);
-            if established_once && !s.may_recv() && c.to_host.is_empty() && !c.host_wr_closed {
+            if established_once
+                && !s.may_recv()
+                && c.to_host.is_empty()
+                && !c.host_wr_closed
+                && !c.proxied.as_mut().is_some_and(|p| p.hold_fin())
+            {
                 let _ = c.stream.shutdown(Shutdown::Write);
                 c.host_wr_closed = true;
             }
@@ -716,6 +816,11 @@ impl Nat {
                     }
                     Ok(n) => {
                         let _ = s.send_slice(&buf[..n]);
+                        if let Some(p) = c.proxied.as_mut() {
+                            p.last_down = Instant::now();
+                            p.obs.proxy_sent(&buf[..n]);
+                            p.check(ph);
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => c.host_readable = false,
                     Err(_) => {
@@ -743,6 +848,9 @@ impl Nat {
             .map(|(&t, _)| t)
             .collect();
         for t in dead {
+            if let Some(p) = self.tcp.get_mut(&t).and_then(|c| c.proxied.as_mut()) {
+                p.failed = Some((proxy::Outcome::ProxyUnreachable, format!("proxy didn't take the connection in {} s", CONNECT_TIMEOUT.as_secs())));
+            }
             if let Some(c) = self.tcp.get(&t) {
                 if let (Some(k), Some((_, seq))) = (c.key, &c.pending_syn) {
                     self.push_guest(build_tcp_rst(
@@ -849,7 +957,7 @@ impl Nat {
                             if dhcp {
                                 self.handle_dhcp(&eth, u.payload);
                             } else {
-                                self.handle_udp(&ip, &u);
+                                self.handle_udp(frame, &ip, &u);
                             }
                         }
                     }
@@ -959,7 +1067,9 @@ impl NetBackend for Nat {
     fn poll_delay(&mut self) -> Option<Duration> {
         let now = smol_now(self.epoch);
         let d = self.iface.poll_delay(now, &self.sockets).map(|d| Duration::from_micros(d.total_micros()));
-        let cap = Duration::from_secs(1);
+        // A connection held for its first bytes or the proxy's answer has a deadline.
+        let waiting = self.tcp.values().any(|c| c.proxied.as_ref().is_some_and(|p| p.waiting()));
+        let cap = if waiting { Duration::from_millis(100) } else { Duration::from_secs(1) };
         Some(d.map_or(cap, |d| d.min(cap)))
     }
 
