@@ -313,6 +313,66 @@ component NetCard inherits SubCard {
                 toggled(v) => { Bus.set(root.k + ".block", v ? "true" : "false"); }
             }
         }
+        // The intercepting proxy (Burp, mitmproxy): the guest's TCP to
+        // these ports goes through it.
+        Row {
+            label: "Intercepting proxy";
+            tip: "The guest's web traffic goes through an HTTP proxy on this Mac or your network (Burp, mitmproxy). Apps see the proxy's certificates: trust its CA in the guest.";
+            key: "proxy";
+            Toggle {
+                y: (parent.height - self.height) / 2;
+                checked: root.net.proxy-on;
+                enabled: !root.locked;
+                toggled(v) => { Bus.set(root.k + ".proxy", v ? "true" : "false"); }
+            }
+        }
+        if root.net.proxy-url != "": Row {
+            label: "Proxy address";
+            tip: "http://HOST:PORT. A proxy on this Mac's 127.0.0.1: the VM's sandbox allows its port from the next start.";
+            key: "proxy.url";
+            Field {
+                width: 200px;
+                text: root.net.proxy-url;
+                placeholder: "http://127.0.0.1:8080";
+                mono: true;
+                enabled: !root.locked;
+                committed(t) => {
+                    if t != root.net.proxy-url {
+                        Bus.set(root.k + ".proxy_url", t);
+                    }
+                }
+            }
+        }
+        if root.net.proxy-url != "": Row {
+            label: "Proxied ports";
+            tip: "The guest's TCP ports that go to the proxy; the rest goes straight out.";
+            key: "proxy.ports";
+            Segmented {
+                width: 200px;
+                options: ["80, 443", "All", "Custom"];
+                tips: ["Web traffic only", "Every TCP port", "The ports listed"];
+                selected: root.net.proxy-ports;
+                enabled: !root.locked;
+                changed(i) => { Bus.set(root.k + ".proxy_ports", i); }
+            }
+        }
+        if root.net.proxy-url != "" && root.net.proxy-ports == 2: Row {
+            label: "Ports";
+            tip: "Comma-separated, up to 64.";
+            key: "proxy.ports";
+            Field {
+                width: 200px;
+                text: root.net.proxy-list;
+                placeholder: "80,443,8443";
+                mono: true;
+                enabled: !root.locked;
+                committed(t) => {
+                    if t != root.net.proxy-list {
+                        Bus.set(root.k + ".proxy_list", t);
+                    }
+                }
+            }
+        }
     }
     if root.net.mode == 1: Row {
         label: "Host interface";

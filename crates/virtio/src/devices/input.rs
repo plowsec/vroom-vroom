@@ -34,8 +34,18 @@ pub const ABS_MT_POSITION_Y: u16 = 0x36;
 pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 pub const INPUT_PROP_DIRECT: u16 = 1;
 pub const ABS_MAX: u32 = 32767;
-/// Touch slots the touchscreen offers (the host uses the first).
+/// Touch slots the touchscreen offers: 0 is the pointer's finger, the
+/// others the host's gestures (scroll, pinch).
 pub const TOUCH_SLOTS: u32 = 10;
+/// Keys past the first 248 the keyboard has: KEY_APPSELECT (Android's
+/// recent apps).
+pub const KEY_APPSELECT: u16 = 0x244;
+const KEYS_EXTRA: [u16; 1] = [KEY_APPSELECT];
+
+/// Whether the keyboard has this key (the rest are dropped).
+pub fn keyboard_has(code: u16) -> bool {
+    (1..=248).contains(&code) || KEYS_EXTRA.contains(&code)
+}
 /// Largest tracking ID; they wrap.
 const TRACKING_ID_MAX: i32 = 0xffff;
 
@@ -124,7 +134,7 @@ impl Input {
                 [0x06u16, self.vendor, product, 1].iter().flat_map(|v| v.to_le_bytes()).collect()
             }
             (CFG_EV_BITS, InputKind::Keyboard) => match self.subsel as u16 {
-                EV_KEY => bits(&(1u16..=248).collect::<Vec<_>>()),
+                EV_KEY => bits(&(1u16..=248).chain(KEYS_EXTRA).collect::<Vec<_>>()),
                 // Non-empty = "kernel, do autorepeat for me".
                 EV_REP => vec![1],
                 _ => vec![],
@@ -158,60 +168,102 @@ fn absinfo(min: u32, max: u32) -> Vec<u8> {
     [min, max, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// The viewer's pointer as one finger on the touchscreen: left button
-/// down = finger down, moves while down = drag, up = lift. Moves with no
-/// finger down only remember where it is. Multitouch type B (slot 0) and
-/// single-touch (BTN_TOUCH, ABS_X/Y) events together.
+/// Fingers on the touchscreen. Finger 0 is the viewer's pointer: left
+/// button down = finger down, moves while down = drag, up = lift; moves
+/// with no finger down only remember where it is. The others (1..) are
+/// the host's gestures, placed directly. Multitouch type B (a slot per
+/// finger), plus single-touch (BTN_TOUCH while any is down, ABS_X/Y).
 #[derive(Debug, Default)]
 pub struct Touch {
-    down: bool,
-    at: (i32, i32),
+    /// Where each finger is (or the pointer was), and whether it is down.
+    at: [(i32, i32); TOUCH_SLOTS as usize],
+    down: [bool; TOUCH_SLOTS as usize],
     next_id: i32,
 }
 
+fn clamp_abs(v: u16) -> i32 {
+    i32::from(v).min(ABS_MAX as i32)
+}
+
 impl Touch {
-    /// The pointer is at `x`, `y` (0..=ABS_MAX).
-    pub fn moved(&mut self, x: u16, y: u16) -> Vec<[u8; 8]> {
-        let at = (i32::from(x).min(ABS_MAX as i32), i32::from(y).min(ABS_MAX as i32));
-        if at == self.at && self.down {
-            return Vec::new();
-        }
-        self.at = at;
-        if !self.down {
-            return Vec::new();
-        }
-        vec![
-            event(EV_ABS, ABS_MT_SLOT, 0),
-            event(EV_ABS, ABS_MT_POSITION_X, at.0),
-            event(EV_ABS, ABS_MT_POSITION_Y, at.1),
-            event(EV_ABS, ABS_X, at.0),
-            event(EV_ABS, ABS_Y, at.1),
-            event(EV_SYN, 0, 0),
-        ]
+    fn any_down(&self) -> bool {
+        self.down.iter().any(|d| *d)
     }
 
-    /// The finger goes down (`true`) or up where the pointer is.
+    /// Finger `slot` is at `at`, going down, moving or lifting: its events,
+    /// without the SYN.
+    fn put(&mut self, slot: usize, at: (i32, i32), down: bool, out: &mut Vec<[u8; 8]>) {
+        let was = self.down[slot];
+        if !was && !down {
+            self.at[slot] = at;
+            return;
+        }
+        if was && down && self.at[slot] == at {
+            return;
+        }
+        let before = self.any_down();
+        self.at[slot] = at;
+        self.down[slot] = down;
+        out.push(event(EV_ABS, ABS_MT_SLOT, slot as i32));
+        match (was, down) {
+            (false, true) => {
+                let id = self.next_id;
+                self.next_id = (id + 1) & TRACKING_ID_MAX;
+                out.push(event(EV_ABS, ABS_MT_TRACKING_ID, id));
+                out.push(event(EV_ABS, ABS_MT_POSITION_X, at.0));
+                out.push(event(EV_ABS, ABS_MT_POSITION_Y, at.1));
+            }
+            (true, true) => {
+                out.push(event(EV_ABS, ABS_MT_POSITION_X, at.0));
+                out.push(event(EV_ABS, ABS_MT_POSITION_Y, at.1));
+            }
+            _ => out.push(event(EV_ABS, ABS_MT_TRACKING_ID, -1)),
+        }
+        let after = self.any_down();
+        if before != after {
+            out.push(event(EV_KEY, BTN_TOUCH, after as i32));
+        }
+        if down {
+            out.push(event(EV_ABS, ABS_X, at.0));
+            out.push(event(EV_ABS, ABS_Y, at.1));
+        }
+    }
+
+    fn syn(mut out: Vec<[u8; 8]>) -> Vec<[u8; 8]> {
+        if !out.is_empty() {
+            out.push(event(EV_SYN, 0, 0));
+        }
+        out
+    }
+
+    /// The pointer is at `x`, `y` (0..=ABS_MAX).
+    pub fn moved(&mut self, x: u16, y: u16) -> Vec<[u8; 8]> {
+        let mut out = Vec::new();
+        self.put(0, (clamp_abs(x), clamp_abs(y)), self.down[0], &mut out);
+        Self::syn(out)
+    }
+
+    /// The pointer's finger goes down (`true`) or up where the pointer is.
     pub fn press(&mut self, down: bool) -> Vec<[u8; 8]> {
-        if down == self.down {
+        if down == self.down[0] {
             return Vec::new();
         }
-        self.down = down;
-        if down {
-            let id = self.next_id;
-            self.next_id = (id + 1) & TRACKING_ID_MAX;
-            vec![
-                event(EV_ABS, ABS_MT_SLOT, 0),
-                event(EV_ABS, ABS_MT_TRACKING_ID, id),
-                event(EV_ABS, ABS_MT_POSITION_X, self.at.0),
-                event(EV_ABS, ABS_MT_POSITION_Y, self.at.1),
-                event(EV_KEY, BTN_TOUCH, 1),
-                event(EV_ABS, ABS_X, self.at.0),
-                event(EV_ABS, ABS_Y, self.at.1),
-                event(EV_SYN, 0, 0),
-            ]
-        } else {
-            vec![event(EV_ABS, ABS_MT_SLOT, 0), event(EV_ABS, ABS_MT_TRACKING_ID, -1), event(EV_KEY, BTN_TOUCH, 0), event(EV_SYN, 0, 0)]
+        let mut out = Vec::new();
+        self.put(0, self.at[0], down, &mut out);
+        Self::syn(out)
+    }
+
+    /// Other fingers (`slot` 1..TOUCH_SLOTS), all in one report: where
+    /// each is and whether it is down. Out of range slots are ignored.
+    pub fn fingers(&mut self, f: &[(u8, u16, u16, bool)]) -> Vec<[u8; 8]> {
+        let mut out = Vec::new();
+        for &(slot, x, y, down) in f {
+            let slot = slot as usize;
+            if (1..TOUCH_SLOTS as usize).contains(&slot) {
+                self.put(slot, (clamp_abs(x), clamp_abs(y)), down, &mut out);
+            }
         }
+        Self::syn(out)
     }
 }
 
@@ -463,5 +515,63 @@ mod tests {
         assert_eq!(t.press(true)[1], ev(EV_ABS, ABS_MT_TRACKING_ID, 0));
         // Encoding: type, code, value, little endian.
         assert_eq!(ev(EV_ABS, ABS_MT_TRACKING_ID, -1), [3, 0, 0x39, 0, 0xff, 0xff, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn gesture_fingers_share_one_report() {
+        let ev = |t: u16, c: u16, v: i32| event(t, c, v);
+        let syn = ev(EV_SYN, 0, 0);
+        let mut t = Touch::default();
+        // Two fingers down at once (a pinch): one BTN_TOUCH, one SYN.
+        assert_eq!(
+            t.fingers(&[(1, 10, 20, true), (2, 30, 40, true)]),
+            vec![
+                ev(EV_ABS, ABS_MT_SLOT, 1),
+                ev(EV_ABS, ABS_MT_TRACKING_ID, 0),
+                ev(EV_ABS, ABS_MT_POSITION_X, 10),
+                ev(EV_ABS, ABS_MT_POSITION_Y, 20),
+                ev(EV_KEY, BTN_TOUCH, 1),
+                ev(EV_ABS, ABS_X, 10),
+                ev(EV_ABS, ABS_Y, 20),
+                ev(EV_ABS, ABS_MT_SLOT, 2),
+                ev(EV_ABS, ABS_MT_TRACKING_ID, 1),
+                ev(EV_ABS, ABS_MT_POSITION_X, 30),
+                ev(EV_ABS, ABS_MT_POSITION_Y, 40),
+                ev(EV_ABS, ABS_X, 30),
+                ev(EV_ABS, ABS_Y, 40),
+                syn
+            ]
+        );
+        // One moves, one stays: only the mover.
+        let e = t.fingers(&[(1, 11, 20, true), (2, 30, 40, true)]);
+        assert_eq!(e[0], ev(EV_ABS, ABS_MT_SLOT, 1));
+        assert!(!e.contains(&ev(EV_ABS, ABS_MT_SLOT, 2)));
+        // One lifts: the screen is still touched.
+        let e = t.fingers(&[(1, 11, 20, false)]);
+        assert_eq!(e, vec![ev(EV_ABS, ABS_MT_SLOT, 1), ev(EV_ABS, ABS_MT_TRACKING_ID, -1), syn]);
+        // The last lifts: BTN_TOUCH 0.
+        assert_eq!(t.fingers(&[(2, 30, 40, false)]), vec![ev(EV_ABS, ABS_MT_SLOT, 2), ev(EV_ABS, ABS_MT_TRACKING_ID, -1), ev(EV_KEY, BTN_TOUCH, 0), syn]);
+        // Slot 0 is the pointer's; slots past the last don't exist.
+        assert!(t.fingers(&[(0, 1, 1, true), (TOUCH_SLOTS as u8, 1, 1, true)]).is_empty());
+        assert!(t.fingers(&[(3, 1, 1, false)]).is_empty(), "lifting a finger that isn't down: nothing");
+        // The pointer's finger and a gesture finger: BTN_TOUCH stays until both are up.
+        t.moved(5, 5);
+        t.press(true);
+        t.fingers(&[(1, 9, 9, true)]);
+        assert!(!t.press(false).contains(&ev(EV_KEY, BTN_TOUCH, 0)));
+        assert!(t.fingers(&[(1, 9, 9, false)]).contains(&ev(EV_KEY, BTN_TOUCH, 0)));
+    }
+
+    #[test]
+    fn the_keyboard_has_androids_keys() {
+        let (a, _b) = StdUnixDatagram::pair().unwrap();
+        let mut k = Input::new(InputKind::Keyboard, a);
+        let keys = read(&mut k, CFG_EV_BITS, EV_KEY);
+        // BACK, HOMEPAGE, MENU, POWER, VOLUMEDOWN, VOLUMEUP, APPSELECT.
+        for c in [158u16, 172, 139, 116, 114, 115, KEY_APPSELECT] {
+            assert!(has(&keys, c) && keyboard_has(c), "key {c}");
+        }
+        assert!(keys.len() <= 128, "fits the config space");
+        assert!(!keyboard_has(0) && !keyboard_has(249) && !keyboard_has(0x2ff));
     }
 }

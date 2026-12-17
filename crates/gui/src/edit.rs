@@ -6,9 +6,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
-use vroom_config::{OpenglHost, 
+use vroom_config::{NetProxy, OpenglHost, ProxyPorts,
     Boot, Disk, DiskBus, DiskFormat, DiskSync, Gateway, GatewayForward, GatewayTo6, GatewayWan, GuestOs, Gpu, Net, NetKind, PortForward, Serial, Share, Transport, Usb, VmConfig,
 };
+
+/// A new proxy's address: Burp's and mitmproxy's usual listener.
+pub const DEFAULT_PROXY: &str = "http://127.0.0.1:8080";
 
 fn bool_of(v: &str) -> Result<bool, String> {
     match v {
@@ -202,6 +205,44 @@ pub fn set(c: &mut VmConfig, key: &str, v: &str, default_iface: Option<&str>) ->
                 "block" => n.block_private = bool_of(v)?,
                 "connected" => n.connected = bool_of(v)?,
                 "mac" => n.mac = Some(v.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()),
+                // The intercepting proxy (NAT). On without one: Burp's
+                // usual address. An empty URL drops it.
+                "proxy" => {
+                    let on = bool_of(v)?;
+                    match &mut n.proxy {
+                        Some(p) => p.enabled = on,
+                        None if on => n.proxy = Some(NetProxy::new(DEFAULT_PROXY)),
+                        None => {}
+                    }
+                }
+                "proxy_url" => {
+                    let url = v.trim();
+                    if url.is_empty() {
+                        n.proxy = None;
+                    } else {
+                        vroom_config::proxy_addr(url).map_err(|e| e.to_string())?;
+                        match &mut n.proxy {
+                            Some(p) => p.url = url.to_string(),
+                            None => n.proxy = Some(NetProxy::new(url)),
+                        }
+                    }
+                }
+                // 0: 80 and 443, 1: all, 2: a list (80, 443 and 8443 to start).
+                "proxy_ports" => {
+                    let p = n.proxy.as_mut().ok_or("set the proxy's address first")?;
+                    p.ports = match choice(v, 3, "proxy ports")? {
+                        0 => ProxyPorts::default(),
+                        1 => ProxyPorts::All,
+                        _ => match &p.ports {
+                            ProxyPorts::List(l) if *l != [80, 443] => ProxyPorts::List(l.clone()),
+                            _ => ProxyPorts::List(vec![80, 443, 8443]),
+                        },
+                    }
+                }
+                "proxy_list" => {
+                    let p = n.proxy.as_mut().ok_or("set the proxy's address first")?;
+                    p.ports = ProxyPorts::parse(v).map_err(|e| e.to_string())?;
+                }
                 _ => return Err(format!("unknown setting {key}")),
             }
         }
@@ -928,6 +969,10 @@ gpu = "virtio2d"
         ("net.0.block", "true"),
         ("net.0.connected", "false"),
         ("net.0.mac", "52:54:00:aa:bb:cc"),
+        ("net.0.proxy_url", "http://127.0.0.1:8081"),
+        ("net.0.proxy_ports", "2"),
+        ("net.0.proxy_list", "443,8443"),
+        ("net.0.proxy", "false"),
         ("share.0.tag", "work"),
         ("share.0.writable", "true"),
         ("audio", "true"),
@@ -1051,6 +1096,37 @@ gpu = "virtio2d"
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn the_proxy_from_the_settings() {
+        // On with none: the usual address, written as a plain string.
+        let (t, c) = edit(|c| set(c, "net.0.proxy", "true", None).unwrap());
+        assert!(t.contains("proxy = \"http://127.0.0.1:8080\"") && t.contains("# system disk"), "{t}");
+        assert_eq!(c.nets[0].proxy, Some(NetProxy::new(DEFAULT_PROXY)));
+        // All ports, then off: the table form, the address kept.
+        let (t, c) = edit(|c| {
+            set(c, "net.0.proxy_url", "http://10.0.0.5:8080", None).unwrap();
+            set(c, "net.0.proxy_ports", "1", None).unwrap();
+            set(c, "net.0.proxy", "false", None).unwrap();
+        });
+        let p = c.nets[0].proxy.clone().unwrap();
+        assert!(!p.enabled && p.ports == ProxyPorts::All && p.url == "http://10.0.0.5:8080", "{t}");
+        // A list; back to the default; an empty URL drops it.
+        let mut c = VmConfig::from_toml(FILE).unwrap();
+        assert!(set(&mut c, "net.0.proxy_ports", "1", None).is_err(), "no proxy yet");
+        set(&mut c, "net.0.proxy_url", "http://127.0.0.1:8080", None).unwrap();
+        set(&mut c, "net.0.proxy_ports", "2", None).unwrap();
+        assert_eq!(c.nets[0].proxy.as_ref().unwrap().ports, ProxyPorts::List(vec![80, 443, 8443]));
+        set(&mut c, "net.0.proxy_list", "8443, 443", None).unwrap();
+        assert_eq!(c.nets[0].proxy.as_ref().unwrap().ports, ProxyPorts::List(vec![8443, 443]));
+        set(&mut c, "net.0.proxy_ports", "2", None).unwrap();
+        assert_eq!(c.nets[0].proxy.as_ref().unwrap().ports, ProxyPorts::List(vec![8443, 443]), "custom keeps its list");
+        set(&mut c, "net.0.proxy_ports", "0", None).unwrap();
+        assert_eq!(c.nets[0].proxy.as_ref().unwrap().ports, ProxyPorts::default());
+        assert!(set(&mut c, "net.0.proxy_url", "https://x:1", None).is_err());
+        set(&mut c, "net.0.proxy_url", " ", None).unwrap();
+        assert_eq!(c.nets[0].proxy, None);
     }
 
     #[test]

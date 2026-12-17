@@ -77,6 +77,53 @@ Numbers (vs the QEMU reference, same artifacts, same Mac):
 | integer loop, same C code, ms (Mac native: 2296-2335) | 2305-2323 | |
 | Settings scrolled 20 times (`dumpsys gfxinfo`) | 401 frames, 0 janky, p50 5 ms, p99 14 ms | |
 
+## The window
+
+`vroom-gui VM.toml`: phone-shaped, buttons in a rail on the right. Android windows only; other guests' windows are unchanged.
+
+| Button / input | Does | Mac shortcut |
+|---|---|---|
+| Power | screen off/on (`KEY_POWER`) | ⌘P |
+| Vol+ / Vol− | `KEY_VOLUMEUP` / `KEY_VOLUMEDOWN` | ⌘= / ⌘- (⌘↑ / ⌘↓) |
+| Screenshot | PNG of the screen to `~/Desktop/VM-YYYYMMDD-HHMMSS.png` (`VROOM_SCREENSHOTS=DIR`: elsewhere) | ⌘S |
+| Back | `KEY_BACK` | Esc, ⌘⌫, right click |
+| Home | `KEY_HOMEPAGE` | ⌘⇧H |
+| Recents | `KEY_APPSELECT` | ⌘O |
+| Menu | `KEY_MENU` | ⌘M |
+| copy / paste / cut / all / undo | Ctrl+key in Android | ⌘C ⌘V ⌘X ⌘A ⌘Z |
+| Shut down (bar) | Android's power menu (Power + Vol+) | |
+| click / drag | finger 0: tap / swipe | |
+| wheel, two-finger scroll | a finger drag: the list moves exactly as far as the fingers (8 dp slop skipped), no fling of its own, no tap | |
+| ⌘ + drag | pinch: two fingers, the pointer and its mirror through the screen's centre (away: zoom in) | |
+
+⌘ itself never reaches Android. The ⌘K palette lists the same actions ("Back: VM", "Proxy: VM"...).
+
+Drops on the window:
+
+| Dropped | Becomes |
+|---|---|
+| one PNG/JPEG | the camera's picture (`vroom android camera VM image`); toast with a thumbnail |
+| `.apk` (one, or one app's split APKs) | `vroom android install`; adb's `Failure [...]` on error |
+| `.cer .crt .der .pem` | asks, then `vroom android ca install` (system CA) |
+| anything else, several pictures | `vroom android push` to `/sdcard/Download/` |
+
+Jobs run one at a time, off the UI thread, with a timeout; the pill shows what runs. The CLI is the `vroom` next to `vroom-gui` (`VROOM_CLI`: another).
+
+Bar:
+
+| Button | |
+|---|---|
+| Proxy | dim: off; amber dot: on, nothing yet; green dot: intercepting; red with a word: failing (`unreachable`, `refused`, `cert rejected`, `upstream`, `TLS failed`, `restart VM`). Popover: address, on/off, ports (80+443 / all / custom), Check (proxy doctor from the Mac), Trust the proxy's CA in Android (`vroom android pentest VM --json`), recent trouble by cause with a hint. Writes every NAT adapter's `proxy` in the VM file, applies it live |
+| Camera | source (off / picture + thumbnail / Mac camera), whether an app reads it (red dot); Choose picture..., Paste picture, This Mac's camera (if `[virtual_camera] mac`), Off |
+
+The settings page has the same proxy fields per NAT adapter (Network).
+
+Limits:
+
+- A proxy on this Mac's 127.0.0.1 needs its port in the VM file at start (the VMM's sandbox); another port says "restart VM".
+- No rotation (see Known issues). No hover/mouse cursor in Android: the pointer is a finger.
+- Scroll over a list that is already at its end can show Android's overscroll glow.
+
 ## Google Play services
 
 MindTheGapps (Play services, Play Store, GSF) put into a userdebug VM's overlayfs over adb. `adb root` and SELinux enforcing stay.
@@ -454,7 +501,7 @@ Pentest limits:
 | proxies | tested with mitmproxy 8.1.1 only; Burp untested (same CONNECT and `http://burp/cert` paths) |
 | pinning | the system CA doesn't beat certificate pinning: Frida/objection or a patched APK |
 
-- No vroom agent: no `vroom guest`, the screen stays `[display]` size (no rotation to the window). Clipboard: through adb, see [Clipboard](#clipboard).
+- No vroom agent: no `vroom guest`, the screen stays `[display]` size. No rotation: it needs Android's `user_rotation`, the picture turned in both the window and its GPU layer, and the touch axes remapped; not done. Clipboard: through adb, see [Clipboard](#clipboard).
 - The window's Shut down opens the power menu; a scripted shutdown needs adb (`reboot -p`).
 - Lock screen after boot: swipe up (no PIN). `adb shell locksettings set-disabled true` drops it.
 - Microphone (`[audio] input`) untested.

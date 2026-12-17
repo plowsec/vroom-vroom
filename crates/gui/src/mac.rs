@@ -144,3 +144,32 @@ fn stderr_is_dev_null() -> bool {
             && a.st_rdev == b.st_rdev
     }
 }
+
+/// The Mac clipboard's picture, as PNG (a TIFF one is converted). With
+/// `png` false only whether there is one (an empty Vec).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn pasteboard_image(png: bool) -> Option<Vec<u8>> {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeTIFF};
+    use objc2_foundation::NSDictionary;
+    // SAFETY: AppKit's pasteboard, on the main thread (the UI's); the
+    // type names are AppKit's constants.
+    unsafe {
+        let pb = NSPasteboard::generalPasteboard();
+        let types = pb.types()?;
+        let has = |t: &objc2_foundation::NSString| types.iter().any(|x| x.isEqualToString(t));
+        let (is_png, is_tiff) = (has(NSPasteboardTypePNG), has(NSPasteboardTypeTIFF));
+        if !png {
+            return (is_png || is_tiff).then(Vec::new);
+        }
+        if is_png {
+            if let Some(d) = pb.dataForType(NSPasteboardTypePNG) {
+                return Some(d.to_vec());
+            }
+        }
+        let d = pb.dataForType(NSPasteboardTypeTIFF)?;
+        let rep = NSBitmapImageRep::imageRepWithData(&d)?;
+        let out = rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())?;
+        Some(out.to_vec())
+    }
+}

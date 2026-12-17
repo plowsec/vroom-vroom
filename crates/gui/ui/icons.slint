@@ -64,6 +64,14 @@ export global Icons {
     out property <image> warning: @image-url("icons/warning.svg");
     out property <image> window: @image-url("icons/window.svg");
     out property <image> x: @image-url("icons/x.svg");
+    out property <image> image: @image-url("icons/image.svg");
+    out property <image> phone-back: @image-url("icons/phone-back.svg");
+    out property <image> phone-home: @image-url("icons/phone-home.svg");
+    out property <image> phone-recents: @image-url("icons/phone-recents.svg");
+    out property <image> proxy: @image-url("icons/proxy.svg");
+    out property <image> screenshot: @image-url("icons/screenshot.svg");
+    out property <image> volume-up: @image-url("icons/volume-up.svg");
+    out property <image> volume-down: @image-url("icons/volume-down.svg");
 
     public pure function os(name: string) -> image {
         if name == "windows" { return os-windows; }
@@ -78,6 +86,14 @@ export global Icons {
     public pure function by-name(name: string) -> image {
         if name == "arrow-right" { return arrow-right; }
         if name == "broom" { return broom; }
+        if name == "image" { return image; }
+        if name == "phone-back" { return phone-back; }
+        if name == "phone-home" { return phone-home; }
+        if name == "phone-recents" { return phone-recents; }
+        if name == "proxy" { return proxy; }
+        if name == "screenshot" { return screenshot; }
+        if name == "volume-up" { return volume-up; }
+        if name == "volume-down" { return volume-down; }
         if name == "camera" { return camera; }
         if name == "check" { return check; }
         if name == "chevron-down" { return chevron-down; }

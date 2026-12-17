@@ -536,6 +536,21 @@ pub enum ToVmm {
     /// The virtual camera's picture (`[virtual_camera]`): the VMM answers
     /// with `ToViewer::CameraState`.
     Camera(CameraCmd),
+    /// Touchscreen (Android): gesture fingers other than the pointer's
+    /// (which is finger 0), in one report: finger 1..TOUCH_FINGERS, where
+    /// (0..=POINTER_MAX), down or lifted.
+    Touch(Vec<TouchPoint>),
+}
+
+/// Fingers a touchscreen takes (`ToVmm::Touch` uses 1..).
+pub const TOUCH_FINGERS: u8 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchPoint {
+    pub finger: u8,
+    pub x: u16,
+    pub y: u16,
+    pub down: bool,
 }
 
 fn frame(ty: u8, payload: &[u8]) -> Vec<u8> {
@@ -861,6 +876,16 @@ impl ToVmm {
             }
             ToVmm::NetRemove { nic } => frame(96, &[*nic]),
             ToVmm::Proxy(j) => frame(150, j.as_bytes()),
+            ToVmm::Touch(pts) => {
+                let mut p = Vec::with_capacity(pts.len() * 6);
+                for t in pts {
+                    p.push(t.finger);
+                    p.extend_from_slice(&t.x.to_le_bytes());
+                    p.extend_from_slice(&t.y.to_le_bytes());
+                    p.push(t.down as u8);
+                }
+                frame(160, &p)
+            }
         }
     }
 
@@ -1000,6 +1025,19 @@ impl ToVmm {
             96 if p.len() == 1 && (p[0] as usize) < NET_PORTS_MAX => ToVmm::NetRemove { nic: p[0] },
             150 if p.len() <= PROXY_JSON_MAX => ToVmm::Proxy(text(p)?),
             120 => ToVmm::Camera(CameraCmd::decode(p)?),
+            160 if !p.is_empty() && p.len().is_multiple_of(6) && p.len() / 6 < TOUCH_FINGERS as usize => {
+                let pts = p
+                    .chunks(6)
+                    .map(|c| {
+                        let (x, y) = (u16::from_le_bytes([c[1], c[2]]), u16::from_le_bytes([c[3], c[4]]));
+                        if !(1..TOUCH_FINGERS).contains(&c[0]) || c[5] > 1 {
+                            return Err(Error::Proto("touch"));
+                        }
+                        Ok(TouchPoint { finger: c[0], x: x.min(POINTER_MAX), y: y.min(POINTER_MAX), down: c[5] != 0 })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                ToVmm::Touch(pts)
+            }
             41 if p.len() >= 7 && (p[0] as usize) < NET_PORTS_MAX => {
                 let mut port_mac = [0u8; 6];
                 port_mac.copy_from_slice(&p[1..7]);
@@ -1250,6 +1288,25 @@ mod tests {
         }
         d.push(&frame(120, &[3, 0]));
         assert!(d.next_to_viewer().is_err(), "short state");
+    }
+
+    #[test]
+    fn touch_fingers_roundtrip_and_are_checked() {
+        let m = ToVmm::Touch(vec![TouchPoint { finger: 1, x: 5, y: POINTER_MAX, down: true }, TouchPoint { finger: 9, x: 0, y: 7, down: false }]);
+        let mut d = Decoder::default();
+        d.push(&m.encode());
+        assert_eq!(d.next_to_vmm().unwrap(), Some(m));
+        let pt = |f: u8, x: u16, down: u8| [f, x as u8, (x >> 8) as u8, 0, 0, down];
+        // Out of range coordinates are clamped.
+        d.push(&frame(160, &pt(2, u16::MAX, 1)));
+        assert_eq!(d.next_to_vmm().unwrap(), Some(ToVmm::Touch(vec![TouchPoint { finger: 2, x: POINTER_MAX, y: 0, down: true }])));
+        // Finger 0 is the pointer's; 10 is past the last; down is a bool;
+        // empty, ragged, too many.
+        let many: Vec<u8> = (0..10).flat_map(|_| pt(1, 0, 0)).collect();
+        for bad in [frame(160, &pt(0, 1, 1)), frame(160, &pt(TOUCH_FINGERS, 1, 1)), frame(160, &pt(1, 1, 2)), frame(160, &[]), frame(160, &[1, 0, 0]), frame(160, &many)] {
+            d.push(&bad);
+            assert!(d.next_to_vmm().is_err());
+        }
     }
 
     fn nat(forwards: Vec<Forward>) -> NetLive {

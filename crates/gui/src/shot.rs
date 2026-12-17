@@ -131,6 +131,24 @@ fn run(acts: Vec<String>, i: usize, out: PathBuf, delay: f64) {
                 [x1, y1, x2, y2] => crate::console::drag_any((x1, y1), (x2, y2), 12),
                 _ => eprintln!("shot: {a}: X,Y or X1,Y1,X2,Y2"),
             }
+        } else if let Some(k) = a.strip_prefix("phonekey:") {
+            crate::console::phone_key_any(k);
+        } else if let Some(p) = a.strip_prefix("vmwheel:") {
+            // vmwheel:X,Y,DX,DY,N
+            let v: Vec<f32> = p.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            if let [x, y, dx, dy, n] = v[..] {
+                crate::console::wheel_any(x, y, dx, dy, n as u32);
+            }
+        } else if let Some(p) = a.strip_prefix("vmpinch:") {
+            let v: Vec<f32> = p.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            if let [x1, y1, x2, y2] = v[..] {
+                crate::console::drag_mods_any((x1, y1), (x2, y2), 20, true);
+            }
+        } else if let Some((x, y)) = a.strip_prefix("vmrclick:").and_then(|p| p.split_once(',')) {
+            crate::console::right_click_any(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+        } else if let Some(p) = a.strip_prefix("vmhover:").or_else(|| a.strip_prefix("vmdrop:")) {
+            let paths: Vec<PathBuf> = p.split('|').map(PathBuf::from).collect();
+            crate::console::drop_any(&paths, a.starts_with("vmdrop:"));
         } else if let Some(p) = a.strip_prefix("shot:") {
             picture(&PathBuf::from(p));
         } else if let Some(p) = a.strip_prefix("libshot:") {

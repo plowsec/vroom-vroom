@@ -585,14 +585,16 @@ impl TouchPipe {
         TouchPipe { sock, touch: Mutex::default() }
     }
 
-    /// Left button = finger; the other buttons and the wheel do nothing
-    /// (a wheel made into swipes would fling: Android takes speed from
-    /// a few points).
+    /// Left button = finger 0; `Touch` places the viewer's gesture
+    /// fingers (it makes scrolls and pinches of them). The other buttons
+    /// and the wheel do nothing (a wheel made into swipes here would
+    /// fling: Android takes speed from a few points).
     fn handle(&self, m: &ToVmm) {
         let mut t = self.touch.lock().unwrap_or_else(|e| e.into_inner());
-        let evs = match *m {
-            ToVmm::Pointer { x, y } => t.moved(x, y),
-            ToVmm::Button { code: ev::BTN_LEFT, down } => t.press(down),
+        let evs = match m {
+            ToVmm::Pointer { x, y } => t.moved(*x, *y),
+            ToVmm::Button { code: ev::BTN_LEFT, down } => t.press(*down),
+            ToVmm::Touch(pts) => t.fingers(&pts.iter().map(|p| (p.finger, p.x, p.y, p.down)).collect::<Vec<_>>()),
             _ => return,
         };
         drop(t);
@@ -1006,13 +1008,13 @@ fn handle(
         usb.lock().unwrap_or_else(|e| e.into_inner()).input(ev);
         return;
     }
-    if let (Some(t), ToVmm::Pointer { .. } | ToVmm::Button { .. } | ToVmm::Wheel { .. }) = (&input.touch, &m) {
+    if let (Some(t), ToVmm::Pointer { .. } | ToVmm::Button { .. } | ToVmm::Wheel { .. } | ToVmm::Touch(_)) = (&input.touch, &m) {
         t.handle(&m);
         return;
     }
     match m {
         ToVmm::Key { code, down } => {
-            if code < 249 {
+            if ev::keyboard_has(code) {
                 send_events(input.kbd.as_ref(), &[event(ev::EV_KEY, code, down as i32), syn]);
             }
         }
@@ -1069,6 +1071,8 @@ fn handle(
         | ToVmm::Proxy(_)
         | ToVmm::Surfaces(_)
         | ToVmm::AgentUpdate => {}
+        // Only a touchscreen has gesture fingers.
+        ToVmm::Touch(_) => {}
         ToVmm::Coherence(on) => agent.send(AgentCmd::Coherence(on)),
         ToVmm::Window { id, op } => agent.send(AgentCmd::Window { id, op }),
         ToVmm::DragOut { id, end: false } => agent.send(AgentCmd::DragOut { id }),
@@ -1185,6 +1189,19 @@ mod tests {
         go(ToVmm::Key { code: 30, down: true });
         let mut b = [0u8; 64];
         assert_eq!(kbd_guest.recv(&mut b).unwrap(), 16);
+        // Recent apps (past the first 248 keys) types too; unknown keys don't.
+        go(ToVmm::Key { code: ev::KEY_APPSELECT, down: true });
+        assert_eq!(kbd_guest.recv(&mut b).unwrap(), 16);
+        assert_eq!(u16::from_le_bytes([b[2], b[3]]), ev::KEY_APPSELECT);
+        kbd_guest.set_nonblocking(true).unwrap();
+        go(ToVmm::Key { code: 0x2ff, down: true });
+        assert!(kbd_guest.recv(&mut b).is_err());
+        // Gesture fingers: two down in one report.
+        use vroom_display::TouchPoint;
+        go(ToVmm::Touch(vec![TouchPoint { finger: 1, x: 1, y: 2, down: true }, TouchPoint { finger: 2, x: 3, y: 4, down: true }]));
+        let two = got();
+        assert!(two.contains(&event(ev::EV_ABS, ev::ABS_MT_SLOT, 1)) && two.contains(&event(ev::EV_ABS, ev::ABS_MT_SLOT, 2)));
+        assert_eq!(two.iter().filter(|e| **e == event(ev::EV_SYN, 0, 0)).count(), 1);
     }
 
     #[test]
