@@ -20,6 +20,7 @@
 //! transport and buffer window, a V4L2 stateful encoder in front, an
 //! encoder helper behind.
 
+pub mod cam;
 mod enc;
 pub mod v4l2;
 
