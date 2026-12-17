@@ -868,7 +868,7 @@ pub(crate) fn build(
     }
     // vroom's files on the device and its init script's bootconfig key
     // (android::Provision): the kernel log port watches init for it.
-    let provision = android.then(|| crate::android::Provision::new(&env.state_dir, events.clone(), config.virtual_camera.is_some()));
+    let provision = android.then(|| crate::android::Provision::new(&env.state_dir, events.clone()));
     if android {
         // hvc0.. (kernel log, logcat...): see android::HVC.
         board.add_virtio(Box::new(Console::with_ports(crate::android::hvc_ports(&env.state_dir, provision.clone())?)?))?;

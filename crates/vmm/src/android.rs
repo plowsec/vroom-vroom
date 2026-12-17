@@ -27,17 +27,13 @@ pub enum HvcRole {
     Null,
     /// Answered by a [`Responder`] thread.
     Answer(Answerer),
-    /// Android's `console` service (a shell; userdebug) when the VMM sets
-    /// `androidboot.console` ([`Provision`] with a camera): see [`Console`].
-    /// Else as `Null`.
-    Console,
 }
 
 /// hvcN: (Cuttlefish's use of it, what vroom does with it). To serve a
 /// port later (keymint, gatekeeper...), give it an [`Answerer`].
 pub const HVC: [(&str, HvcRole); HVC_PORTS] = [
     ("kernel log", HvcRole::Log("kernel.log")),
-    ("serial console", HvcRole::Console),
+    ("serial console", HvcRole::Null),
     ("logcat", HvcRole::Log("logcat.log")),
     ("keymaster", HvcRole::Null),
     ("gatekeeper", HvcRole::Null),
@@ -81,24 +77,12 @@ pub fn log_dir(state_dir: &Path) -> PathBuf {
 pub fn hvc_ports(state_dir: &Path, watch: Option<Arc<Provision>>) -> Result<Vec<PortSpec>> {
     let dir = log_dir(state_dir);
     crate::state::hostile::ensure_dir(&dir, 0o700).map_err(|e| Error::Setup(format!("{}: {e}", dir.display())))?;
-    let mut kernel = watch.clone();
+    let mut watch = watch;
     HVC.iter()
         .enumerate()
         .map(|(i, (_, role))| {
             let sink = match role {
                 HvcRole::Null => Sink::Null,
-                HvcRole::Console => match &watch {
-                    Some(p) if p.camera => {
-                        let (host, dev) = UnixStream::pair().map_err(|e| Error::Setup(format!("hvc{i}: {e}")))?;
-                        let c = Console { p: p.clone(), tail: Vec::new() };
-                        std::thread::Builder::new()
-                            .name(format!("hvc{i}"))
-                            .spawn(move || c.serve(host))
-                            .map_err(|e| Error::Setup(format!("hvc{i}: {e}")))?;
-                        Sink::Pipe(dev)
-                    }
-                    _ => Sink::Null,
-                },
                 HvcRole::Answer(a) => {
                     let (host, dev) = UnixStream::pair().map_err(|e| Error::Setup(format!("hvc{i}: {e}")))?;
                     let mut r = Responder::new(*a);
@@ -111,7 +95,7 @@ pub fn hvc_ports(state_dir: &Path, watch: Option<Arc<Provision>>) -> Result<Vec<
                 HvcRole::Log(name) => {
                     let p = dir.join(name);
                     let f = open_log(&p).map_err(|e| Error::Setup(format!("{}: {e}", p.display())))?;
-                    match (i, kernel.take()) {
+                    match (i, watch.take()) {
                         (0, Some(w)) => {
                             let (host, dev) = UnixStream::pair().map_err(|e| Error::Setup(format!("hvc{i}: {e}")))?;
                             let len = f.metadata().map_err(|e| Error::Setup(format!("{}: {e}", p.display())))?.len();
@@ -129,49 +113,6 @@ pub fn hvc_ports(state_dir: &Path, watch: Option<Arc<Provision>>) -> Result<Vec<
             Ok(PortSpec::console(sink))
         })
         .collect()
-}
-
-/// What the console shell runs on a boot without vroom's init script (a
-/// new VM's first, a wiped `/metadata`): camera.sh's restart, as soon as
-/// the HAL and cameraserver run. adb can't do it then: adbd's TCP waits
-/// for system_server, which a hung camera holds up for ~3 min. Then the
-/// shell sleeps (no prompt: nothing more is sent until the next boot).
-/// No guest output is parsed beyond the prompt.
-const CONSOLE_HEAL: &str = "su 0 sh -c 'h=vendor.camera.provider-virtio-media; until [ \"$(getprop init.svc.$h)\" = running ] && [ \"$(getprop init.svc.cameraserver)\" = running ]; do sleep 0.2; done; sleep 1; stop cameraserver; stop $h; start $h; sleep 2; start cameraserver' </dev/null >/dev/null 2>&1; exec sleep 2147483647\n";
-
-/// hvc1: Android's console shell. At its prompt, on a boot without
-/// vroom's init script, heals the camera ([`CONSOLE_HEAL`]).
-struct Console {
-    p: Arc<Provision>,
-    tail: Vec<u8>,
-}
-
-impl Console {
-    const PROMPT: &'static [u8] = b":/ $ ";
-
-    fn serve(mut self, mut s: UnixStream) {
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = match s.read(&mut buf) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => n,
-            };
-            self.tail.extend_from_slice(&buf[..n]);
-            let hit = self.tail.windows(Self::PROMPT.len()).any(|w| w == Self::PROMPT);
-            let keep = Self::PROMPT.len() - 1;
-            if hit {
-                self.tail.clear();
-            } else if self.tail.len() > keep {
-                self.tail.drain(..self.tail.len() - keep);
-            }
-            if hit && !self.p.on() {
-                log::info!("android: first boot without vroom's init script: camera restart from the console");
-                if s.write_all(CONSOLE_HEAL.as_bytes()).is_err() {
-                    return;
-                }
-            }
-        }
-    }
 }
 
 /// The kernel log port: appended to its file as `LogFile` does (emptied
@@ -249,19 +190,16 @@ const RECOVERY: &str = "Rebooting into recovery";
 /// missing (`/metadata` wiped): else init would have no actions at all
 /// and the VM would never boot.
 pub(crate) struct Provision {
-    /// `[virtual_camera]`: the console heals the camera on boots without
-    /// the init script ([`Console`]).
-    camera: bool,
     on: std::sync::atomic::AtomicBool,
     marker: PathBuf,
     reset: std::sync::Mutex<Option<std::sync::mpsc::Sender<crate::vcpu::VmEvent>>>,
 }
 
 impl Provision {
-    pub fn new(state_dir: &Path, events: std::sync::mpsc::Sender<crate::vcpu::VmEvent>, camera: bool) -> Arc<Provision> {
+    pub fn new(state_dir: &Path, events: std::sync::mpsc::Sender<crate::vcpu::VmEvent>) -> Arc<Provision> {
         let marker = log_dir(state_dir).join("provisioned");
         let on = crate::state::hostile::plain_file(&marker);
-        Arc::new(Provision { camera, on: on.into(), marker, reset: std::sync::Mutex::new(Some(events)) })
+        Arc::new(Provision { on: on.into(), marker, reset: std::sync::Mutex::new(Some(events)) })
     }
 
     pub fn on(&self) -> bool {
@@ -597,13 +535,6 @@ impl Bootconfig {
                 }
                 text.extend_from_slice(format!("{BOOT_KEY} = {INIT_RC}\n").as_bytes());
             }
-            // The console shell on hvc1 (see Console), unless the file names one.
-            if p.camera && !String::from_utf8_lossy(&text).lines().any(|l| l.split(['=', ':']).next().map(str::trim) == Some("androidboot.console")) {
-                if !text.is_empty() && !text.ends_with(b"\n") {
-                    text.push(b'\n');
-                }
-                text.extend_from_slice(b"androidboot.console = hvc1\n");
-            }
         }
         if let Some((o, i)) = self.audio {
             audio_overrides(&mut text, o, i);
@@ -822,7 +753,7 @@ mod tests {
         // A key `vroom android ca` wrote before: taken as "the files are there".
         std::fs::write(&p, "androidboot.a = 1\nandroidboot.init_rc = /metadata/vroom/init.rc\n").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let prov = Provision::new(t.path(), tx, false);
+        let prov = Provision::new(t.path(), tx);
         assert!(!prov.on());
         let b = Bootconfig::new(&p, Some((false, false)), Some(prov.clone())).unwrap();
         assert!(prov.on());
@@ -845,7 +776,7 @@ mod tests {
         prov.installed();
         assert_eq!(count(&b.append_to(b"I").unwrap()), 1);
         let (tx, _rx) = std::sync::mpsc::channel();
-        assert!(Provision::new(t.path(), tx, false).on());
+        assert!(Provision::new(t.path(), tx).on());
     }
 
     #[test]
