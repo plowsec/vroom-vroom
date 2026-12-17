@@ -551,7 +551,7 @@ fn check_text(r: &doctor::Report) -> String {
 }
 
 /// `vroom android pentest --json`'s answer as lines: JSON lines, or an
-/// array, of steps (what/step, verdict/ok, line/text/detail, hint). Any
+/// array, of steps (what/step, verdict/ok, line/text/detail, hint/next). Any
 /// other text: its last lines.
 pub(super) fn pentest_text(s: &str) -> String {
     use serde_json::Value;
@@ -589,7 +589,7 @@ pub(super) fn pentest_text(s: &str) -> String {
             };
             let what = str_of(v, &["what", "step", "name"]);
             let line = str_of(v, &["line", "text", "detail", "message"]);
-            let hint = str_of(v, &["hint"]);
+            let hint = str_of(v, &["hint", "next"]);
             let mut l = format!("{mark} {}", clean(&[what, line].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(": ")));
             if !hint.is_empty() && mark != "✓" {
                 l.push_str(&format!(" ({})", clean(&hint)));
@@ -724,6 +724,9 @@ mod tests {
         let jl = "{\"what\":\"a\",\"verdict\":\"warn\",\"line\":\"x\"}\nnoise\n{\"what\":\"b\",\"status\":\"done\"}";
         assert_eq!(pentest_text(jl), "! a: x\n✓ b");
         assert_eq!(pentest_text("plain\ntext\n"), "plain\ntext");
+        // The shape `vroom android pentest --json` prints.
+        let real = r#"{"ok":false,"steps":[{"step":"vm","verdict":"ok","line":"runs","next":""},{"step":"store","verdict":"fail","line":"not trusted","next":"restart the VM"}]}"#;
+        assert_eq!(pentest_text(real), "✓ vm: runs\n✗ store: not trusted (restart the VM)");
         assert_eq!(pentest_text(r#"{"steps":[{"what":"z","ok":true}]}"#), "✓ z");
     }
 }
