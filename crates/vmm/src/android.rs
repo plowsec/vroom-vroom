@@ -272,20 +272,36 @@ fn provision_loop(addr: std::net::SocketAddr, p: &Provision, camera: bool) {
             said = s;
         }
     };
+    let hal = provision::CAMERA_HAL;
+    let ask = format!(
+        "cat /proc/sys/kernel/random/boot_id; getprop sys.boot_completed; getprop ro.boot.init_rc; getprop init.svc.{hal}; getprop init.svc.cameraserver"
+    );
     loop {
-        let mut d = match adb::wait_booted(addr, limits, Duration::from_secs(30)) {
+        let mut d = match adb::wait_ready(addr, limits, Duration::from_secs(30)) {
             Ok(d) => d,
             Err(_) => {
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
             }
         };
-        let boot = d.shell("cat /proc/sys/kernel/random/boot_id", limits.idle, 256).map(|o| o.stdout_text()).unwrap_or_default();
+        let st = d.shell(&ask, limits.idle, 1024).map(|o| o.stdout_text()).unwrap_or_default();
+        let st: Vec<&str> = st.lines().map(str::trim).collect();
+        let at = |i: usize| st.get(i).copied().unwrap_or("");
+        let boot = at(0).to_string();
         if boot.is_empty() {
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_secs(2));
             continue;
         }
         if boot != done {
+            // Once booted; or, on a boot without vroom's init script (the
+            // first), as soon as the camera HAL and cameraserver run: a
+            // hung camera holds the boot itself up (system_server waits on
+            // cameraserver until its watchdog fires, ~3 min).
+            let early = camera && at(2) != provision::INIT_RC && at(3) == "running" && at(4) == "running";
+            if at(1) != "1" && !early {
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
             match provision::apply(&mut d, camera) {
                 Ok(r) => {
                     p.installed();
@@ -317,12 +333,7 @@ fn provision_loop(addr: std::net::SocketAddr, p: &Provision, camera: bool) {
             std::thread::sleep(Duration::from_secs(5));
             continue;
         };
-        loop {
-            match s.read_until(Instant::now() + Duration::from_secs(30)) {
-                Ok(adb::Got::Data(_)) => {}
-                _ => break,
-            }
-        }
+        while let Ok(adb::Got::Data(_)) = s.read_until(Instant::now() + Duration::from_secs(30)) {}
     }
 }
 

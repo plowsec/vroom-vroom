@@ -160,7 +160,9 @@ Proof (build 17174557): Camera app preview shows the QR; its photo (1920x1080 JP
 
 The V4L2 HAL hangs for good if it finds its camera after cameraserver connected to it: it calls cameraserver back under its own lock, cameraserver calls in again. At boot the race is often lost (2 of 4 boots): `dumpsys media.camera` hangs, apps wait forever. Killing cameraserver alone doesn't free a hung HAL.
 
-vroom's init script ([below](#vroms-files-on-the-device)) runs `/metadata/vroom/camera.sh` whenever the HAL starts once booted (boot, crash): stop cameraserver, restart the HAL, start cameraserver 2 s later. On the first boot of a new VM (the script isn't read yet) the VMM runs it once over adb. No remount, verity on.
+A hung camera also holds the boot up: system_server's BiometricService asks cameraserver and waits until its watchdog kills system_server (~3 min, then a second try boots).
+
+vroom's init script ([below](#vroms-files-on-the-device)) runs `/metadata/vroom/camera.sh` whenever the HAL starts (boot, crash; not waiting for the boot to end): stop cameraserver, restart the HAL, start cameraserver 2 s later. On the first boot of a new VM (the script isn't read yet) the VMM runs it over adb as soon as the HAL and cameraserver run. No remount, verity on.
 
 Healed, not avoided: the module (`virtio-media.ko`, `dlkm_loader`) is loaded ~0.8 s before the HAL starts and `/dev/video1` is there, so device order or a wait on the node changes nothing; the HAL finds the camera late by itself. Holding cameraserver back until then would mean overriding its stock service definition (not tried).
 
@@ -179,14 +181,14 @@ Limits:
 
 ## vroom's files on the device
 
-The VMM keeps a few files in `/metadata/vroom` over its own adb connection, once per guest boot after `sys.boot_completed` (as root through `su 0`: adbd isn't restarted). Idempotent, versioned (`version`; rewritten only when vroom's fragments change). No remount, verity on, SELinux enforcing. userdebug builds only.
+The VMM keeps a few files in `/metadata/vroom` over its own adb connection, once per guest boot after `sys.boot_completed` (first boot with a camera: as soon as the camera services run) (as root through `su 0`: adbd isn't restarted). Idempotent, versioned (`version`; rewritten only when vroom's fragments change). No remount, verity on, SELinux enforcing. userdebug builds only.
 
 | File | What |
 |---|---|
-| `init.rc` | the stock init scripts (imports), then vroom's fragments: `ca` (`on zygote-start`: `ca.sh`), `camera` (HAL started once booted: `camera.sh`) |
+| `init.rc` | the stock init scripts (imports), then vroom's fragments: `ca` (`on zygote-start`: `ca.sh`), `camera` (HAL started: `camera.sh`) |
 | `ca.sh`, `cacerts/` | the CA overlay ([CA certificates](#ca-certificates-system-store)) |
 | `camera.sh` | [the HAL's boot race](#the-hals-boot-race-vroom-handles-it) |
-| `version` | `1` |
+| `version` | `2` |
 
 | | |
 |---|---|

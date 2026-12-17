@@ -27,7 +27,7 @@ pub const CAMERA_SH: &str = "/metadata/vroom/camera.sh";
 /// Bootconfig key that makes init read [`INIT_RC`] (`ro.boot.init_rc`).
 pub const BOOT_KEY: &str = "androidboot.init_rc";
 /// Bump when a fragment changes: devices get the new files.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// The V4L2 camera HAL's service (its APEX's rc).
 pub const CAMERA_HAL: &str = "vendor.camera.provider-virtio-media";
 /// Where the provisioning script goes for a moment (uid shell may write).
@@ -45,10 +45,12 @@ pub fn init_rc_missing_line() -> String {
 pub fn camera_sh() -> String {
     format!(
         r#"# vroom: camera HAL boot race fix (made by vroom; see docs/ANDROID.md).
-# init runs it whenever the HAL starts once booted; vroom runs it with "now"
+# init runs it whenever the HAL starts (boot, crash); vroom runs it with "now"
 # once, on the boot that installed it. Stop cameraserver, restart the HAL,
 # start cameraserver once the HAL has its camera. Our own restart of the HAL
-# starts this again: skipped once (the property).
+# starts this again: skipped once (the property). Not waiting for the boot to
+# end: a hung camera stalls system_server's start (BiometricService asks
+# cameraserver) until its watchdog kills it, ~3 minutes.
 if [ "$1" != now ]; then
   if [ "$(getprop vendor.vroom.camera_restart)" = 1 ]; then setprop vendor.vroom.camera_restart 0; exit 0; fi
   setprop vendor.vroom.camera_restart 1
@@ -82,7 +84,7 @@ pub fn fragments() -> Vec<Fragment> {
             name: "camera",
             // No dollar signs: init expands them.
             rc: format!(
-                "on property:sys.boot_completed=1 && property:init.svc.{CAMERA_HAL}=running\n    exec_background u:r:su:s0 root root -- /system/bin/sh {CAMERA_SH}\n"
+                "on property:init.svc.{CAMERA_HAL}=running\n    exec_background u:r:su:s0 root root -- /system/bin/sh {CAMERA_SH}\n"
             ),
         },
     ]
@@ -133,7 +135,7 @@ pub fn script() -> String {
              chmod 644 {path}\n"
         );
     }
-    s += &format!("echo \"vroom-provision: changed=$n active=$(getprop ro.boot.init_rc)\"\n");
+    s += "echo \"vroom-provision: changed=$n active=$(getprop ro.boot.init_rc)\"\n";
     s
 }
 
@@ -263,7 +265,7 @@ mod tests {
         // actions of the same trigger (imports are parsed after the file).
         assert!(rc.find("on zygote-start").unwrap() > rc.find("import /product/etc/init").unwrap());
         assert!(rc.contains("    exec u:r:su:s0 root root -- /system/bin/sh /metadata/vroom/ca.sh\n"));
-        assert!(rc.contains("on property:sys.boot_completed=1 && property:init.svc.vendor.camera.provider-virtio-media=running\n"));
+        assert!(rc.contains("on property:init.svc.vendor.camera.provider-virtio-media=running\n"));
         // init expands dollar signs in its own lines.
         assert!(!rc.contains('$'));
     }
