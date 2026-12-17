@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn scripts() {
         let s = script();
-        assert!(s.contains("lowerdir=$add:$d") && s.contains("for d in /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts; do") && s.contains("vroom-ct /data/misc/keychain/ct"));
+        assert!(s.contains("lowerdir=$add:$d") && s.contains("for d in /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts; do") && s.contains("ct=/data/misc/keychain/ct") && s.contains("^vroom-ct $ct "));
         assert!(s.contains("nsenter -t \"${p#/proc/}\" -m -- sh /metadata/vroom/ca.sh"));
     }
 }
