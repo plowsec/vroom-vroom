@@ -72,6 +72,10 @@ fn lock_down(cfg: &VmConfig, later_shares: &[vroom_config::Share], state_dir: &P
             p.rw_files.push(d.path.clone());
         }
     }
+    // Read again at each guest reboot (vroom_vmm::android::Bootconfig).
+    if let vroom_config::Boot::Kernel { bootconfig: Some(b), .. } = &cfg.boot {
+        p.ro_files.push(std::fs::canonicalize(b).unwrap_or_else(|_| b.clone()));
+    }
     for s in cfg.shares.iter().chain(later_shares) {
         // Rules name real paths: the share root may be a symlink.
         let real = std::fs::canonicalize(&s.path).unwrap_or_else(|_| s.path.clone());

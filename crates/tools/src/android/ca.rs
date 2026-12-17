@@ -225,11 +225,10 @@ pub fn remove(d: &mut Device, name: &str) -> adb::Result<Vec<String>> {
 /// Add (`on`) or drop `BOOT_KEY` in a VM's bootconfig file's text.
 /// Other lines stay as they are.
 pub fn boot_key(text: &str, on: bool) -> String {
-    let mut out: String = text.lines().filter(|l| l.split('=').next().map(str::trim) != Some(BOOT_KEY)).map(|l| format!("{l}\n")).collect();
+    let note = format!("# vroom android ca: init reads {INIT_RC} (stock scripts + the CAs)");
+    let mut out: String = text.lines().filter(|l| l.split('=').next().map(str::trim) != Some(BOOT_KEY) && *l != note).map(|l| format!("{l}\n")).collect();
     if on {
-        out += &format!("# vroom android ca: init reads {INIT_RC} (stock scripts + the CAs)\n{BOOT_KEY} = {INIT_RC}\n");
-    } else {
-        out = out.replace(&format!("# vroom android ca: init reads {INIT_RC} (stock scripts + the CAs)\n"), "");
+        out += &format!("{note}\n{BOOT_KEY} = {INIT_RC}\n");
     }
     out
 }

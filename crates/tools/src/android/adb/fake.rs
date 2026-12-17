@@ -12,6 +12,8 @@ pub struct Fake {
     buf: Vec<u8>,
     remote: u32,
     local: u32,
+    /// Host data that came while we waited for an OKAY.
+    early: std::collections::VecDeque<Vec<u8>>,
 }
 
 impl Fake {
@@ -41,6 +43,9 @@ impl Fake {
 
     /// The host's next data on this stream (OKAYed); None: it closed.
     pub fn read(&mut self) -> Option<Vec<u8>> {
+        if let Some(d) = self.early.pop_front() {
+            return Some(d);
+        }
         loop {
             let p = self.recv()?;
             match p.cmd {
@@ -68,6 +73,10 @@ impl Fake {
         while let Some(p) = self.recv() {
             if p.cmd == OKAY && p.arg0 == self.remote {
                 return;
+            }
+            if p.cmd == WRTE && p.arg0 == self.remote {
+                self.raw(Packet::new(OKAY, self.local, self.remote, b""));
+                self.early.push_back(p.data);
             }
         }
     }
@@ -97,7 +106,7 @@ pub fn device(hello: Hello, serve: impl FnMut(&str, &mut Fake) -> bool + Send + 
 pub fn connect(hello: Hello, mut serve: impl FnMut(&str, &mut Fake) -> bool + Send + 'static) -> (super::Result<Device>, JoinHandle<()>) {
     let (a, b) = UnixStream::pair().unwrap();
     let t = std::thread::spawn(move || {
-        let mut f = Fake { s: b, buf: Vec::new(), remote: 0, local: 0 };
+        let mut f = Fake { s: b, buf: Vec::new(), remote: 0, local: 0, early: Default::default() };
         let p = f.recv().unwrap();
         assert_eq!(p.cmd, CNXN);
         assert!(p.data.starts_with(b"host::"));
@@ -116,6 +125,7 @@ pub fn connect(hello: Hello, mut serve: impl FnMut(&str, &mut Fake) -> bool + Se
             next += 1;
             f.remote = p.arg0;
             f.local = next;
+            f.early.clear();
             let name = String::from_utf8(p.data[..p.data.len() - 1].to_vec()).unwrap();
             if !serve(&name, &mut f) {
                 f.raw(Packet::new(CLSE, 0, p.arg0, b""));

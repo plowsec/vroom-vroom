@@ -252,6 +252,61 @@ pub fn audio_overrides(text: &mut Vec<u8>, output: bool, input: bool) {
     text.extend_from_slice(line("simulate_input", !input).as_bytes());
 }
 
+/// The bootconfig appended to the initrd at each (re)boot. Read again
+/// each time: a change (`vroom android ca` sets `androidboot.init_rc`)
+/// applies at the guest's next reboot, not only at the VM's next start.
+pub(crate) struct Bootconfig {
+    path: PathBuf,
+    /// `[audio]` output, input; Some for Android guests.
+    audio: Option<(bool, bool)>,
+    /// What was read last: used if the file can't be read at a reboot.
+    last: std::sync::Mutex<Vec<u8>>,
+}
+
+impl Bootconfig {
+    pub fn new(path: &Path, audio: Option<(bool, bool)>) -> Result<Bootconfig> {
+        let b = Bootconfig { path: path.to_path_buf(), audio, last: std::sync::Mutex::new(Vec::new()) };
+        let text = b.read()?;
+        vroom_arch::bootconfig::append(&mut Vec::new(), &text).map_err(|e| Error::Setup(format!("{}: {e}", path.display())))?;
+        *b.last.lock().unwrap_or_else(|e| e.into_inner()) = text;
+        Ok(b)
+    }
+
+    fn read(&self) -> Result<Vec<u8>> {
+        let p = &self.path;
+        let mut f = File::open(p).map_err(|e| Error::Setup(format!("bootconfig {}: {e}", p.display())))?;
+        let mut text = Vec::new();
+        (&mut f).take(BOOTCONFIG_MAX + 1).read_to_end(&mut text).map_err(|e| Error::Setup(format!("bootconfig {}: {e}", p.display())))?;
+        if text.len() as u64 > BOOTCONFIG_MAX {
+            return Err(Error::Setup(format!("bootconfig {} too large", p.display())));
+        }
+        if let Some((o, i)) = self.audio {
+            audio_overrides(&mut text, o, i);
+        }
+        Ok(text)
+    }
+
+    /// `initrd` with the bootconfig as the file says now (if it can't
+    /// be read or is bad: as it was last).
+    pub fn append_to(&self, initrd: &[u8]) -> Result<Vec<u8>> {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v = initrd.to_vec();
+        match self.read() {
+            Ok(t) => match vroom_arch::bootconfig::append(&mut v, &t) {
+                Ok(()) => {
+                    *last = t;
+                    return Ok(v);
+                }
+                Err(e) => log::warn!("bootconfig {}: {e}: booting with the one read before", self.path.display()),
+            },
+            Err(e) => log::warn!("{e}: booting with the bootconfig read before"),
+        }
+        v.truncate(initrd.len());
+        vroom_arch::bootconfig::append(&mut v, &last).map_err(|e| Error::Setup(format!("bootconfig {}: {e}", self.path.display())))?;
+        Ok(v)
+    }
+}
+
 /// `cmdline` with `bootconfig` added if it hasn't it: the kernel reads
 /// the initrd's bootconfig only when asked (or built to always).
 pub fn cmdline_with_bootconfig(cmdline: &str) -> String {
@@ -267,6 +322,24 @@ pub fn cmdline_with_bootconfig(cmdline: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootconfig_is_read_at_each_boot() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("bootconfig");
+        std::fs::write(&p, "androidboot.a = 1\n").unwrap();
+        let b = Bootconfig::new(&p, Some((true, false))).unwrap();
+        let has = |v: &[u8], s: &str| v.windows(s.len()).any(|w| w == s.as_bytes());
+        let one = b.append_to(b"INITRD").unwrap();
+        assert!(one.starts_with(b"INITRD") && has(&one, "androidboot.a = 1") && has(&one, "ignore_output := false"));
+        std::fs::write(&p, "androidboot.a = 1\nandroidboot.init_rc = /metadata/vroom/init.rc\n").unwrap();
+        assert!(has(&b.append_to(b"INITRD").unwrap(), "init_rc"), "a change applies at the next boot");
+        std::fs::remove_file(&p).unwrap();
+        assert!(has(&b.append_to(b"INITRD").unwrap(), "init_rc"), "gone: the last one read");
+        std::fs::write(&p, vec![b'x'; BOOTCONFIG_MAX as usize + 1]).unwrap();
+        assert!(has(&b.append_to(b"INITRD").unwrap(), "init_rc"), "too big: the last one read");
+        assert!(Bootconfig::new(&p, None).is_err());
+    }
 
     #[test]
     fn the_table() {

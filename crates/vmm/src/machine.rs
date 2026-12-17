@@ -277,7 +277,9 @@ pub(crate) struct BuildEnv {
 pub(crate) enum BootImage {
     /// Direct Linux boot. The kernel stays as read from its file (often
     /// compressed, a third of its size) and is unpacked at each load.
-    Kernel { kernel: Vec<u8>, initrd: Option<Vec<u8>>, ram: (u64, u64), fdt_cfg: board::FdtConfig },
+    /// `bootconfig`: appended to the initrd at each load (re-read: see
+    /// android::Bootconfig).
+    Kernel { kernel: Vec<u8>, initrd: Option<Vec<u8>>, ram: (u64, u64), fdt_cfg: board::FdtConfig, bootconfig: Option<crate::android::Bootconfig> },
     /// UEFI in flash; the FDT goes at the start of RAM for it to find.
     Firmware { fdt_cfg: board::FdtConfig },
     /// Validated, owned direct x64 Linux inputs. Cold boot only.
@@ -292,7 +294,15 @@ impl BootImage {
                 let info = boot.load(mem)?;
                 Ok(BootRegs::X86_64 { rip: info.rip, rsi: info.rsi, cr3: info.cr3, gdt: info.gdt })
             }
-            BootImage::Kernel { kernel, initrd, ram, fdt_cfg } => {
+            BootImage::Kernel { kernel, initrd, ram, fdt_cfg, bootconfig } => {
+                let with_bc;
+                let initrd = match (initrd, bootconfig) {
+                    (Some(i), Some(b)) => {
+                        with_bc = b.append_to(i)?;
+                        Some(&with_bc)
+                    }
+                    (i, _) => i.as_ref(),
+                };
                 let kernel = vroom_arch::decompress_if_needed(kernel.clone())?;
                 let k = board::load_kernel(mem, ram.0, &kernel)?;
                 let plan = board::place_boot_blobs(*ram, k.end, initrd.as_ref().map(|i| i.len() as u64))?;
@@ -1110,20 +1120,22 @@ pub(crate) fn build(
     let boot = match &config.boot {
         Boot::Kernel { kernel, initrd, cmdline, bootconfig } => {
             let kernel = read_file(kernel, "kernel", 1 << 30)?;
-            let mut initrd = match initrd {
+            let initrd = match initrd {
                 Some(p) => Some(read_file(p, "initrd", ram_size / 2)?),
                 None => None,
             };
             let mut cmdline = cmdline.clone();
+            let mut bc = None;
             if let Some(p) = bootconfig {
                 // The config said it needs an initrd.
-                let Some(i) = initrd.as_mut() else { return Err(Error::Setup("boot.bootconfig needs an initrd".into())) };
-                let mut text = read_file(p, "bootconfig", crate::android::BOOTCONFIG_MAX)?;
-                if config.guest_os() == GuestOs::Android {
-                    let sound = config.sound_device() == Some(vroom_config::SoundDevice::Virtio);
-                    crate::android::audio_overrides(&mut text, sound && config.audio.output, sound && config.audio.input);
+                if initrd.is_none() {
+                    return Err(Error::Setup("boot.bootconfig needs an initrd".into()));
                 }
-                vroom_arch::bootconfig::append(i, &text).map_err(|e| Error::Setup(format!("{}: {e}", p.display())))?;
+                let audio = (config.guest_os() == GuestOs::Android).then(|| {
+                    let sound = config.sound_device() == Some(vroom_config::SoundDevice::Virtio);
+                    (sound && config.audio.output, sound && config.audio.input)
+                });
+                bc = Some(crate::android::Bootconfig::new(p, audio)?);
                 cmdline = crate::android::cmdline_with_bootconfig(&cmdline);
             }
             BootImage::Kernel {
@@ -1131,6 +1143,7 @@ pub(crate) fn build(
                 initrd,
                 ram: (layout::RAM_BASE, ram_size),
                 fdt_cfg: fdt_base(fdt_devices, cmdline),
+                bootconfig: bc,
             }
         }
         Boot::Uefi { firmware, vars, secure_boot } => {
