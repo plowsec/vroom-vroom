@@ -41,7 +41,7 @@ pub(super) struct NetMenu {
     /// The VM file's adapters (by index) to the VM's (this run). None:
     /// added since the VM started, it comes at the next start. Running
     /// adapters no entry points to were taken out of the file.
-    map: Option<Vec<Option<u8>>>,
+    pub(super) map: Option<Vec<Option<u8>>>,
     /// Adapters being switched, since when.
     busy: HashMap<u8, Instant>,
     held: Vec<(Instant, OwnedFd)>,
@@ -161,7 +161,7 @@ fn netd_socket() -> std::path::PathBuf {
 }
 
 /// Save one change to the VM file. Comments and layout stay.
-fn edit_file(path: &Path, f: impl FnOnce(&mut VmConfig) -> Result<(), String>) -> Result<(), String> {
+pub(super) fn edit_file(path: &Path, f: impl FnOnce(&mut VmConfig) -> Result<(), String>) -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let before = VmConfig::from_toml(&text).map_err(|e| e.to_string())?;
     let mut after = before.clone();

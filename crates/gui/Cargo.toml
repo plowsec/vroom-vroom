@@ -39,8 +39,8 @@ png = "0.17"
 # Drags of files out of a VM window (AppKit file promises).
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSString", "NSURL", "NSError", "NSOperation", "NSArray", "NSGeometry", "NSObject"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSApplication", "NSResponder", "NSView", "NSWindow", "NSEvent", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSFilePromiseProvider", "NSPasteboard", "NSWorkspace", "NSImage", "NSGraphics"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSString", "NSURL", "NSError", "NSOperation", "NSArray", "NSGeometry", "NSObject", "NSData", "NSDictionary"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSApplication", "NSResponder", "NSView", "NSWindow", "NSEvent", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSFilePromiseProvider", "NSPasteboard", "NSWorkspace", "NSImage", "NSGraphics", "NSImageRep", "NSBitmapImageRep"] }
 
 [build-dependencies]
 slint-build = "1.18"

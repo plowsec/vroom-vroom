@@ -6,7 +6,7 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { VmState } from "types.slint";
-import { IconButton, Icon, Spinner, OsBadge, StatusDot, Button, Tip, InfoTip, Tips } from "controls.slint";
+import { IconButton, Icon, Spinner, OsBadge, StatusDot, Button, Tip, InfoTip, Tips, Field, Toggle, Segmented } from "controls.slint";
 
 // One host USB device in the VM window's USB menu.
 export struct UsbMenuRow {
@@ -49,6 +49,18 @@ export struct NetMenuRow {
     warn: bool,
     // lock_network: no change while it runs.
     locked: bool,
+}
+
+// One cause of proxy trouble in the proxy popover.
+export struct ProxyCause {
+    // "cert rejected: alert 48 unknown_ca"
+    title: string,
+    // The names it happened to, a few.
+    names: string,
+    hint: string,
+    count: int,
+    // Likely why nothing reaches the proxy.
+    severe: bool,
 }
 
 component BarButton inherits IconButton {
@@ -96,8 +108,21 @@ component VmBar inherits HorizontalLayout {
     // here, 3 being installed. What it means is in the tip.
     in property <int> tools;
     in property <string> tools-tip;
+    // Android: the proxy and camera buttons, no Coherence.
+    in property <bool> phone;
+    in property <bool> proxy-shown;
+    // 0 off, 1 on (nothing yet), 2 intercepting, 3 failing (why: label).
+    in property <int> proxy-state;
+    in property <string> proxy-label;
+    in property <bool> proxy-open;
+    in property <bool> cam-open;
+    // 0 off, 1 a picture, 2 the Mac's camera; an app reads it.
+    in property <int> cam-source;
+    in property <bool> cam-streaming;
     out property <bool> power-open: false;
     callback act(string);
+    // The proxy or camera button was clicked: its bottom right corner.
+    callback pop-at(length, length);
     // The USB button was clicked: where its bottom right corner is.
     callback usb-at(length, length);
     // The same for the network button.
@@ -286,6 +311,78 @@ component VmBar inherits HorizontalLayout {
     BarRule {
         y: (parent.height - self.height) / 2;
     }
+    // The intercepting proxy: off (dim), on, intercepting (green),
+    // failing (red, with why).
+    if root.proxy-shown: Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: 26px;
+        width: pl.preferred-width;
+        border-radius: 13px;
+        background: root.proxy-state == 3 ? (pxa.has-hover ? #ef444466 : #ef444440) : root.proxy-open || pxa.has-hover ? #ffffff1f : transparent;
+        pl := HorizontalLayout {
+            padding-left: 7px;
+            padding-right: root.proxy-state == 3 ? 9px : 7px;
+            spacing: 5px;
+            Rectangle {
+                width: 16px;
+                Icon {
+                    source: Icons.proxy;
+                    width: 16px;
+                    height: 16px;
+                    tint: root.proxy-state == 0 ? #ffffff70 : #ffffffe0;
+                }
+                if root.proxy-state == 1 || root.proxy-state == 2: Rectangle {
+                    x: parent.width - 4px;
+                    y: (parent.height - 16px) / 2 - 1px;
+                    width: 7px;
+                    height: 7px;
+                    border-radius: 3.5px;
+                    background: root.proxy-state == 2 ? #34d399 : #fbbf24;
+                }
+            }
+            if root.proxy-state == 3: Text {
+                text: root.proxy-label;
+                color: #fecaca;
+                font-size: Theme.fs-xs;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+        pxa := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.pop-at(self.absolute-position.x + self.width, self.absolute-position.y + self.height);
+                root.act("proxy-menu");
+            }
+        }
+        if !root.proxy-open: Tip {
+            text: root.proxy-state == 0 ? "Proxy: off" : root.proxy-state == 1 ? "Proxy: on, nothing through it yet"
+                : root.proxy-state == 2 ? "Proxy: intercepting" : "Proxy: failing (" + root.proxy-label + ")";
+        }
+    }
+    if root.phone: Rectangle {
+        width: 30px;
+        height: 30px;
+        y: (parent.height - self.height) / 2;
+        BarButton {
+            icon: Icons.image;
+            tip: root.cam-open ? "" : root.cam-source == 0 ? "Camera: no picture" : root.cam-source == 1 ? "Camera: a picture" : "Camera: this Mac's camera";
+            active: root.cam-open;
+            clicked => {
+                root.pop-at(self.absolute-position.x + self.width, self.absolute-position.y + self.height);
+                root.act("camera-menu");
+            }
+        }
+        // An app reads the camera now.
+        if root.cam-streaming: Rectangle {
+            x: parent.width - self.width - 4px;
+            y: 4px;
+            width: 8px;
+            height: 8px;
+            border-radius: 4px;
+            background: #ef4444;
+        }
+    }
     if root.monitors: BarButton {
         icon: Icons.display;
         tip: "Show all displays";
@@ -370,7 +467,7 @@ component VmBar inherits HorizontalLayout {
         y: (parent.height - self.height) / 2;
         clicked => { root.act("settings"); }
     }
-    BarButton {
+    if !root.phone: BarButton {
         icon: Icons.window;
         tip: root.coherence-why == "" ? "Coherence: the VM's windows on your desktop" : root.coherence-why;
         dim: root.coherence-why != "";
@@ -515,17 +612,62 @@ export component ConsoleWindow inherits Window {
     in property <[NetMenuRow]> net-rows;
     in-out property <length> net-x: root.width - 150px;
     in-out property <length> net-y: root.bar-height;
+    // Android: the phone's buttons in a rail at the right.
+    in property <bool> phone;
+    out property <length> rail-width: root.phone && !root.fullscreen ? 44px : 0px;
+    // Where the proxy and camera popovers hang from.
+    in-out property <length> pop-x: root.width - 150px;
+    in-out property <length> pop-y: root.bar-height;
+    // The proxy (see VmBar), and its popover's fields.
+    in property <bool> proxy-shown;
+    in property <int> proxy-state;
+    in property <string> proxy-label;
+    in-out property <bool> proxy-open;
+    in property <string> proxy-url;
+    in property <bool> proxy-on;
+    in property <int> proxy-ports;
+    in property <string> proxy-list;
+    in property <string> proxy-error;
+    in property <string> proxy-note;
+    in property <string> proxy-summary;
+    in property <[ProxyCause]> proxy-causes;
+    in property <bool> proxy-checking;
+    in property <bool> proxy-trusting;
+    // Check's or the CA's report, a line each.
+    in property <string> proxy-check;
+    // The virtual camera's menu.
+    in-out property <bool> cam-open;
+    in property <int> cam-source;
+    in property <string> cam-text;
+    in property <string> cam-reading;
+    in property <bool> cam-streaming;
+    in property <bool> cam-mac;
+    in property <bool> cam-paste;
+    in property <image> cam-thumb;
+    // The toast shows the camera's picture.
+    in property <bool> toast-pic;
+    // A job in the guest ("Installing app.apk..."), and a question.
+    in property <string> job-text;
+    in property <string> ask-text;
+    in property <string> ask-ok: "OK";
     callback mouse-move(float, float);
     callback button(int, bool);
     callback wheel(length, length);
     callback act(string);
+    // A text field of ours has the keys (true) or gave them back.
+    callback typing(bool);
+    changed proxy-open => {
+        if !self.proxy-open {
+            root.typing(false);
+        }
+    }
     // The mouse went over the guest screen (true) or left it.
     callback pointer-over(bool);
     // macOS: the screen may show from a layer of Rust's over this place
     // (frames straight from the GPU); it goes whenever something here is
     // drawn over the screen. Rust follows these.
     in-out property <bool> bar-menu;
-    out property <bool> screen-covered: root.state != VmState.running || root.mode-w == 0 || root.busy-cover || root.suspend-error != "" || root.float-out || root.drop-over || root.drop-text != "" || root.usb-open || root.net-open || root.toast != "" || root.bar-menu || Tips.demo != "" || ((root.mic-on || root.camera-on) && root.fullscreen);
+    out property <bool> screen-covered: root.state != VmState.running || root.mode-w == 0 || root.busy-cover || root.suspend-error != "" || root.float-out || root.drop-over || root.drop-text != "" || root.usb-open || root.net-open || root.proxy-open || root.cam-open || root.ask-text != "" || root.job-text != "" || root.toast != "" || root.bar-menu || Tips.demo != "" || ((root.mic-on || root.camera-on) && root.fullscreen);
     callback screen-moved();
     changed screen-covered => { root.screen-moved(); }
     changed screen-x => { root.screen-moved(); }
@@ -547,12 +689,12 @@ export component ConsoleWindow inherits Window {
     property <float> ar: mode-w > 0 && mode-h > 0 ? mode-w / mode-h : 1.6;
     property <length> avail-h: root.height - root.bar-height;
     property <bool> near-top: screen-ta.has-hover && screen-ta.mouse-y + screen.y < 8px;
-    property <bool> float-out: root.fullscreen && (root.bar-pinned || root.near-top || float-ta.has-hover || float-bar.power-open || root.usb-open || root.net-open || root.state != VmState.running);
+    property <bool> float-out: root.fullscreen && (root.bar-pinned || root.near-top || float-ta.has-hover || float-bar.power-open || root.usb-open || root.net-open || root.proxy-open || root.cam-open || root.state != VmState.running);
 
     screen := Rectangle {
-        width: min(root.width, root.avail-h * root.ar);
+        width: min(root.width - root.rail-width, root.avail-h * root.ar);
         height: self.width / root.ar;
-        x: (root.width - self.width) / 2;
+        x: (root.width - root.rail-width - self.width) / 2;
         y: root.bar-height + (root.avail-h - self.height) / 2;
         Image {
             width: 100%;
@@ -777,6 +919,18 @@ export component ConsoleWindow inherits Window {
             tools: root.tools;
             tools-tip: root.tools-tip;
             wide: true;
+            phone: root.phone;
+            proxy-shown: root.proxy-shown;
+            proxy-state: root.proxy-state;
+            proxy-label: root.proxy-label;
+            proxy-open: root.proxy-open;
+            cam-open: root.cam-open;
+            cam-source: root.cam-source;
+            cam-streaming: root.cam-streaming;
+            pop-at(x, y) => {
+                root.pop-x = x;
+                root.pop-y = y;
+            }
             changed power-open => { root.bar-menu = self.power-open; }
             usb-shown: root.usb-shown;
             usb-count: root.usb-count;
@@ -793,6 +947,45 @@ export component ConsoleWindow inherits Window {
                 root.net-y = y;
             }
             act(a) => { root.act(a); }
+        }
+    }
+
+    // Android: the phone's buttons, beside its screen (the Android
+    // Emulator's place for them). Each is a key press in the guest.
+    if root.rail-width > 0: Rectangle {
+        x: root.width - root.rail-width;
+        y: root.bar-height;
+        width: root.rail-width;
+        height: root.avail-h;
+        background: #1c1c1e;
+        TouchArea { }
+        Rectangle {
+            x: 0;
+            width: 1px;
+            background: #ffffff14;
+        }
+        VerticalLayout {
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 4px;
+            alignment: start;
+            for b in [
+                { icon: Icons.power, tip: "Power: screen off or on (⌘P)", act: "phone.power" },
+                { icon: Icons.volume-up, tip: "Volume up (⌘=)", act: "phone.volup" },
+                { icon: Icons.volume-down, tip: "Volume down (⌘-)", act: "phone.voldown" },
+                { icon: Icons.screenshot, tip: "Screenshot to the Desktop (⌘S)", act: "phone.shot" },
+                { icon: Icons.phone-back, tip: "Back (Esc, ⌘⌫, right click)", act: "phone.back" },
+                { icon: Icons.phone-home, tip: "Home (⌘⇧H)", act: "phone.home" },
+                { icon: Icons.phone-recents, tip: "Recent apps (⌘O)", act: "phone.recents" },
+            ]: HorizontalLayout {
+                alignment: center;
+                BarButton {
+                    icon: b.icon;
+                    tip: b.tip;
+                    enabled: root.state == VmState.running;
+                    clicked => { root.act(b.act); }
+                }
+            }
         }
     }
 
@@ -829,6 +1022,18 @@ export component ConsoleWindow inherits Window {
                 camera-on: root.camera-on;
                 monitors: root.monitors;
                 wide: false;
+                phone: root.phone;
+                proxy-shown: root.proxy-shown;
+                proxy-state: root.proxy-state;
+                proxy-label: root.proxy-label;
+                proxy-open: root.proxy-open;
+                cam-open: root.cam-open;
+                cam-source: root.cam-source;
+                cam-streaming: root.cam-streaming;
+                pop-at(x, y) => {
+                    root.pop-x = x;
+                    root.pop-y = y;
+                }
                 usb-shown: root.usb-shown;
                 usb-count: root.usb-count;
                 usb-open: root.usb-open;
@@ -1270,11 +1475,313 @@ export component ConsoleWindow inherits Window {
         }
     }
 
+    // The intercepting proxy, under its bar button.
+    if root.proxy-open: TouchArea {
+        clicked => { root.proxy-open = false; }
+    }
+    if root.proxy-open: Rectangle {
+        width: min(380px, root.width - 16px);
+        height: min(pxl.preferred-height, root.height - root.pop-y - 12px);
+        x: clamp(root.pop-x - self.width, 8px, root.width - self.width - 8px);
+        y: root.pop-y + 4px;
+        background: #242427f2;
+        border-radius: Theme.r-lg;
+        border-width: 1px;
+        border-color: #ffffff24;
+        clip: true;
+        TouchArea { }
+        pxl := VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Intercepting proxy";
+                    color: #ffffff;
+                    font-size: Theme.fs-md;
+                    font-weight: 650;
+                    vertical-alignment: center;
+                }
+                Toggle {
+                    checked: root.proxy-on;
+                    y: (parent.height - self.height) / 2;
+                    toggled => { root.act("proxy.toggle"); }
+                }
+            }
+            Text {
+                text: root.proxy-summary;
+                color: root.proxy-state == 3 ? #fca5a5 : #ffffffa0;
+                font-size: Theme.fs-xs;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Field {
+                    horizontal-stretch: 1;
+                    text: root.proxy-url;
+                    placeholder: "http://127.0.0.1:8080";
+                    mono: true;
+                    committed(t) => {
+                        if t != root.proxy-url {
+                            root.act("proxy.url=" + t);
+                        }
+                    }
+                    changed has-focus => { root.typing(self.has-focus); }
+                }
+                InfoTip {
+                    y: (parent.height - self.height) / 2;
+                    text: "Burp or mitmproxy on this Mac: http://127.0.0.1:8080. Enter saves it in the VM file.";
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Segmented {
+                    horizontal-stretch: 1;
+                    options: ["80, 443", "All", "Custom"];
+                    tips: ["Web traffic only", "Every TCP port", "The ports listed"];
+                    selected: root.proxy-ports;
+                    changed(i) => { root.act("proxy.ports=" + i); }
+                }
+            }
+            if root.proxy-ports == 2: Field {
+                text: root.proxy-list;
+                placeholder: "80,443,8443";
+                mono: true;
+                committed(t) => {
+                    if t != root.proxy-list {
+                        root.act("proxy.list=" + t);
+                    }
+                }
+                changed has-focus => { root.typing(self.has-focus); }
+            }
+            if root.proxy-error != "": Text {
+                text: root.proxy-error;
+                color: #fca5a5;
+                font-size: Theme.fs-xs;
+                wrap: word-wrap;
+            }
+            if root.proxy-note != "": Text {
+                text: root.proxy-note;
+                color: #fbbf24;
+                font-size: Theme.fs-xs;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Button {
+                    small: true;
+                    text: root.proxy-checking ? "Checking..." : "Check";
+                    busy: root.proxy-checking;
+                    tip: "Tries the proxy from this Mac: its port, CONNECT, its certificate authority";
+                    clicked => { root.act("proxy.check"); }
+                }
+                Button {
+                    small: true;
+                    text: root.proxy-trusting ? "Trusting..." : "Trust the proxy's CA in Android";
+                    busy: root.proxy-trusting;
+                    tip: "Fetches the proxy's CA and installs it as a system CA in Android (vroom android pentest)";
+                    clicked => { root.act("proxy.trust"); }
+                }
+            }
+            if root.proxy-check != "": Text {
+                text: root.proxy-check;
+                color: #ffffffc0;
+                font-size: Theme.fs-xs;
+                wrap: word-wrap;
+            }
+            if root.proxy-causes.length > 0: Text {
+                text: "Recent trouble";
+                color: #ffffff80;
+                font-size: Theme.fs-xs;
+                font-weight: 600;
+            }
+            for c in root.proxy-causes: HorizontalLayout {
+                spacing: 8px;
+                Rectangle {
+                    width: 8px;
+                    Rectangle {
+                        y: 5px;
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 3.5px;
+                        background: c.severe ? #ef4444 : #fbbf24;
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 1px;
+                    Text {
+                        text: c.title + " ×" + c.count;
+                        color: #ffffff;
+                        font-size: Theme.fs-sm;
+                        wrap: word-wrap;
+                    }
+                    if c.names != "": Text {
+                        text: c.names;
+                        color: #ffffff90;
+                        font-size: Theme.fs-xs;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: c.hint;
+                        color: #ffffffa0;
+                        font-size: Theme.fs-xs;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+
+    // The virtual camera's menu, under its bar button.
+    if root.cam-open: TouchArea {
+        clicked => { root.cam-open = false; }
+    }
+    if root.cam-open: Rectangle {
+        width: min(280px, root.width - 16px);
+        height: cml.preferred-height;
+        x: clamp(root.pop-x - self.width, 8px, root.width - self.width - 8px);
+        y: root.pop-y + 4px;
+        background: #242427f2;
+        border-radius: Theme.r-lg;
+        border-width: 1px;
+        border-color: #ffffff24;
+        TouchArea { }
+        cml := VerticalLayout {
+            padding: 5px;
+            HorizontalLayout {
+                padding: 8px;
+                spacing: 10px;
+                if root.cam-source == 1: Image {
+                    source: root.cam-thumb;
+                    width: 56px;
+                    height: 56px;
+                    image-fit: contain;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: root.cam-text;
+                        color: #ffffff;
+                        font-size: Theme.fs-md;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.cam-reading;
+                        color: root.cam-streaming ? #fca5a5 : #ffffff80;
+                        font-size: Theme.fs-xs;
+                    }
+                }
+            }
+            Rectangle {
+                height: 1px;
+                background: #ffffff14;
+            }
+            for it in [
+                { text: "Choose picture...", act: "camera.choose", on: true, tip: "A PNG or JPEG for the camera to show (a QR code, a document). Or drop one on the window." },
+                { text: "Paste picture", act: "camera.paste", on: root.cam-paste, tip: root.cam-paste ? "The picture on the clipboard" : "No picture on the clipboard" },
+                { text: "This Mac's camera", act: "camera.mac", on: root.cam-mac, tip: root.cam-mac ? "The guest sees through this Mac's camera" : "Not allowed for this VM ([camera] in its settings)" },
+                { text: "Off", act: "camera.off", on: root.cam-source != 0, tip: "A gray placeholder" },
+            ]: Rectangle {
+                height: 32px;
+                border-radius: Theme.r-sm;
+                background: cma.has-hover && it.on ? #ffffff14 : transparent;
+                opacity: it.on ? 1 : 0.45;
+                Text {
+                    x: 12px;
+                    text: it.text;
+                    color: #ffffff;
+                    font-size: Theme.fs-md;
+                    vertical-alignment: center;
+                }
+                cma := TouchArea {
+                    enabled: it.on;
+                    mouse-cursor: pointer;
+                    clicked => { root.act(it.act); }
+                }
+                Tip {
+                    text: it.tip;
+                }
+            }
+        }
+    }
+
+    // A job in the guest: what, while it runs.
+    if root.job-text != "": Rectangle {
+        x: (root.width - root.rail-width - self.width) / 2;
+        y: root.height - self.height - (root.toast != "" ? 66px : 22px) - (root.drop-text != "" ? 50px : 0px);
+        width: min(root.width - 40px, jl.preferred-width);
+        height: 36px;
+        border-radius: 18px;
+        background: #1c1c1ee6;
+        border-width: 1px;
+        border-color: #ffffff24;
+        jl := HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 16px;
+            spacing: 8px;
+            Spinner {
+                tint: #ffffffb0;
+                y: (parent.height - self.height) / 2;
+            }
+            Text {
+                text: root.job-text;
+                color: #ffffff;
+                font-size: Theme.fs-md;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+
+    // A question before doing something to the guest.
+    if root.ask-text != "": Rectangle {
+        y: root.bar-height;
+        height: root.avail-h;
+        background: #000000a0;
+        TouchArea { }
+        Rectangle {
+            width: min(380px, root.width - 32px);
+            height: al.preferred-height;
+            border-radius: 12px;
+            background: #242427;
+            border-width: 1px;
+            border-color: #ffffff24;
+            al := VerticalLayout {
+                padding: 18px;
+                spacing: 14px;
+                Text {
+                    text: root.ask-text;
+                    color: #ffffff;
+                    font-size: Theme.fs-md;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    Button {
+                        text: "Cancel";
+                        kind: "ghost";
+                        clicked => { root.act("ask.cancel"); }
+                    }
+                    Button {
+                        text: root.ask-ok;
+                        kind: "primary";
+                        clicked => { root.act("ask.ok"); }
+                    }
+                }
+            }
+        }
+    }
+
     // Status pill from the VMM ("guest agent connected", "snapshot saved").
     if root.toast != "": Rectangle {
         x: (root.width - self.width) / 2;
         y: root.height - self.height - 22px;
-        width: min(root.width - 40px, tt.preferred-width + 32px);
+        width: min(root.width - 40px, tt.preferred-width + 32px + (root.toast-pic ? 34px : 0px));
         height: 36px;
         border-radius: 18px;
         background: #1c1c1ee6;
@@ -1283,11 +1790,25 @@ export component ConsoleWindow inherits Window {
         opacity: 0;
         init => { self.opacity = 1; }
         animate opacity { duration: 200ms; }
-        tt := Text {
-            text: root.toast;
-            color: #ffffff;
-            font-size: Theme.fs-md;
-            overflow: elide;
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
+            alignment: center;
+            if root.toast-pic: Image {
+                source: root.cam-thumb;
+                width: 26px;
+                height: 26px;
+                y: (parent.height - self.height) / 2;
+                image-fit: contain;
+            }
+            tt := Text {
+                text: root.toast;
+                color: #ffffff;
+                font-size: Theme.fs-md;
+                vertical-alignment: center;
+                overflow: elide;
+            }
         }
     }
 }

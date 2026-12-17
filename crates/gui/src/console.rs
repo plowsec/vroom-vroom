@@ -35,6 +35,8 @@ use crate::{ConsoleWindow, MonitorWindow, VmState};
 pub mod usbmenu;
 mod coherence;
 mod netmenu;
+mod phone;
+mod proxy;
 #[cfg(target_os = "macos")]
 mod surfaces;
 mod tools;
@@ -80,6 +82,10 @@ struct Shared {
     mic: Option<bool>,
     /// The guest has the camera on (latest word).
     camera: Option<bool>,
+    /// The virtual camera's source (latest word).
+    camera_state: Option<vroom_display::CameraState>,
+    /// The proxy's answers, in order (a few).
+    proxy: VecDeque<String>,
     /// The guest's pointer, the latest.
     cursor: Option<GuestCursor>,
     /// Answers about files dragged over the window, in order.
@@ -170,10 +176,13 @@ impl Shared {
             }
             ToViewer::Mic(on) => self.mic = Some(on),
             ToViewer::Camera(on) => self.camera = Some(on),
-            // The virtual camera's source: no UI for it yet.
-            ToViewer::CameraState(_) => {}
-            // The intercepting proxy's answers: no UI for them yet.
-            ToViewer::Proxy(_) => {}
+            ToViewer::CameraState(st) => self.camera_state = Some(st),
+            ToViewer::Proxy(j) => {
+                if self.proxy.len() >= MAX_STATUS {
+                    return false;
+                }
+                self.proxy.push_back(j);
+            }
             ToViewer::Cursor(c) => self.cursor = Some(c),
             m @ (ToViewer::DragReady { .. } | ToViewer::DropDone { .. } | ToViewer::DragOutItems { .. }) => {
                 if self.drag.len() >= MAX_STATUS {
@@ -217,6 +226,10 @@ struct Io {
     /// height in pixels.
     in_bar: bool,
     bar_px: f64,
+    /// Android: the mouse as fingers.
+    phone: Option<phone::Gestures>,
+    /// A text field of ours has the keys (the proxy's address).
+    typing: bool,
 }
 
 impl Io {
@@ -248,6 +261,7 @@ impl Io {
     }
 
     fn release_all(&mut self) {
+        phone::release(self);
         for code in std::mem::take(&mut self.down) {
             self.send(ToVmm::Key { code, down: false });
         }
@@ -336,6 +350,12 @@ pub struct Console {
     out_timer: slint::Timer,
     /// The guest tools button.
     tools: tools::Tools,
+    /// Android: jobs, drops, the camera.
+    phone: Option<phone::Phone>,
+    /// Android: the intercepting proxy.
+    proxy: Option<proxy::ProxyView>,
+    /// The toast shows the camera's picture.
+    toast_pic: bool,
     /// The screen straight from the GPU, when we started the VMM.
     #[cfg(target_os = "macos")]
     surf: Option<Surf>,
@@ -583,13 +603,22 @@ const PHONE_HEIGHT: f32 = 800.0;
 
 /// Android has no agent to take the window's size: the window takes the
 /// guest's shape instead (a phone, upright). None: the usual window.
-fn phone_window(cfg: &VmConfig, bar: f32) -> Option<(f32, f32)> {
+fn phone_window(cfg: &VmConfig, bar: f32, rail: f32) -> Option<(f32, f32)> {
     let d = &cfg.display;
     if cfg.guest_os() != GuestOs::Android || d.gpu == vroom_config::Gpu::None || d.width == 0 || d.height == 0 {
         return None;
     }
     let w = (PHONE_HEIGHT * d.width as f32 / d.height as f32).max(PHONE_MIN_WIDTH);
-    Some((w, PHONE_HEIGHT + bar))
+    Some((w + rail, PHONE_HEIGHT + bar))
+}
+
+/// The bootconfig `vroom new --os android` wrote next to the VM file
+/// (small: read at most 64 KiB).
+fn bootconfig(path: &Path) -> Option<String> {
+    let f = std::fs::File::open(path.parent()?.join("bootconfig")).ok()?;
+    let mut s = String::new();
+    f.take(64 << 10).read_to_string(&mut s).ok()?;
+    Some(s)
 }
 
 /// `cmd` to every VM window (for `VROOM_SHOT`).
@@ -957,9 +986,13 @@ fn open(key: String, path: &Path, cfg: &VmConfig, ours: UnixStream, child: Optio
         out_armed: false,
         in_bar: false,
         bar_px: 0.0,
+        phone: (os == GuestOs::Android).then(|| phone::Gestures::new(phone::slop_px(bootconfig(path).as_deref()))),
+        typing: false,
     }));
     wire(&win, &key, &io);
-    if let Some((w, h)) = phone_window(cfg, win.get_bar_height()) {
+    win.set_phone(os == GuestOs::Android);
+    win.set_proxy_shown(proxy::wanted(cfg));
+    if let Some((w, h)) = phone_window(cfg, win.get_bar_height(), win.get_rail_width()) {
         win.set_min_w(PHONE_MIN_WIDTH);
         win.window().set_size(slint::LogicalSize::new(w, h));
     }
@@ -1027,6 +1060,9 @@ fn open(key: String, path: &Path, cfg: &VmConfig, ours: UnixStream, child: Optio
         out: None,
         out_timer: slint::Timer::default(),
         tools: tools::Tools::default(),
+        phone: (os == GuestOs::Android).then(|| phone::Phone::new(cfg.default_state_dir(path))),
+        proxy: proxy::wanted(cfg).then(proxy::ProxyView::default),
+        toast_pic: false,
         #[cfg(target_os = "macos")]
         surf: None,
     };
@@ -1047,6 +1083,7 @@ fn wire(win: &ConsoleWindow, key: &str, io: &Rc<RefCell<Io>>) {
         win.on_mouse_move(move |fx, fy| {
             let x = (fx.clamp(0.0, 1.0) * POINTER_MAX as f32) as u16;
             let y = (fy.clamp(0.0, 1.0) * POINTER_MAX as f32) as u16;
+            phone::moved(&io, fx, fy);
             if last.replace(Some((x, y))) == Some((x, y)) {
                 return;
             }
@@ -1055,11 +1092,32 @@ fn wire(win: &ConsoleWindow, key: &str, io: &Rc<RefCell<Io>>) {
     }
     {
         let io = io.clone();
-        win.on_button(move |code, down| io.borrow_mut().button(code as u16, down));
+        win.on_button(move |code, down| {
+            if !phone::button(&io, code as u16, down) {
+                io.borrow_mut().button(code as u16, down);
+            }
+        });
     }
     {
         let io = io.clone();
-        win.on_wheel(move |dx, dy| wheel(&io, dx, dy));
+        win.on_wheel(move |dx, dy| {
+            if io.borrow().phone.is_some() {
+                phone::wheel(&io, dx, dy);
+            } else {
+                wheel(&io, dx, dy);
+            }
+        });
+    }
+    {
+        let io = io.clone();
+        // A text field of ours took the keys, or gave them back.
+        win.on_typing(move |t| match io.try_borrow_mut() {
+            Ok(mut i) => i.typing = t,
+            Err(_) => {
+                let io = io.clone();
+                slint::Timer::single_shot(Duration::ZERO, move || io.borrow_mut().typing = t);
+            }
+        });
     }
     {
         let k = key.to_string();
@@ -1179,9 +1237,15 @@ fn input_event(key: &str, io: &Rc<RefCell<Io>>, ev: &WindowEvent) -> EventResult
             EventResult::Propagate
         }
         WindowEvent::KeyboardInput { event, .. } => {
+            if io.borrow().typing {
+                return EventResult::Propagate;
+            }
             let PhysicalKey::Code(k) = event.physical_key else { return EventResult::PreventDefault };
             let down = event.state == ElementState::Pressed;
             let m = io.borrow().mods;
+            if io.borrow().phone.is_some() {
+                return phone_key(key, io, k, down, event.repeat, m);
+            }
             if down && m.control_key() && m.alt_key() && m.shift_key() {
                 if let Some(cmd) = host_shortcut(k) {
                     let key = key.to_string();
@@ -1199,6 +1263,47 @@ fn input_event(key: &str, io: &Rc<RefCell<Io>>, ev: &WindowEvent) -> EventResult
         }
         _ => EventResult::Propagate,
     }
+}
+
+/// A key in an Android window: the phone's shortcuts, ⌘ kept from it.
+fn phone_key(key: &str, io: &Rc<RefCell<Io>>, k: KeyCode, down: bool, repeat: bool, m: ModifiersState) -> EventResult {
+    if down && m.control_key() && m.alt_key() && m.shift_key() {
+        if let Some(cmd) = host_shortcut(k) {
+            let key = key.to_string();
+            slint::Timer::single_shot(Duration::ZERO, move || command(&key, cmd));
+            return EventResult::PreventDefault;
+        }
+    }
+    let mut i = io.borrow_mut();
+    // A key let go after ⌘ came or went: let go what went down.
+    if !down {
+        for code in [crate::keymap::evdev(k), (k == KeyCode::Escape).then_some(phone::KEY_BACK)].into_iter().flatten() {
+            if i.down.contains(&code) {
+                i.key(code, false);
+            }
+        }
+        if i.down.contains(&phone::KEY_LEFTCTRL) && !i.down.iter().any(|c| *c != phone::KEY_LEFTCTRL) {
+            i.key(phone::KEY_LEFTCTRL, false);
+        }
+        return EventResult::PreventDefault;
+    }
+    if repeat {
+        return EventResult::PreventDefault;
+    }
+    match phone::key_use(k, m.super_key(), m.shift_key()) {
+        phone::KeyUse::Host(cmd) => {
+            let key = key.to_string();
+            slint::Timer::single_shot(Duration::ZERO, move || command(&key, cmd));
+        }
+        phone::KeyUse::Guest(code) => i.key(code, true),
+        phone::KeyUse::Ctrl(code) => {
+            // Ctrl down, the key, then both up with the key's release.
+            i.key(phone::KEY_LEFTCTRL, true);
+            i.key(code, true);
+        }
+        phone::KeyUse::Drop => {}
+    }
+    EventResult::PreventDefault
 }
 
 /// The VM window's events: keys (above), focus, files from Finder, resizes.
@@ -1475,6 +1580,7 @@ impl Console {
         log::info!("{}: {text}", self.name);
         self.toast_id += 1;
         let id = self.toast_id;
+        self.win.set_toast_pic(std::mem::take(&mut self.toast_pic));
         self.win.set_toast(text.into());
         let k = self.key.clone();
         slint::Timer::single_shot(d, move || {
@@ -1577,6 +1683,8 @@ impl Console {
             c if c.starts_with("net") => {
                 self.net_command(c);
             }
+            c if c.starts_with("proxy") => self.proxy_command(c),
+            c if c.starts_with("phone.") || c.starts_with("camera") || c.starts_with("ask.") => self.phone_command(c),
             "coherence" => self.coherence_toggle(),
             "tools" => self.tools_click(),
             "library" => msg::send(Msg::ShowLibrary(None)),
@@ -1632,6 +1740,16 @@ impl Console {
             (f.0, f.1, f.2, t.0, t.1, t.2, t.3, t.4, c.0, c.1, c.2, c.3, h, heads)
         };
         let (icons, coh_no, net, apps) = icons_no_net;
+        let (cam_state, proxy) = {
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (s.camera_state.take(), std::mem::take(&mut s.proxy))
+        };
+        if let Some(st) = cam_state {
+            self.camera_state(st);
+        }
+        for j in proxy {
+            self.proxy_reply(&j);
+        }
         if let Some((nat_ok, hotplug, ports)) = net {
             self.net_list(nat_ok, hotplug, ports);
         }
@@ -1849,6 +1967,8 @@ impl Console {
         self.tools_tick(now);
         self.usb_tick(now);
         self.net_tick(now);
+        self.proxy_tick(now);
+        self.phone_tick();
         // State, size or the screen's place changed: the pointer may too.
         self.apply_pointer();
         // Host clipboard -> guest, only while this window has focus.
@@ -1882,6 +2002,9 @@ impl Console {
 
     /// A file is dragged over the window (several come at once).
     fn drag_hover(&mut self, p: PathBuf) {
+        if self.phone.is_some() {
+            return self.phone_hover(p);
+        }
         if let Some(d) = self.drag.as_mut().filter(|d| d.copy.is_none()) {
             if d.ready.is_none() && !d.paths.contains(&p) {
                 d.paths.push(p);
@@ -1994,6 +2117,9 @@ impl Console {
     }
 
     fn drag_left(&mut self) {
+        if self.phone.is_some() {
+            return self.phone_hover_end();
+        }
         let Some(d) = &self.drag else { return };
         if d.copy.is_some() {
             return;
@@ -2006,6 +2132,9 @@ impl Console {
 
     /// Dropped (one event per file, all at once).
     fn drag_dropped(&mut self, p: PathBuf) {
+        if self.phone.is_some() {
+            return self.phone_dropped(p);
+        }
         if self.drag.is_none() {
             self.drag_hover(p);
         }
@@ -2815,11 +2944,12 @@ mod tests {
     #[test]
     fn android_gets_a_phone_shaped_window() {
         let mut c: VmConfig = toml::from_str("name = \"p\"\nos = \"android\"\n[boot]\ntype = \"kernel\"\nkernel = \"k\"\n[display]\ngpu = \"virtio2d\"\nwidth = 720\nheight = 1280\n").unwrap();
-        assert_eq!(phone_window(&c, 36.0), Some((450.0, 836.0)));
+        assert_eq!(phone_window(&c, 36.0, 0.0), Some((450.0, 836.0)));
+        assert_eq!(phone_window(&c, 36.0, 44.0), Some((494.0, 836.0)), "the phone's buttons beside it");
         c.display.width = 100;
-        assert_eq!(phone_window(&c, 36.0).map(|s| s.0), Some(PHONE_MIN_WIDTH));
+        assert_eq!(phone_window(&c, 36.0, 0.0).map(|s| s.0), Some(PHONE_MIN_WIDTH));
         c.os = Some(GuestOs::Linux);
-        assert_eq!(phone_window(&c, 36.0), None);
+        assert_eq!(phone_window(&c, 36.0, 0.0), None);
     }
 
     #[test]
@@ -3031,6 +3161,8 @@ mod tests {
             out_armed: false,
             in_bar: false,
             bar_px: 0.0,
+            phone: None,
+            typing: false,
         };
         io.key(30, true);
         io.button(272, true);
