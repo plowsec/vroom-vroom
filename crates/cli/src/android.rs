@@ -100,10 +100,27 @@ pub enum AndroidCmd {
     /// What a running VM's camera shows ([virtual_camera]): a picture,
     /// the Mac's camera, or nothing.
     Camera {
-        /// VM definition (TOML), or the name of one of the app's VMs.
-        vm: String,
+        #[command(flatten)]
+        vm: Vm,
         #[command(subcommand)]
         what: crate::android_camera::CameraCmdArg,
+    },
+    /// Set up interception in one go: the proxy on the adapter that
+    /// carries traffic, the proxy doctor, its CA in the system store, a
+    /// TLS check from the guest. Exit 0 only if interception works.
+    Pentest {
+        #[command(flatten)]
+        vm: Vm,
+        /// http://HOST:PORT (Burp, mitmproxy). Default: the VM file's.
+        #[arg(long)]
+        proxy: Option<String>,
+        /// The proxy's CA (PEM or DER). Default: fetched through the
+        /// proxy (mitmproxy, Burp).
+        #[arg(long)]
+        ca: Option<PathBuf>,
+        /// One JSON object: ok, steps (step, verdict, line, next).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -157,7 +174,8 @@ pub fn run(c: AndroidCmd) -> Result<(), String> {
             bootconfig::append(&mut b, &text)?;
             std::fs::write(&out, &b).map_err(|e| format!("{}: {e}", out.display()))
         }
-        AndroidCmd::Camera { vm, what } => crate::android_camera::run(&vm, what),
+        AndroidCmd::Camera { vm, what } => crate::android_camera::run(&vm.vm, vm.state_dir, what),
+        AndroidCmd::Pentest { vm, proxy, ca, json } => crate::android_pentest::run(&vm.vm, vm.state_dir, proxy, ca, json),
         AndroidCmd::Latest => {
             println!("{}", android::fetch::latest_build()?);
             Ok(())

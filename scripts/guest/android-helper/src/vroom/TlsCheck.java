@@ -18,7 +18,8 @@ import javax.net.ssl.TrustManagerFactory;
  *   system   trust from AndroidCAStore's "system:" entries only: what an
  *            app with targetSdk >= 24 and the default network security
  *            config trusts
- * Each: OK <http code> <peer subject>, or FAIL <exception>. Exit 0 if
+ * Each: OK <http code> <peer subject> issuer <its issuer>, or FAIL
+ * <exception>. Exit 0 if
  * the system line is OK.
  */
 public final class TlsCheck {
@@ -54,8 +55,14 @@ public final class TlsCheck {
             c.setReadTimeout(5000);
             int code = c.getResponseCode();
             Certificate[] chain = c.getServerCertificates();
-            String peer = chain.length > 0 && chain[0] instanceof X509Certificate ? ((X509Certificate) chain[0]).getSubjectX500Principal().getName() : "?";
-            System.out.println(what + " OK " + code + " " + peer);
+            String peer = "?";
+            String issuer = "?";
+            if (chain.length > 0 && chain[0] instanceof X509Certificate) {
+                X509Certificate x = (X509Certificate) chain[0];
+                peer = x.getSubjectX500Principal().getName();
+                issuer = x.getIssuerX500Principal().getName();
+            }
+            System.out.println(what + " OK " + code + " " + peer + " issuer " + issuer);
             c.disconnect();
             return true;
         } catch (Exception e) {

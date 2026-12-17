@@ -82,6 +82,11 @@ pub(crate) fn connect_config(config: &Path) -> Result<(UnixStream, VmConfig), St
     connect_file(config, None, crate::load, crate::default_state_dir)
 }
 
+/// As `connect_config`, with the state dir given (`--state-dir`) or not.
+pub(crate) fn connect_state(config: &Path, dir: Option<PathBuf>) -> Result<(UnixStream, VmConfig), String> {
+    connect_file(config, dir, crate::load, crate::default_state_dir)
+}
+
 fn connect_file(config: &Path, dir: Option<PathBuf>, load: Load, state_dir: StateDir) -> Result<(UnixStream, VmConfig), String> {
     let cfg = load(config)?;
     let dir = dir.unwrap_or_else(|| state_dir(config, &cfg));

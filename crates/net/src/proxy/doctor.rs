@@ -42,6 +42,9 @@ pub struct Ca {
     pub sha256: String,
     /// Where it came from (paste into the guest's trust store).
     pub url: String,
+    /// The certificate itself (DER), for installing it in a guest.
+    #[serde(skip)]
+    pub der: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -385,7 +388,7 @@ pub fn run(host: &str, port: u16, probe: &str) -> Report {
                 Some(((subject, _), d)) => {
                     let sha256 = sha256_hex(d);
                     r.add("ca", Verdict::Info, format!("CA {subject}, SHA-256 {sha256} ({ca_url})"), "");
-                    r.ca = Some(Ca { subject, sha256, url: ca_url.into() });
+                    r.ca = Some(Ca { subject, sha256, url: ca_url.into(), der: d.to_vec() });
                 }
                 None => r.add("ca", Verdict::Warn, format!("no CA certificate at {ca_url}"), "export the CA from the proxy by hand"),
             }
@@ -520,6 +523,7 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let ca = fake_cert("mitmproxy", "mitmproxy");
+        let ca_der = ca.clone();
         let leaf = fake_cert("example.com", "mitmproxy");
         let t = std::thread::spawn(move || {
             for s in l.incoming().take(5) {
@@ -555,6 +559,7 @@ mod tests {
         assert!(!r.failed(), "{r:#?}");
         assert_eq!(r.product.as_deref(), Some("mitmproxy"));
         assert_eq!(r.ca.as_ref().map(|c| c.subject.as_str()), Some("CN=mitmproxy, O=Org"));
+        assert_eq!(r.ca.as_ref().map(|c| c.der.clone()), Some(ca_der), "the DER bytes come too");
         assert_eq!(r.intercepts, Some(true), "{r:#?}");
         // Nothing listening: a failed connect, nothing after.
         let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

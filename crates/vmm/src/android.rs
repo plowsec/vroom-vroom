@@ -154,6 +154,7 @@ impl Watched {
     fn serve(&mut self, mut s: UnixStream, p: &Provision) {
         let needle = vroom_tools::android::provision::init_rc_missing_line();
         let mut b = [0u8; 16 << 10];
+        let mut recovery_said = false;
         loop {
             match s.read(&mut b) {
                 Ok(0) => return,
@@ -164,6 +165,12 @@ impl Watched {
                     if self.saw(&b[..n], needle.as_bytes()) {
                         p.init_rc_missing();
                     }
+                    // init gave up on userdata (its key in /metadata gone,
+                    // say): a phone would offer a factory reset in recovery.
+                    if !recovery_said && b[..n].windows(RECOVERY.len()).any(|w| w == RECOVERY.as_bytes()) {
+                        recovery_said = true;
+                        log::warn!("android: Android asks for recovery (see android/kernel.log: \"{RECOVERY}\"); vroom boots it normally again. init_user0_failed: userdata can't be decrypted (its key in /metadata is gone): only a new VM helps");
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => return,
@@ -171,6 +178,10 @@ impl Watched {
         }
     }
 }
+
+/// init's line when it wants recovery (Cuttlefish's own launcher would
+/// boot it; vroom has none).
+const RECOVERY: &str = "Rebooting into recovery";
 
 /// vroom's files on the device (vroom_tools::android::provision) and
 /// whether the bootconfig names its init script. Set once the VMM put

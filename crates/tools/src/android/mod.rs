@@ -199,6 +199,9 @@ pub fn nics(adb_port: u16) -> Vec<Nic> {
     ]
 }
 
+/// Burp's and mitmproxy's default listener: in new VM files, off.
+pub const DEFAULT_PROXY: &str = "http://127.0.0.1:8080";
+
 /// The VM's settings.
 #[derive(Debug, Clone)]
 pub struct Spec {
@@ -247,6 +250,11 @@ pub fn vm_toml(s: &Spec, cmdline: &str) -> String {
         t += &format!("\n# {}\n[[net]]\nmode = \"nat\"\n", n.role);
         if let Some(p) = n.adb_port {
             t += &format!("port_forwards = [{{ host_port = {p}, guest_port = 5555 }}]\n");
+            // Off, but its port is one the sandbox lets the VMM reach: Burp
+            // or mitmproxy there turns on without a restart
+            // (`vroom android pentest NAME`, `vroom proxy NAME set`).
+            t += &format!("# Intercepting proxy (Burp, mitmproxy): `vroom android pentest {}` turns it on.\n", s.name);
+            t += &format!("proxy = {{ url = \"{DEFAULT_PROXY}\", enabled = false }}\n");
         }
     }
     t += &format!("\n[display]\ngpu = \"virtio2d\"\nwidth = {}\nheight = {}\n", s.width, s.height);
@@ -335,6 +343,11 @@ mod tests {
         assert!(toml.contains("os = \"android\"") && toml.contains("bootconfig = \"bootconfig\""));
         assert!(toml.contains("cmdline = \"console=hvc0 earlycon=pl011,mmio32,0x9000000 loop.max_part=7 bootconfig console=x\""));
         assert_eq!(toml.matches("[[net]]").count(), 3);
+        // The proxy: off, on the adapter that carries traffic (the sandbox allows its port).
+        let c = vroom_config::VmConfig::from_toml(&toml).unwrap();
+        let p = c.nets[2].proxy.as_ref().unwrap();
+        assert!(!p.enabled && p.url == DEFAULT_PROXY && c.nets[2].proxy_port() == Some(8080));
+        assert!(c.nets[0].proxy.is_none() && c.nets[1].proxy.is_none());
         let disk = std::fs::read(d.join("os.img")).unwrap();
         let parts = gpt::tests::check_disk(&disk);
         let names: Vec<&str> = parts.iter().map(|p| p.0.as_str()).collect();

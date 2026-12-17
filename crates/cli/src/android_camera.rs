@@ -28,7 +28,7 @@ pub enum CameraCmdArg {
     Status,
 }
 
-pub fn run(vm: &str, c: CameraCmdArg) -> Result<(), String> {
+pub fn run(vm: &str, state_dir: Option<PathBuf>, c: CameraCmdArg) -> Result<(), String> {
     let cmd = match c {
         CameraCmdArg::Image { file } => {
             let (width, height, rgb) = load(&file)?;
@@ -38,7 +38,7 @@ pub fn run(vm: &str, c: CameraCmdArg) -> Result<(), String> {
         CameraCmdArg::Off => CameraCmd::Off,
         CameraCmdArg::Status => CameraCmd::Status,
     };
-    let (mut s, cfg) = crate::guest::connect_config(&crate::guest::find(vm))?;
+    let (mut s, cfg) = crate::guest::connect_state(&crate::guest::find(vm), state_dir)?;
     if cfg.virtual_camera.is_none() {
         return Err(format!("{}: no [virtual_camera] in the VM file", cfg.name));
     }

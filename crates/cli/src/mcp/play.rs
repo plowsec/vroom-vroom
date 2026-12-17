@@ -211,6 +211,7 @@ fn violations(cfg: &mut VmConfig, name: &str, dir: &Path, allow_lan: bool) -> Ve
     no(!cfg.shares.is_empty(), "shared folders");
     no(!cfg.usb.is_empty(), "USB devices");
     no(cfg.camera, "the camera");
+    no(cfg.virtual_camera.is_some_and(|v| v.mac), "the Mac camera as the virtual camera's picture ([virtual_camera] mac)");
     no(cfg.audio.input, "the microphone");
     no(cfg.gateway.is_some(), "a gateway");
     no(!matches!(cfg.serial, Serial::Stdio | Serial::None), "a serial console file");

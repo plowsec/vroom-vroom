@@ -102,15 +102,22 @@ pub fn run(a: ProxyArgs, load: Load) -> Result<(), String> {
     }
 }
 
-struct Vm {
-    path: PathBuf,
-    cfg: VmConfig,
-    dir: PathBuf,
+pub(crate) struct Vm {
+    pub path: PathBuf,
+    pub cfg: VmConfig,
+    pub dir: PathBuf,
 }
 
 impl Vm {
+    pub(crate) fn open(vm: &str, state_dir: Option<PathBuf>) -> Result<Vm, String> {
+        let path = crate::guest::find(vm);
+        let cfg = crate::load(&path)?;
+        let dir = state_dir.unwrap_or_else(|| cfg.default_state_dir(&path));
+        Ok(Vm { path, cfg, dir })
+    }
+
     /// The running VM's answer; None: it isn't running.
-    fn ask(&self, req: &Request) -> Result<Option<Reply>, String> {
+    pub(crate) fn ask(&self, req: &Request) -> Result<Option<Reply>, String> {
         let Some(sock) = vroom_vmm::state::hostile::running_socket(&self.dir, vroom_vmm::control::CONTROL_FILE, "ctl") else {
             return Ok(None);
         };
@@ -152,13 +159,13 @@ impl Vm {
     }
 
     /// The proxy the file names (the first adapter with one).
-    fn file_proxy(&self, nics: &[usize]) -> Option<&NetProxy> {
+    pub(crate) fn file_proxy(&self, nics: &[usize]) -> Option<&NetProxy> {
         nics.iter().find_map(|&i| self.cfg.nets[i].proxy.as_ref())
     }
 }
 
 /// `url`'s IP:port, looked up here (the VMM's sandbox can't).
-fn resolve(url: &str) -> Result<String, String> {
+pub(crate) fn resolve(url: &str) -> Result<String, String> {
     use std::net::ToSocketAddrs;
     let (host, port) = vroom_config::proxy_addr(url).map_err(|e| e.to_string())?;
     let a = (host.as_str(), port).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or_else(|| format!("{host}: no address"))?;
@@ -208,8 +215,8 @@ fn set(vm: &Vm, url: Option<String>, ports: Option<String>, quic: Option<String>
             print_status(&st, None);
             Ok(())
         }
-        Some(Reply::Error { why }) if saved => Err(format!("{where_}, for the next start. Not now: {why}")),
-        Some(Reply::Error { why }) => Err(why),
+        Some(Reply::Error { why }) if saved => Err(format!("{url}: {where_}, from the VM's next start. Not now: {}", not_now(vm, &why))),
+        Some(Reply::Error { why }) => Err(not_now(vm, &why)),
         Some(_) => Err("a strange answer".into()),
         None if saved => {
             println!("{} isn't running: proxy {url} ({addr}) from its next start; {where_}", vm.cfg.name);
@@ -217,6 +224,26 @@ fn set(vm: &Vm, url: Option<String>, ports: Option<String>, quic: Option<String>
         }
         None => Err(format!("{} isn't running (--once changes only a running VM)", vm.cfg.name)),
     }
+}
+
+/// Why the running VM won't take a proxy now, and what works without a
+/// restart when the sandbox is the reason.
+pub(crate) fn not_now(vm: &Vm, why: &str) -> String {
+    if !why.contains("sandbox reaches its loopback only") {
+        return why.to_string();
+    }
+    let ports = match vm.ask(&Request::Status) {
+        Ok(Some(Reply::Status(st))) => st.loopback_ports.unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let name = &vm.cfg.name;
+    let mut s = format!("the VM's sandbox lets it reach this Mac's loopback only on the ports it started with ({}): restart the VM to use another port", ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", "));
+    if let Some(p) = ports.first() {
+        s += &format!(
+            ". No restart: run the proxy on 127.0.0.1:{p} (Burp: Proxy > Proxy settings > listener; mitmdump --listen-port {p}), then `vroom proxy {name} set http://127.0.0.1:{p}`"
+        );
+    }
+    s
 }
 
 fn off(vm: &Vm, nic: Option<u8>, once: bool) -> Result<(), String> {
@@ -241,7 +268,7 @@ fn off(vm: &Vm, nic: Option<u8>, once: bool) -> Result<(), String> {
 
 /// Write `f(current)` as the proxy of adapters `nics` in the VM file,
 /// changing only that key (comments and layout stay).
-fn save(path: &Path, nics: &[usize], f: &dyn Fn(Option<&NetProxy>) -> Option<NetProxy>) -> Result<(), String> {
+pub(crate) fn save(path: &Path, nics: &[usize], f: &dyn Fn(Option<&NetProxy>) -> Option<NetProxy>) -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let before = VmConfig::from_toml(&text).map_err(|e| e.to_string())?;
     let out = edit(&text, &before, nics, f)?;
@@ -323,7 +350,7 @@ fn status(vm: &Vm, json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn print_status(st: &proxy::Status, recent: Option<&[Record]>) {
+pub(crate) fn print_status(st: &proxy::Status, recent: Option<&[Record]>) {
     for a in &st.adapters {
         let n = a.nic as usize + 1;
         let (Some(url), Some(addr)) = (&a.url, &a.addr) else {

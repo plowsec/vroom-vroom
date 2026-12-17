@@ -2,6 +2,7 @@
 
 mod android;
 mod android_camera;
+mod android_pentest;
 mod camera;
 mod clip;
 mod disk;
