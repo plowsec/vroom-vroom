@@ -245,7 +245,9 @@ pub fn apply(d: &mut Device, camera: bool) -> adb::Result<Report> {
     // without it, or one from before it: now, then the HAL restarted).
     let mounted = camera && r.run(&format!("nsenter -t 1 -m -- sh {CAMERA_SH} cfg"))?.contains("vroom-camera: mounted");
     if camera && (!active || mounted) && r.run(&format!("getprop init.svc.{CAMERA_HAL}"))? == "running" {
-        r.run(&format!("sh {CAMERA_SH} now"))?;
+        // With the init script, its trigger does the restart (two at once
+        // can hang the HAL): a HAL restart is enough.
+        r.run(&if active { format!("stop {CAMERA_HAL}; start {CAMERA_HAL}") } else { format!("sh {CAMERA_SH} now") })?;
         camera_now = true;
     }
     if !active {
