@@ -113,6 +113,55 @@ Undo: a fresh VM.
 
 Licence: Google's apps are proprietary; MindTheGapps is a third-party package. Not shipped with vroom: the user downloads it.
 
+## Camera and QR codes
+
+Apps see one back camera. It shows a picture you pick, the Mac's camera, or a gray "No image set" frame.
+
+```sh
+scripts/android-camera-fix.sh localhost:5555      # once per VM (see below); needs adb
+vroom android camera NAME image qr.png             # PNG or JPEG; live, no app restart
+vroom android camera NAME mac                      # the Mac's camera (window open)
+vroom android camera NAME off                      # placeholder
+vroom android camera NAME status
+# source: image 370x370; guest reads 1920x1080 at 5 fps; back facing; Mac camera allowed
+```
+
+`NAME`: a VM name or its `.toml`. VM file (`vroom new --os android` writes it):
+
+```toml
+[virtual_camera]
+facing = "back"   # or "front"
+mac = true        # `mac` source allowed; never on unless picked
+```
+
+| | |
+|---|---|
+| picture | whole, aspect kept, on a light gray border (≥ 1/12 of the short side: QR quiet zone). Upscaled sharp (no blur), downscaled averaged. Not mirrored. Transparent → white. EXIF rotation applied. ≤64 MiB file; shrunk to 2048 px a side |
+| kept | `<state>/camera/source` + `picture.png`: survives VMM restart, suspend/resume, reboot |
+| `mac` | the Mac camera helper, same gates as `camera = true`: VM window open, macOS permission. Headless: placeholder says "Open the VM's window". `VROOM_CAMERA_TEST=1`: color bars, no camera, no window needed |
+| sizes | 1920x1080, 1280x720, 640x480; NV12; 30/15/5 fps. The HAL caps 1080p at 5 fps, 720p at 7.5 (its webcam defaults) |
+| reported | `LENS_FACING` back, orientation 0, FULL level, no autofocus (AF modes OFF/AUTO accepted, no-op), "flash" listed but does nothing |
+| guest | virtio-media device; Cuttlefish's V4L2 camera HAL (`com.google.emulated.camera.provider.hal.v4l2`, picked by bootconfig). No image change |
+
+Proof (build 17174557): Camera app preview shows the QR; its photo (1920x1080 JPEG) decodes with `zbarimg` to the exact payload; `image` while the app runs changes the preview; works after suspend/resume and reboot; SELinux enforcing.
+
+### Why the fix script
+
+The V4L2 HAL hangs for good if it finds a camera after cameraserver connected to it: it calls cameraserver back under its own lock, cameraserver calls in again. At boot the race is often lost (`dumpsys media.camera` hangs, apps wait forever). The script (adb root + remount, like the GMS one) adds `/system/etc/init/vroom-camera.rc`: whenever the HAL starts (boot, crash), stop cameraserver, restart the HAL, start cameraserver 2 s later. Killing cameraserver alone doesn't free a hung HAL. Lives in the overlay: a new VM needs it again.
+
+| Symptom | Fix |
+|---|---|
+| no camera, `dumpsys media.camera` hangs | run the fix script; or by hand: `adb shell 'su 0 sh -c "stop cameraserver; stop vendor.camera.provider-virtio-media; start vendor.camera.provider-virtio-media; sleep 2; start cameraserver"'` |
+| HAL killed, camera gone | `dumpsys media.camera \| head` (SIGPIPE kills the HAL). Write to a file: `dumpsys media.camera > /data/local/tmp/c.txt` |
+| VM made before `[virtual_camera]` | add the table above and set the bootconfig key to `com.google.emulated.camera.provider.hal.v4l2` (in the VM folder's `bootconfig`) |
+
+Limits:
+
+- Camera app (AOSP Camera2) preview is stretched: sensor orientation 0 on a portrait screen. Photos and the frames scanners read are right (16:9, square QR).
+- One camera; back or front, not both.
+- Apps that refuse non-certified devices (Play Integrity) or check for a real camera model may still refuse.
+- No torch, no autofocus, fixed exposure.
+
 ## The VM folder
 
 | File | What |
@@ -150,7 +199,7 @@ Required (the minimal set that boots; the AVB, camera and lights rows tested by 
 | `androidboot.slot_suffix` | `_a` | |
 | `androidboot.force_normal_boot` | `1` | recovery |
 | `androidboot.vbmeta.device_state` + `androidboot.verifiedbootstate` | `unlocked`, `orange` | first-stage init: "vbmeta digest error isn't allowed", reboot |
-| `androidboot.vendor.apex.com.google.emulated.camera.provider.hal` | `com.google.emulated.camera.provider.hal` | apexd aborts (two APEXes), reboot loop |
+| `androidboot.vendor.apex.com.google.emulated.camera.provider.hal` | `com.google.emulated.camera.provider.hal.v4l2` (the V4L2 HAL: `[virtual_camera]`; VMs made before: `com.google.emulated.camera.provider.hal`, a fake scene) | apexd aborts (two APEXes), reboot loop |
 | `androidboot.vendor.apex.com.android.hardware.keymint` | `com.android.hardware.keymint.rust_nonsecure` | default talks to the host over hvc |
 | `androidboot.vendor.apex.com.android.hardware.gatekeeper` | `com.android.hardware.gatekeeper.nonsecure` | same |
 | `androidboot.vendor.apex.com.android.hardware.graphics.composer` | `com.android.hardware.graphics.composer.ranchu` | |
@@ -173,6 +222,7 @@ Nice to have (vroom sets them): `openthread_node_id=1` (Thread HAL aborts in a l
 | virtio-input keyboard | |
 | virtio-input multitouch | `vroom Touchscreen`, `INPUT_PROP_DIRECT` + `ABS_MT_*`: Android sees an internal TOUCH_SCREEN. Not Cuttlefish's name: its idc pins `touch.displayId` to crosvm's display (EDID), ours differs, every touch is dropped (mapper mode DISABLED). A tablet (`ABS_X/Y`) or mouse is a POINTER (cursor) |
 | virtio-balloon | |
+| virtio-media camera | `[virtual_camera]` only: `/dev/video1` "vroom camera", 64 MiB BAR. `/dev/video0` is the guest's own v4l2loopback |
 | virtio-net x3 | see below |
 
 ### hvc ports

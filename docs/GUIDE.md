@@ -569,6 +569,7 @@ input = true     # microphone, off by default
 - Same gating and permission rules as the microphone.
 - 640x480, 1280x720 or 320x240, at 30 or 15 fps.
 - Testing: `VROOM_CAMERA_TEST=1` sends color bars.
+- Android guests: `[virtual_camera]` instead (a picture, the Mac camera or a placeholder, switched live). [ANDROID.md](ANDROID.md#camera-and-qr-codes).
 
 ## Snapshots, suspend
 

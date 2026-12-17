@@ -209,6 +209,7 @@ Off by default.
 - VMM never touches the camera. Asks for frames only while a window is open and the guest reads them (camera off 2 s after the guest stops); window shows "Camera in use" whenever it asked.
 - Same gap as the mic: a VMM-escaped guest could ask for frames while the VM runs without telling the window; macOS's green camera light can't be faked.
 - Helper frames checked like guest input (size, whole frame).
+- `[virtual_camera]`: the picture source needs no camera; the helper runs only with `mac = true`, and gives frames only when the `mac` source is picked and the gates above hold. Guest side: V4L2 over virtio-media, every ioctl bounds-checked (sizes, buffer indexes, offsets inside the 64 MiB window), 16 sessions, 16 buffers. Picture from the control socket: ≤4096 a side, ≤4 Mpx, exact RGB length; the CLI decodes the file (PNG/JPEG, size and allocation limits), not the VMM. Saved `picture.png` read back with the state-dir checks and PNG limits.
 
 ## Video decoding
 
