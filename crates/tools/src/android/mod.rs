@@ -10,6 +10,7 @@
 //! ```
 //! See docs/ANDROID.md.
 
+pub mod adb;
 pub mod bootconfig;
 pub mod bootimg;
 pub mod fetch;
