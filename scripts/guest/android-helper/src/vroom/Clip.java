@@ -12,19 +12,21 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Clipboard bridge for vroom, run over adb as uid shell:
- *   app_process -cp /data/local/tmp/vroom-android.dex / vroom.Clip
- * shell is allowed to read the clipboard in the background
- * (READ_CLIPBOARD_IN_BACKGROUND), so no app, IME or focus is needed.
+ * Clipboard bridge for vroom, run over adb:
+ *   CLASSPATH=/data/local/tmp/vroom-android.dex app_process / vroom.Clip [PACKAGE]
+ * as uid shell (PACKAGE com.android.shell, the default: it may read the
+ * clipboard in the background, READ_CLIPBOARD_IN_BACKGROUND), or as
+ * another uid with a package of its own. No app, IME or focus needed.
  *
  * Frames both ways: 1 byte type, u32 big-endian length, UTF-8 text.
- *   to the host:   'H' version (once), 'C' the clipboard changed / was asked
+ *   to the host:   'H' version (once), 'C' the clipboard changed (not
+ *                  at start) / was asked
  *   from the host: 'S' set the clipboard, 'G' send it now
  * Ends when stdin ends (the adb stream closed).
  */
 public final class Clip {
     static final String VERSION = "vroom-clip 1";
-    static final String PKG = "com.android.shell";
+    static String pkg = "com.android.shell";
     /** Longest text either way; the host has its own, smaller, limit. */
     static final int MAX = 8 << 20;
 
@@ -34,6 +36,9 @@ public final class Clip {
     static String last;
 
     public static void main(String[] args) throws Exception {
+        if (args.length > 0) {
+            pkg = args[0];
+        }
         out = new DataOutputStream(System.out);
         Class<?> sm = Class.forName("android.os.ServiceManager");
         IBinder b = (IBinder) sm.getMethod("getService", String.class).invoke(null, "clipboard");
@@ -48,7 +53,11 @@ public final class Clip {
                 report(false);
             }
         }, null);
-        report(false);
+        // What's there now isn't news: only changes (and 'G') are sent.
+        last = text((ClipData) call("getPrimaryClip", null, null));
+        if (last == null) {
+            last = "";
+        }
         DataInputStream in = new DataInputStream(System.in);
         while (true) {
             int type;
@@ -140,7 +149,7 @@ public final class Clip {
             int strings = 0;
             for (int i = 0; i < p.length; i++) {
                 if (p[i] == String.class) {
-                    a[i] = strings++ == 0 ? PKG : null;
+                    a[i] = strings++ == 0 ? pkg : null;
                 } else if (p[i] == int.class) {
                     a[i] = 0;
                 } else if (p[i] == ClipData.class) {
