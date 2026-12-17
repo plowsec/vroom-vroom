@@ -33,8 +33,10 @@ use crate::{types, ActivateContext, DeviceState, Reader, Result, VirtioDevice, W
 pub const CAM_WINDOW: u64 = 64 << 20;
 /// Sizes offered, biggest first (the HAL takes the first as the sensor).
 pub const SIZES: [(u32, u32); 3] = [(1920, 1080), (1280, 720), (640, 480)];
-/// Frame rates offered.
-pub const RATES: [u32; 2] = [30, 15];
+/// Frame rates offered. 5: Android's V4L2 HAL caps 1280x720 at 7.5 fps
+/// and 1920x1080 at 5 (its USB webcam defaults) and drops a size with
+/// no rate under its cap.
+pub const RATES: [u32; 3] = [30, 15, 5];
 const MAX_BUFS: u32 = 16;
 /// Open file handles at once (the HAL opens one or two).
 const MAX_SESSIONS: u32 = 16;

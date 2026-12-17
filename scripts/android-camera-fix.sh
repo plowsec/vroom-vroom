@@ -1,0 +1,85 @@
+#!/bin/sh
+# Make the virtual camera ([virtual_camera]) show up on every boot of a
+# userdebug Cuttlefish Android (vroom's `--os android`), over adb. Once per VM.
+#   scripts/android-camera-fix.sh localhost:5555
+# Why: Android's V4L2 camera HAL hangs for good when it finds a camera after
+# cameraserver connected to it (it calls cameraserver back under its own
+# lock); at boot that race is often lost. The fix: an init
+# script, /system/etc/init/vroom-camera.rc, that restarts the HAL, then
+# cameraserver, once booted.
+# What it does: adb root, adb remount (overlayfs; first time: verity off and
+# a reboot), writes the .rc, reboots, checks `dumpsys media.camera`.
+# Running it again is harmless.
+set -eu
+
+[ $# -eq 1 ] || { echo "usage: $0 SERIAL   (SERIAL: host:port, as adb -s)" >&2; exit 2; }
+SER=$1
+command -v adb >/dev/null || { echo "adb not found" >&2; exit 2; }
+
+say() { printf 'camera-fix: %s\n' "$*"; }
+die() { printf 'camera-fix: error: %s\n' "$*" >&2; exit 1; }
+a() { adb -s "$SER" "$@"; }
+sh_() { a shell "$@" | tr -d '\r'; }
+prop() { sh_ getprop "$1"; }
+connect() { case $SER in *:*) adb connect "$SER" >/dev/null 2>&1 || true ;; esac; }
+
+wait_boot() {
+  i=0
+  while [ $i -lt 150 ]; do
+    connect
+    [ "$(prop sys.boot_completed 2>/dev/null || true)" = 1 ] && return 0
+    sleep 2; i=$((i + 1))
+  done
+  die "$SER did not finish booting in 300 s"
+}
+
+be_root() {
+  i=0
+  while [ $i -lt 30 ]; do
+    connect
+    [ "$(sh_ id -u 2>/dev/null || true)" = 0 ] && return 0
+    a root >/dev/null 2>&1 || true
+    sleep 2; i=$((i + 1))
+  done
+  die "adb root failed (not a userdebug build?)"
+}
+
+reboot_wait() {
+  say "rebooting"
+  a reboot >/dev/null 2>&1 || true
+  sleep 10
+  wait_boot
+  be_root
+}
+
+RC=/system/etc/init/vroom-camera.rc
+HAL=com.google.emulated.camera.provider.hal.v4l2
+
+connect
+a get-state >/dev/null 2>&1 || die "no device at $SER (adb connect $SER?)"
+wait_boot
+case $(prop ro.build.fingerprint) in */aosp_cf_*:userdebug/*) ;; *) die "not a userdebug Cuttlefish build" ;; esac
+[ "$(prop ro.boot.vendor.apex.com.google.emulated.camera.provider.hal)" = $HAL ] ||
+  die "the VM doesn't use the V4L2 camera HAL (a VM made before vroom had [virtual_camera]? see docs/ANDROID.md)"
+be_root
+
+if ! a remount 2>&1 | grep -q 'Remount succeeded'; then
+  reboot_wait
+  a remount 2>&1 | grep -q 'Remount succeeded' || die "adb remount failed"
+fi
+
+say "writing $RC"
+# One line a command; init has no sleep, so a root shell does the waiting.
+sh_ "cat > $RC" <<EOF
+# vroom virtual camera (scripts/android-camera-fix.sh). Android's V4L2 camera
+# HAL hangs when it finds a camera after cameraserver connected: once booted,
+# start it again, then cameraserver once it has listed its cameras.
+on property:sys.boot_completed=1 && property:ro.boot.vendor.apex.com.google.emulated.camera.provider.hal=$HAL
+    exec_background u:r:su:s0 root root -- /system/bin/sh -c "stop cameraserver; stop vendor.camera.provider-virtio-media; start vendor.camera.provider-virtio-media; sleep 2; start cameraserver"
+EOF
+sh_ "chmod 0644 $RC; chown root:root $RC; restorecon $RC"
+reboot_wait
+sleep 5
+n=$(sh_ dumpsys media.camera | sed -n 's/^Number of camera devices: //p')
+[ "${n:-0}" -ge 1 ] || die "no camera after the reboot (dumpsys media.camera)"
+say "done: $n camera(s)"
