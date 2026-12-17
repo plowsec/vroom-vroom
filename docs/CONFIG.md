@@ -86,6 +86,8 @@ cmdline = "console=ttyAMA0 root=/dev/vda1"
 | Keyboard | virtio, as for other guests |
 | Guest agent | none: no agent port; `vroom guest` says so; the display keeps `[display]` size (no resize to the window) |
 | Kernel console | `console=hvc0` or `console=ttyAMA0` (serial), both work |
+| Bootconfig `androidboot.init_rc` | set by the VMM (the file's own lines dropped) once vroom's files are on the device; dropped and the VM reset when init can't read it ([ANDROID](ANDROID.md#vroms-files-on-the-device)) |
+| `vroom new` | eth2 gets `proxy = { url = "http://127.0.0.1:8080", enabled = false }`: the sandbox allows that port, `vroom android pentest` turns it on live |
 
 Port roles: `crates/vmm/src/android.rs` (`HVC`). Upstream kernels make only 8 hvc ttys (`HVC_ALLOC_TTY_ADAPTERS`); Android's kernels 64.
 

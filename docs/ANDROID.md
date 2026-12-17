@@ -2,6 +2,18 @@
 
 Google's prebuilt Cuttlefish phone (`aosp_cf_arm64_only_phone-userdebug`, branch `aosp-android-latest-release`), booted directly: no u-boot, no host tools.
 
+## Pentest quick start
+
+```bash
+vroom new phone --os android                 # ~1.3 GB download once, then ~1 s
+vroom-gui phone/phone.toml                   # or vroom run phone/phone.toml (another terminal); boots in ~7 s
+# Burp: Proxy > Proxy settings > listener 127.0.0.1:8080, auth off
+vroom android pentest phone                  # proxy on, doctor, Burp's CA in the system store, TLS check
+vroom android install phone app.apk          # then use the app; traffic shows in Burp
+```
+
+Camera, clipboard and the CA hook need no command ([vroom's files on the device](#vroms-files-on-the-device)). Another proxy port: [pentest](#pentest-one-command). Limits: [Known issues](#known-issues).
+
 ## Make one
 
 ```bash
@@ -118,7 +130,6 @@ Licence: Google's apps are proprietary; MindTheGapps is a third-party package. N
 Apps see one back camera. It shows a picture you pick, the Mac's camera, or a gray "No image set" frame.
 
 ```sh
-scripts/android-camera-fix.sh localhost:5555      # once per VM (see below); needs adb
 vroom android camera NAME image qr.png             # PNG or JPEG; live, no app restart
 vroom android camera NAME mac                      # the Mac's camera (window open)
 vroom android camera NAME off                      # placeholder
@@ -145,14 +156,18 @@ mac = true        # `mac` source allowed; never on unless picked
 
 Proof (build 17174557): Camera app preview shows the QR; its photo (1920x1080 JPEG) decodes with `zbarimg` to the exact payload; `image` while the app runs changes the preview; works after suspend/resume and reboot; SELinux enforcing.
 
-### Why the fix script
+### The HAL's boot race (vroom handles it)
 
-The V4L2 HAL hangs for good if it finds a camera after cameraserver connected to it: it calls cameraserver back under its own lock, cameraserver calls in again. At boot the race is often lost (`dumpsys media.camera` hangs, apps wait forever). The script (adb root + remount, like the GMS one) adds `/system/etc/init/vroom-camera.rc`: whenever the HAL starts (boot, crash), stop cameraserver, restart the HAL, start cameraserver 2 s later. Killing cameraserver alone doesn't free a hung HAL. Lives in the overlay: a new VM needs it again.
+The V4L2 HAL hangs for good if it finds its camera after cameraserver connected to it: it calls cameraserver back under its own lock, cameraserver calls in again. At boot the race is often lost (2 of 4 boots): `dumpsys media.camera` hangs, apps wait forever. Killing cameraserver alone doesn't free a hung HAL.
+
+vroom's init script ([below](#vroms-files-on-the-device)) runs `/metadata/vroom/camera.sh` whenever the HAL starts once booted (boot, crash): stop cameraserver, restart the HAL, start cameraserver 2 s later. On the first boot of a new VM (the script isn't read yet) the VMM runs it once over adb. No remount, verity on.
+
+Healed, not avoided: the module (`virtio-media.ko`, `dlkm_loader`) is loaded ~0.8 s before the HAL starts and `/dev/video1` is there, so device order or a wait on the node changes nothing; the HAL finds the camera late by itself. Holding cameraserver back until then would mean overriding its stock service definition (not tried).
 
 | Symptom | Fix |
 |---|---|
-| no camera, `dumpsys media.camera` hangs | run the fix script; or by hand: `adb shell 'su 0 sh -c "stop cameraserver; stop vendor.camera.provider-virtio-media; start vendor.camera.provider-virtio-media; sleep 2; start cameraserver"'` |
-| HAL killed, camera gone | `dumpsys media.camera \| head` (SIGPIPE kills the HAL). Write to a file: `dumpsys media.camera > /data/local/tmp/c.txt` |
+| no camera, `dumpsys media.camera` hangs | `vroom android shell NAME -- su 0 sh /metadata/vroom/camera.sh now` |
+| HAL killed, camera gone | `dumpsys media.camera \| head` (SIGPIPE kills the HAL; init restarts it, camera.sh fixes it). Write to a file: `dumpsys media.camera > /data/local/tmp/c.txt` |
 | VM made before `[virtual_camera]` | add the table above and set the bootconfig key to `com.google.emulated.camera.provider.hal.v4l2` (in the VM folder's `bootconfig`) |
 
 Limits:
@@ -161,6 +176,26 @@ Limits:
 - One camera; back or front, not both.
 - Apps that refuse non-certified devices (Play Integrity) or check for a real camera model may still refuse.
 - No torch, no autofocus, fixed exposure.
+
+## vroom's files on the device
+
+The VMM keeps a few files in `/metadata/vroom` over its own adb connection, once per guest boot after `sys.boot_completed` (as root through `su 0`: adbd isn't restarted). Idempotent, versioned (`version`; rewritten only when vroom's fragments change). No remount, verity on, SELinux enforcing. userdebug builds only.
+
+| File | What |
+|---|---|
+| `init.rc` | the stock init scripts (imports), then vroom's fragments: `ca` (`on zygote-start`: `ca.sh`), `camera` (HAL started once booted: `camera.sh`) |
+| `ca.sh`, `cacerts/` | the CA overlay ([CA certificates](#ca-certificates-system-store)) |
+| `camera.sh` | [the HAL's boot race](#the-hals-boot-race-vroom-handles-it) |
+| `version` | `1` |
+
+| | |
+|---|---|
+| bootconfig | the VMM adds `androidboot.init_rc = /metadata/vroom/init.rc` at each (re)boot once the files are there (`<state>/android/provisioned`); the VM file's own `androidboot.init_rc` lines are dropped |
+| first boot | files written, camera fixed live; `init.rc` is read from the next boot on |
+| `/metadata` wiped (or `init.rc` gone) | init logs `Unable to read config file '/metadata/vroom/init.rc'` (hvc0): the VMM drops the key, resets the VM (one extra boot), writes the files again |
+| log | `vroom run`: warnings only (`RUST_LOG=info` for each step) |
+
+Blank `/metadata` alone still doesn't boot, with or without vroom: userdata's encryption key lives there (`vold: No key found in /metadata/vold/metadata_encryption/key`), init asks for recovery (`init_user0_failed`), vroom has none and boots normally again: a loop. The VMM says so once. Blank `metadata` and `userdata` together (a factory reset) boot.
 
 ## The VM folder
 
@@ -296,14 +331,15 @@ How:
 | certs | `/metadata/vroom/cacerts/HASH.0` (PEM), labelled `system_security_cacerts_file` |
 | overlay | read-only overlayfs `lowerdir=/metadata/vroom/cacerts:STORE` on `/apex/com.android.conscrypt/cacerts` and `/system/etc/security/cacerts` |
 | running apps | `ca.sh all` mounts it in every mount namespace (`nsenter`): init, zygotes, each app |
-| reboot | VM bootconfig `androidboot.init_rc=/metadata/vroom/init.rc`: init reads it instead of `/system/etc/init/hw/init.rc`; it imports the stock scripts and, `on zygote-start`, runs `ca.sh` as `u:r:su:s0` (init itself may not mount there) |
-| remove | deletes the cert, re-applies; `remove all` also drops the bootconfig key |
+| reboot | vroom's `init.rc` ([files on the device](#vroms-files-on-the-device)): `on zygote-start`, runs `ca.sh` as `u:r:su:s0` (init itself may not mount there) |
+| root | `su 0` from adb's shell: adbd isn't restarted |
+| remove | deletes the cert, re-applies (unmounted when none are left) |
 
 Limits:
 
-- userdebug only (`ro.debuggable=1`, `adb root`, `su`). Up to 64 certs.
-- The bootconfig is the VM's: `vroom android ca` edits `<vm>/bootconfig`; the VMM re-reads it at each boot. Editing it by hand works the same.
-- Wiping `/metadata` with the key set: no init.rc, no boot. Fix: drop `androidboot.init_rc` from the bootconfig.
+- userdebug only (`ro.debuggable=1`, `su`). Up to 64 certs.
+- Installed on a VM's first boot: in every app now; after reboots from the next boot on (`init.rc` isn't read yet).
+- Wiping `/metadata`: the CAs go with it; the VMM recovers the boot ([above](#vroms-files-on-the-device)).
 - WebView/Chrome treat system CAs as public roots: a cert for an IP or an internal name (`.local`, private IPs) fails with `net_error -210` (`ERR_CERT_NON_UNIQUE_NAME`), not `-202`. Use a public-looking DNS name. Java/Conscrypt clients don't care.
 - An app that already validated a host may reuse its session: restart it to see a change.
 
@@ -318,14 +354,24 @@ vroom android clip set VM TEXT
 
 How: a helper dex (`vroom-android.dex`) runs over adb with `app_process` as uid shell (package `com.android.shell`, which holds `READ_CLIPBOARD_IN_BACKGROUND`), listens for clipboard changes and talks frames on stdin/stdout. The VMM drives it as a guest agent offering only clipboard text.
 
-Build the helper (Debian/Ubuntu: `apt-get install --no-install-recommends openjdk-17-jdk-headless dalvik-exchange android-sdk-platform-23`):
+### The helper dex
+
+Built from Java (`scripts/guest/android-helper/src`: `Clip`, `TlsCheck`) in a Linux VM: the Mac has no javac or d8. Not in git.
 
 ```bash
-sh scripts/guest/android-helper/build.sh OUT_DIR       # OUT_DIR/vroom-android.dex
-cp OUT_DIR/vroom-android.dex <guest-tools>/android/    # target/guest-tools/android/ or vroom.app/Contents/Resources/guest-tools/android/
+# in a Debian/Ubuntu VM with the vroom agent, once:
+apt-get install --no-install-recommends openjdk-17-jdk-headless dalvik-exchange android-sdk-platform-23
+# on the Mac:
+scripts/build-android-helper.sh VM    # -> target/guest-tools/android/vroom-android.dex, prints its sha256
 ```
 
-Or `VROOM_ANDROID_HELPER=/path/vroom-android.dex`. Pushed to `/data/local/tmp/vroom-android.dex` when missing or changed.
+| | |
+|---|---|
+| tools (Ubuntu 26.04) | `openjdk-17-jdk-headless 17.0.21.1+2-1~26.04.1`, `dalvik-exchange 10.0.0+r36-4build1`, `android-sdk-platform-23 6.0.1+r72-6ubuntu2` |
+| sha256 (this tree) | `372af358c12ed4879c0a3ddaf852e75b608e56f41d955a88079f1516ccc14751` (8132 bytes); rebuilds give the same bytes |
+| found at | `VROOM_ANDROID_HELPER`, else `guest-tools/android/` (`target/guest-tools/` in a build, `vroom.app/Contents/Resources/guest-tools/` in the app; `scripts/app.sh` copies it, `make-guest-tools.sh` keeps it and says when it's missing) |
+| on the device | `/data/local/tmp/vroom-android.dex`, pushed when missing or changed |
+| missing | the VMM logs one line (`android: no Android helper dex ...: no clipboard sync (the rest works)`); `vroom android clip` and the `check` step of `vroom android pentest` fail; camera, CA, proxy work |
 
 Limits:
 
@@ -333,6 +379,25 @@ Limits:
 - Android shows "Shell pasted from your clipboard" when an app reads text that came from the Mac.
 - An emptied Android clipboard doesn't empty the Mac's.
 - Needs adbd up (any boot after `sys.boot_completed`); a locked screen doesn't matter.
+
+## Pentest: one command
+
+```bash
+vroom android pentest VM [--proxy http://127.0.0.1:8080] [--ca burp.der] [--json]
+```
+
+| Step | Checks | Fails when |
+|---|---|---|
+| `vm` | running, Android booted (waits up to 120 s), root (`su`), vroom's files | not running; not userdebug |
+| `proxy` | on the NAT adapter with the adb forward (eth2), live and saved in the VM file (`--proxy`, else the file's) | the sandbox: a loopback port the VM didn't start with (restart, or run the proxy on an allowed port: the message lists them) |
+| `doctor` | the proxy from the Mac: listens, CONNECT, product, CA, TLS intercepted (`vroom proxy VM doctor`) | not listening, auth on, no interception |
+| `ca` | `--ca FILE` (PEM/DER), else fetched through the proxy: mitmproxy `http://mitm.it/cert/pem`, Burp `http://burp/cert` | other proxies without `--ca` |
+| `store` | the CA in the system store (`vroom android ca install`) | |
+| `check` | the helper's Java TLS client (system CAs only, as an app with targetSdk 24+) to https://example.com/ through the proxy, and the NAT's record for it: `intercepted` | CA not trusted (`cert_rejected`), not proxied, no helper dex |
+
+Exit 0 only if every step passes. Each step: `ok`/`warn`/`FAIL`/`info`, a line, and `->` what to do. `--json`: `{vm, ok, proxy, product, ca, steps: [{step, verdict, line, next}]}`.
+
+`vroom new --os android` writes `proxy = { url = "http://127.0.0.1:8080", enabled = false }` on eth2: the sandbox allows port 8080 from the start, so Burp's default listener turns on without a restart. Other ports: in the VM file before the start, or restart.
 
 ## QEMU reference
 
@@ -356,6 +421,20 @@ qemu-system-aarch64 -machine virt,gic-version=3,usb=off,highmem-ecam=off -accel 
 Boot to `VIRTUAL_DEVICE_BOOT_COMPLETED` (logcat): ~8 s, first boot included. ~1.4 GB used at idle.
 
 ## Known issues
+
+Pentest limits:
+
+| | |
+|---|---|
+| detection | `userdebug`, `test-keys`, unlocked (orange), `ro.debuggable=1`, `su`, emulator-ish props (`ro.hardware=cutf_cvm`, `vsoc_*`): root/emulator checks in banking apps see it |
+| Play Integrity | fails (device and strong verdicts): apps that require it refuse. KeyMint is software (no hardware attestation) |
+| telephony | no SIM, no SMS, no calls (no modem simulator): SMS OTP flows need another phone |
+| 32-bit apps | don't install: arm64-only image |
+| camera | 5 fps at 1080p, 7.5 at 720p (the HAL's caps); preview stretched in the Camera app; no autofocus/torch |
+| clipboard | Android shows "Shell pasted from your clipboard" when an app reads Mac text |
+| TLS 1.3 | `cert_rejected` for TLS 1.3 is inferred (the alert is encrypted): the client closed right after the proxy's certificate |
+| proxies | tested with mitmproxy 8.1.1 only; Burp untested (same CONNECT and `http://burp/cert` paths) |
+| pinning | the system CA doesn't beat certificate pinning: Frida/objection or a patched APK |
 
 - No vroom agent: no `vroom guest`, the screen stays `[display]` size (no rotation to the window). Clipboard: through adb, see [Clipboard](#clipboard).
 - The window's Shut down opens the power menu; a scripted shutdown needs adb (`reboot -p`).

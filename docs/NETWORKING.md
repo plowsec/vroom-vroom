@@ -57,7 +57,7 @@ vroom proxy VM doctor [--json] [--site example.com]   # checks the proxy from th
 | Other ports, gateway, DNS alias | as before (direct; `allow_host_loopback`, `host_ports` rules) |
 
 - Live: set/off/ports/QUIC change new connections; open ones stay.
-- Sandbox: the VMM connects to the proxy. Proxy on host loopback (or one of the host's addresses): its port must be in the VM file at start (`proxy`, on or off); else `set` says to restart. A LAN proxy: any time, if the VM started with a NAT adapter.
+- Sandbox: the VMM connects to the proxy. Proxy on host loopback (or one of the host's addresses): its port must be in the VM file at start (`proxy`, on or off). Another port while it runs: `set` saves it for the next start and says the ports allowed now; no restart if the proxy listens on one of those. A LAN proxy: any time, if the VM started with a NAT adapter. Android VMs from `vroom new` start with 127.0.0.1:8080 allowed (off).
 - Name lookups: the VMM can't resolve after start; `vroom proxy` resolves and sends the IP.
 - Control: one JSON line on the VM's control socket (`vroom_net::proxy::Request` / `Reply`); the window: `ToVmm::Proxy` / `ToViewer::Proxy` (same JSON).
 

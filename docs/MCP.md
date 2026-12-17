@@ -100,7 +100,7 @@ vroom mcp --debugger ...          # any mode: stdio, serve, tunnel
 | VM settings | name, OS, CPUs, memory, disk, desktop. No shares, USB, port forwards, bridged, host loopback |
 | limits | VMs, running VMs, CPUs, memory and disk per VM (flags above) |
 
-- Checked again at every `vm_start`: a VM file with a share, USB device, non-NAT network, host loopback, LAN access, the sandbox off or a disk outside its folder doesn't start. You can still edit a playground VM file by hand; anything outside the policy stops it from starting.
+- Checked again at every `vm_start`: a VM file with a share, USB device, the camera or microphone (`camera`, `[virtual_camera] mac`, `audio.input`), non-NAT network, host loopback, LAN access, the sandbox off or a disk outside its folder doesn't start. You can still edit a playground VM file by hand; anything outside the policy stops it from starting.
 - A playground guest is as isolated as any vroom guest ([SECURITY.md](SECURITY.md#mcp-vroom-mcp)).
 
 ## Files
