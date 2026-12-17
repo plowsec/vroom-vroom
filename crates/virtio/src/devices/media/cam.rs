@@ -386,7 +386,7 @@ impl Handler {
                 if code == ioc::S_PARM {
                     // Seconds a frame: numerator / denominator.
                     let (num, den) = (get_u32(&b, 12), get_u32(&b, 16));
-                    s.fps = if num == 0 { RATES[0] } else { nearest_rate(den / num) };
+                    s.fps = den.checked_div(num).map_or(RATES[0], nearest_rate);
                 }
                 b[4..].fill(0);
                 put_u32(&mut b, 4, CAP_TIMEPERFRAME);

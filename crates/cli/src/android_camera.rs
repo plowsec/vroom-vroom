@@ -147,9 +147,8 @@ mod tests {
     fn jpeg_decodes_and_junk_doesnt() {
         let img = image::RgbImage::from_pixel(16, 8, image::Rgb([200, 200, 200]));
         let mut out = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap_or_else(|_| {
-            // Encoder not built: decoding is what matters here.
-        });
+        // No JPEG encoder built in: then only the decoding is tested.
+        let _ = img.write_to(&mut out, image::ImageFormat::Jpeg);
         if !out.get_ref().is_empty() {
             let (w, h, _) = decode(out.get_ref()).unwrap();
             assert_eq!((w, h), (16, 8));

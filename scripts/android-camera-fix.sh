@@ -6,8 +6,8 @@
 # cameraserver connected to it (it calls cameraserver back under its own
 # lock). That race is often lost at boot and on every HAL restart. The fix:
 # an init script, /system/etc/init/vroom-camera.rc: whenever the HAL starts
-# (once booted), restart cameraserver 2 s later. Killing cameraserver frees
-# a hung HAL; the new one connects after the HAL has its cameras.
+# (once booted), stop cameraserver, restart the HAL, start cameraserver 2 s
+# later, once the HAL has its cameras.
 # What it does: adb root, adb remount (overlayfs; first time: verity off and
 # a reboot), writes the .rc, reboots, checks `dumpsys media.camera`.
 # Running it again is harmless.
@@ -73,10 +73,12 @@ say "writing $RC"
 # init has no sleep: a root shell does the waiting.
 sh_ "cat > $RC" <<'EOF'
 # vroom virtual camera (scripts/android-camera-fix.sh). Android's V4L2 camera
-# HAL hangs when it finds a camera after cameraserver connected: whenever
-# the HAL (re)starts, start cameraserver again once the HAL has its cameras.
+# HAL hangs for good when it finds a camera after cameraserver connected.
+# Whenever the HAL starts (once booted): stop cameraserver, start the HAL
+# again, start cameraserver once the HAL has its cameras. The property stops
+# the HAL's own restart from setting this off again. ($$: init's escape for $.)
 on property:sys.boot_completed=1 && property:init.svc.vendor.camera.provider-virtio-media=running
-    exec_background u:r:su:s0 root root -- /system/bin/sh -c "stop cameraserver; sleep 2; start cameraserver"
+    exec_background u:r:su:s0 root root -- /system/bin/sh -c "[ x$$(getprop vendor.vroom.camera_restart) = x1 ] && setprop vendor.vroom.camera_restart 0 && exit 0; setprop vendor.vroom.camera_restart 1; stop cameraserver; stop vendor.camera.provider-virtio-media; start vendor.camera.provider-virtio-media; sleep 2; start cameraserver"
 EOF
 sh_ "chmod 0644 $RC; chown root:root $RC; restorecon $RC"
 reboot_wait

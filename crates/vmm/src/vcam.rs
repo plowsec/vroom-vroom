@@ -306,9 +306,9 @@ pub(crate) fn decode_png(b: &[u8]) -> std::result::Result<Picture, String> {
     let px = &buf[..f.buffer_size()];
     let rgb: Vec<u8> = match f.color_type {
         png::ColorType::Rgb => px.to_vec(),
-        png::ColorType::Rgba => px.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect(),
+        png::ColorType::Rgba => px.as_chunks::<4>().0.iter().flat_map(|c| [c[0], c[1], c[2]]).collect(),
         png::ColorType::Grayscale => px.iter().flat_map(|&g| [g, g, g]).collect(),
-        png::ColorType::GrayscaleAlpha => px.chunks_exact(2).flat_map(|c| [c[0], c[0], c[0]]).collect(),
+        png::ColorType::GrayscaleAlpha => px.as_chunks::<2>().0.iter().flat_map(|c| [c[0], c[0], c[0]]).collect(),
         png::ColorType::Indexed => return Err("indexed PNG".into()),
     };
     Picture::new(w, h, rgb)

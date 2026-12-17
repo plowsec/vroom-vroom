@@ -153,8 +153,8 @@ pub fn yuy2_to_nv12(src: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
             let next = &src[(y + 1) * w * 2..(y + 2) * w * 2];
             for x in (0..w).step_by(2) {
                 let o = (y / 2) * w + x;
-                uv[o] = ((row[x * 2 + 1] as u16 + next[x * 2 + 1] as u16 + 1) / 2) as u8;
-                uv[o + 1] = ((row[x * 2 + 3] as u16 + next[x * 2 + 3] as u16 + 1) / 2) as u8;
+                uv[o] = (row[x * 2 + 1] as u16 + next[x * 2 + 1] as u16).div_ceil(2) as u8;
+                uv[o + 1] = (row[x * 2 + 3] as u16 + next[x * 2 + 3] as u16).div_ceil(2) as u8;
             }
         }
     }
