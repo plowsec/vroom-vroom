@@ -13,15 +13,14 @@ pub fn adb_addr(cfg: &VmConfig) -> Result<SocketAddr, String> {
     if cfg.guest_os() != GuestOs::Android {
         return Err(format!("{} isn't an Android VM (os = \"android\")", cfg.name));
     }
-    for n in cfg.nets.iter().filter(|n| n.mode == NetKind::Nat) {
-        for f in n.port_forwards.iter().filter(|f| f.guest_port == ADBD_PORT && f.proto.eq_ignore_ascii_case("tcp")) {
-            // A forward on all addresses: reach it on loopback.
-            let ip = match f.host_addr.parse::<IpAddr>() {
-                Ok(ip) if !ip.is_unspecified() => ip,
-                _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            };
-            return Ok(SocketAddr::new(ip, f.host_port));
-        }
+    let forward = cfg.nets.iter().filter(|n| n.mode == NetKind::Nat).flat_map(|n| &n.port_forwards).find(|f| f.guest_port == ADBD_PORT && f.proto.eq_ignore_ascii_case("tcp"));
+    if let Some(f) = forward {
+        // A forward on all addresses: reach it on loopback.
+        let ip = match f.host_addr.parse::<IpAddr>() {
+            Ok(ip) if !ip.is_unspecified() => ip,
+            _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        return Ok(SocketAddr::new(ip, f.host_port));
     }
     Err(format!("{}: no NAT port forward to guest port {ADBD_PORT} (adb) in the VM file: add port_forwards = [{{ host_port = N, guest_port = 5555 }}] to its third [[net]]", cfg.name))
 }

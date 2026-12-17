@@ -91,7 +91,7 @@ impl Decoder {
         self.buf.extend_from_slice(b);
     }
 
-    pub fn next(&mut self) -> adb::Result<Option<Event>> {
+    pub fn event(&mut self) -> adb::Result<Option<Event>> {
         loop {
             if self.buf.len() < 5 {
                 return Ok(None);
@@ -139,7 +139,7 @@ impl<'a> Bridge<'a> {
     /// The next event by `deadline` (None: none came). Eof: Closed.
     pub fn next(&mut self, deadline: Instant) -> adb::Result<Option<Event>> {
         loop {
-            if let Some(e) = self.dec.next()? {
+            if let Some(e) = self.dec.event()? {
                 return Ok(Some(e));
             }
             match self.s.read_until(deadline)? {
@@ -204,13 +204,13 @@ mod tests {
         b.extend(frame(b'X', "future"));
         b.extend(frame(b'C', "héllo"));
         d.push(&b[..7]);
-        assert_eq!(d.next().unwrap(), None);
+        assert_eq!(d.event().unwrap(), None);
         d.push(&b[7..]);
-        assert_eq!(d.next().unwrap(), Some(Event::Hello("vroom-clip 1".into())));
-        assert_eq!(d.next().unwrap(), Some(Event::Clip("héllo".into())));
-        assert_eq!(d.next().unwrap(), None);
+        assert_eq!(d.event().unwrap(), Some(Event::Hello("vroom-clip 1".into())));
+        assert_eq!(d.event().unwrap(), Some(Event::Clip("héllo".into())));
+        assert_eq!(d.event().unwrap(), None);
         d.push(&[b'C', 0xff, 0xff, 0xff, 0xff]);
-        assert!(d.next().is_err());
+        assert!(d.event().is_err());
     }
 
     #[test]
