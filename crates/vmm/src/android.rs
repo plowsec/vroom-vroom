@@ -398,7 +398,8 @@ fn clip_bridge(svc: UnixStream, addr: std::net::SocketAddr, dex: &[u8], max: usi
                 }
             }
             match b.next(Instant::now() + Duration::from_millis(200)) {
-                Ok(Some(clip::Event::Clip(t))) if t.len() <= max => {
+                // An emptied clipboard doesn't empty the Mac's.
+                Ok(Some(clip::Event::Clip(t))) if !t.is_empty() && t.len() <= max => {
                     if !send(Message::ClipboardText(t)) {
                         return;
                     }

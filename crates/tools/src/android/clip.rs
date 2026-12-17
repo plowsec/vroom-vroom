@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! frame: type u8 | length u32 BE | UTF-8 text
-//! device -> host: 'H' version (first), 'C' clipboard text (at start, on change, on 'G')
+//! device -> host: 'H' version (first), 'C' clipboard text (on change, on 'G')
 //! host -> device: 'S' set the clipboard, 'G' send it now
 //! ```
 
