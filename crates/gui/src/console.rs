@@ -664,6 +664,106 @@ pub fn keys_any(codes: &[u16]) {
     });
 }
 
+/// A key with ⌘/⇧ through an Android window's own handling, for
+/// `VROOM_SHOT` ("cmd+Backspace", "Escape", "cmd+shift+KeyH").
+pub fn phone_key_any(spec: &str) {
+    use KeyCode as K;
+    let mut m = ModifiersState::empty();
+    let mut code = None;
+    for p in spec.split('+') {
+        match p {
+            "cmd" => m |= ModifiersState::SUPER,
+            "shift" => m |= ModifiersState::SHIFT,
+            "Escape" => code = Some(K::Escape),
+            "Backspace" => code = Some(K::Backspace),
+            "Equal" => code = Some(K::Equal),
+            "Minus" => code = Some(K::Minus),
+            k => {
+                code = k.strip_prefix("Key").and_then(|c| c.chars().next()).and_then(|c| {
+                    Some(match c {
+                        'A' => K::KeyA,
+                        'C' => K::KeyC,
+                        'H' => K::KeyH,
+                        'M' => K::KeyM,
+                        'O' => K::KeyO,
+                        'P' => K::KeyP,
+                        'S' => K::KeyS,
+                        'V' => K::KeyV,
+                        'X' => K::KeyX,
+                        _ => return None,
+                    })
+                })
+            }
+        }
+    }
+    let Some(k) = code else { return eprintln!("shot: phonekey {spec}?") };
+    let all: Vec<(String, Rc<RefCell<Io>>)> = CONSOLES.with(|c| c.borrow().iter().filter(|(_, c)| c.phone.is_some()).map(|(k, c)| (k.clone(), c.io.clone())).collect());
+    for (key, io) in all {
+        phone_key(&key, &io, k, true, false, m);
+        let (key, io) = (key.clone(), io.clone());
+        slint::Timer::single_shot(Duration::from_millis(80), move || {
+            phone_key(&key, &io, k, false, false, m);
+        });
+    }
+}
+
+/// Wheel events over a VM window at (x, y) (logical px): `n` of (dx, dy),
+/// 16 ms apart, as a trackpad sends them (`VROOM_SHOT`).
+pub fn wheel_any(x: f32, y: f32, dx: f32, dy: f32, n: u32) {
+    for i in 0..n {
+        slint::Timer::single_shot(Duration::from_millis(16 * i as u64), move || {
+            let wins: Vec<ConsoleWindow> = CONSOLES.with(|c| c.borrow().values().map(|c| c.win.clone_strong()).collect());
+            for w in wins {
+                let position = slint::LogicalPosition::new(x, y);
+                w.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled { position, delta_x: dx, delta_y: dy });
+            }
+        });
+    }
+}
+
+/// A drag with ⌘ held (an Android window's pinch), or a right click
+/// (`VROOM_SHOT`).
+pub fn drag_mods_any(from: (f32, f32), to: (f32, f32), steps: u32, cmd: bool) {
+    let set = move |on: bool| {
+        CONSOLES.with(|c| {
+            for con in c.borrow().values() {
+                con.io.borrow_mut().mods = if on { ModifiersState::SUPER } else { ModifiersState::empty() };
+            }
+        })
+    };
+    set(cmd);
+    drag_any(from, to, steps);
+    slint::Timer::single_shot(Duration::from_millis(16 * steps as u64 + 200), move || set(false));
+}
+
+pub fn right_click_any(x: f32, y: f32) {
+    use slint::platform::{PointerEventButton, WindowEvent as SlintEvent};
+    let wins: Vec<ConsoleWindow> = CONSOLES.with(|c| c.borrow().values().map(|c| c.win.clone_strong()).collect());
+    for w in &wins {
+        let position = slint::LogicalPosition::new(x, y);
+        w.window().dispatch_event(SlintEvent::PointerMoved { position });
+        w.window().dispatch_event(SlintEvent::PointerPressed { position, button: PointerEventButton::Right });
+    }
+    slint::Timer::single_shot(Duration::from_millis(80), move || {
+        for w in &wins {
+            let position = slint::LogicalPosition::new(x, y);
+            w.window().dispatch_event(SlintEvent::PointerReleased { position, button: PointerEventButton::Right });
+        }
+    });
+}
+
+/// Files over the window (`hover`), then dropped, as Finder does it
+/// (`VROOM_SHOT`).
+pub fn drop_any(paths: &[PathBuf], drop: bool) {
+    let keys: Vec<String> = CONSOLES.with(|c| c.borrow().keys().cloned().collect());
+    for k in keys {
+        for p in paths {
+            let p = p.clone();
+            with(&k, |c| if drop { c.drag_dropped(p) } else { c.drag_hover(p) });
+        }
+    }
+}
+
 /// Text typed on the guest's (US) keyboard, for `VROOM_SHOT`: letters,
 /// digits, space and a few signs; anything else is skipped.
 pub fn type_any(text: &str) {
