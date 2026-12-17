@@ -83,6 +83,10 @@ cp packaging/macos/vroom.icns "$app/Contents/Resources/"
 # guest's agent, puts in as a USB stick, and builds ready-made VMs with.
 [ -f target/guest-tools/vroom-tools.img ] || { echo "no guest tools: scripts/make-guest-tools.sh" >&2; exit 1; }
 cp -R target/guest-tools "$app/Contents/Resources/guest-tools"
+# Android's helper dex: built in a Linux VM, not here. Without it Android VMs
+# have no clipboard sync and `vroom android pentest` can't check TLS.
+[ -f target/guest-tools/android/vroom-android.dex ] ||
+  echo "warning: no target/guest-tools/android/vroom-android.dex (Android clipboard, pentest check): scripts/build-android-helper.sh VM" >&2
 # UEFI: the VMM looks in Resources/firmware (without Secure Boot: after qemu's).
 mkdir -p "$app/Contents/Resources/firmware"
 for f in AAVMF_CODE.secboot.fd AAVMF_VARS.ms.fd AAVMF_CODE.no-secboot.fd AAVMF_VARS.fd; do

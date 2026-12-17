@@ -9,8 +9,9 @@
 #                    scripts/build-windows-d3d.sh, run when their inputs
 #                    changed), the virtio-win ARM64 drivers and the WinFsp
 #                    MSI (both pinned, scripts/fetch.sh)
-#   android/         vroom-android.dex: not built here (needs Linux:
-#                    scripts/guest/android-helper/build.sh); left as found
+#   android/         vroom-android.dex: not built here (needs Java and d8:
+#                    scripts/build-android-helper.sh VM, in a Linux VM);
+#                    left as found, said when missing
 #   vroom-tools.img  all of it on a FAT32 disk (MBR) labelled VRTOOLS, for
 #                    guests without an agent: the Windows files at the top
 #                    (D:\vroom-setup.cmd), linux/ in a folder
@@ -129,3 +130,10 @@ hdiutil detach -quiet "$tdev" || { sleep 3; hdiutil detach -quiet -force "$tdev"
 mv "$tmp/t.cdr" "$out/vroom-tools.img"
 ver=$(strings "$lin" | sed -n 's/^VROOM_AGENT_VERSION=//p' | head -1)
 echo "built $out (agent $ver)"
+# The Android helper is built elsewhere (needs Java and d8: a Linux VM).
+dex=$out/android/vroom-android.dex
+if [ -f "$dex" ]; then
+  echo "android: $(shasum -a 256 "$dex" | cut -d' ' -f1)  $dex"
+else
+  echo "android: no $dex: Android VMs get no clipboard sync and no pentest TLS check. Build it: scripts/build-android-helper.sh VM (docs/ANDROID.md)"
+fi

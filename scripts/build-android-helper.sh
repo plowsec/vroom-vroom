@@ -13,11 +13,13 @@ cd "$(dirname "$0")/.." || exit 1
 vroom=${VROOM:-target/release/vroom}
 src=scripts/guest/android-helper
 out=target/guest-tools/android
-# In the guest: under /srv (exec has a private /tmp).
+# In the guest: under /srv (exec has a private /tmp). The sources go in
+# through exec (base64), not `guest push`: the agent's own writes are
+# confined to its folders.
 g=/srv/vroom-android-helper
 "$vroom" guest exec "$vm" -- "rm -rf /srv/vroom-android-helper && mkdir -p $g/src/vroom $g/stubs/android/content"
 for f in build.sh src/vroom/Clip.java src/vroom/TlsCheck.java stubs/android/content/IOnPrimaryClipChangedListener.java; do
-  "$vroom" guest push "$vm" "$src/$f" "$g/$f" >/dev/null
+  "$vroom" guest exec "$vm" -- "echo $(base64 < "$src/$f" | tr -d '\n') | base64 -d > $g/$f"
 done
 "$vroom" guest exec "$vm" -t 300 -- "sh $g/build.sh $g/out"
 mkdir -p "$out"
