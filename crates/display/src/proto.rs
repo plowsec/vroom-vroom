@@ -1025,7 +1025,7 @@ impl ToVmm {
             96 if p.len() == 1 && (p[0] as usize) < NET_PORTS_MAX => ToVmm::NetRemove { nic: p[0] },
             150 if p.len() <= PROXY_JSON_MAX => ToVmm::Proxy(text(p)?),
             120 => ToVmm::Camera(CameraCmd::decode(p)?),
-            160 if !p.is_empty() && p.len() % 6 == 0 && p.len() / 6 < TOUCH_FINGERS as usize => {
+            160 if !p.is_empty() && p.len().is_multiple_of(6) && p.len() / 6 < TOUCH_FINGERS as usize => {
                 let pts = p
                     .chunks(6)
                     .map(|c| {
