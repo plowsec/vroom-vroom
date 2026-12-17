@@ -76,9 +76,9 @@ sh_ "cat > $RC" <<'EOF'
 # HAL hangs for good when it finds a camera after cameraserver connected.
 # Whenever the HAL starts (once booted): stop cameraserver, start the HAL
 # again, start cameraserver once the HAL has its cameras. The property stops
-# the HAL's own restart from setting this off again. ($$: init's escape for $.)
+# the HAL's own restart from setting this off again. No dollar signs: init expands them.
 on property:sys.boot_completed=1 && property:init.svc.vendor.camera.provider-virtio-media=running
-    exec_background u:r:su:s0 root root -- /system/bin/sh -c "[ x$$(getprop vendor.vroom.camera_restart) = x1 ] && setprop vendor.vroom.camera_restart 0 && exit 0; setprop vendor.vroom.camera_restart 1; stop cameraserver; stop vendor.camera.provider-virtio-media; start vendor.camera.provider-virtio-media; sleep 2; start cameraserver"
+    exec_background u:r:su:s0 root root -- /system/bin/sh -c "getprop vendor.vroom.camera_restart | grep -qx 1 && setprop vendor.vroom.camera_restart 0 && exit 0; setprop vendor.vroom.camera_restart 1; stop cameraserver; stop vendor.camera.provider-virtio-media; start vendor.camera.provider-virtio-media; sleep 2; start cameraserver"
 EOF
 sh_ "chmod 0644 $RC; chown root:root $RC; restorecon $RC"
 reboot_wait
