@@ -21,7 +21,7 @@
 //! Chromium (WebView, browsers) calls a CA found there a "known root"
 //! and then wants Certificate Transparency, which a proxy's certificates
 //! never have. Conscrypt (Android 16+) wants CT too for CAs of its store:
-//! while vroom has CAs, an empty read-only tmpfs hides the CT log list
+//! while vroom has CAs, an empty dir (bind mount) hides the CT log list
 //! (`/data/misc/keychain/ct`); with no log list CT isn't checked.
 
 use super::adb::{self, quote, Device, Error};
@@ -36,6 +36,8 @@ pub const STORES: [&str; 1] = ["/apex/com.android.conscrypt/cacerts"];
 const OLD_STORES: [&str; 1] = ["/system/etc/security/cacerts"];
 /// The CT log list's dir: hidden while vroom has CAs.
 pub const CT_DIR: &str = "/data/misc/keychain/ct";
+/// The empty dir laid over [`CT_DIR`] (`/vroom/no-ct` in /metadata's mountinfo).
+const NO_CT: &str = "/metadata/vroom/no-ct";
 /// The stock store's files' label: apps may read it.
 pub(crate) const LABEL: &str = "u:object_r:system_security_cacerts_file:s0";
 /// Most CAs vroom keeps.
@@ -56,14 +58,16 @@ apply() {{
     case " {stores} " in *" $d "*) ;; *) continue;; esac
     if [ -n "$(ls "$add" 2>/dev/null)" ]; then mount -t overlay -o "ro,lowerdir=$add:$d" overlay "$d" || echo "vroom-ca: $d: mount failed"; fi
   done
-  # No CT log list while there are CAs (Conscrypt then skips CT).
-  ct={CT_DIR}
+  # No CT log list while there are CAs (Conscrypt then skips CT): an empty
+  # dir only root may write (the downloader runs as system) over it.
+  ct={CT_DIR}; empty={NO_CT}
   if [ -n "$(ls "$add" 2>/dev/null)" ]; then
-    if [ -d "$ct" ] && ! grep -q "^vroom-ct $ct " /proc/self/mounts; then
-      mount -t tmpfs -o ro,nosuid,nodev,noexec,mode=0755,context=u:object_r:keychain_data_file:s0 vroom-ct "$ct" || echo "vroom-ca: $ct: hiding the CT log list failed"
+    if [ -d "$ct" ] && ! grep -q " /vroom/no-ct $ct " /proc/self/mountinfo; then
+      mkdir -p "$empty" && chmod 555 "$empty" && chcon u:object_r:keychain_data_file:s0 "$empty" &&
+        mount --bind "$empty" "$ct" || echo "vroom-ca: $ct: hiding the CT log list failed"
     fi
   else
-    while grep -q "^vroom-ct $ct " /proc/self/mounts; do umount "$ct" || break; done
+    while grep -q " /vroom/no-ct $ct " /proc/self/mountinfo; do umount "$ct" || break; done
   fi
 }}
 apply
@@ -229,7 +233,7 @@ mod tests {
     #[test]
     fn scripts() {
         let s = script();
-        assert!(s.contains("lowerdir=$add:$d") && s.contains("for d in /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts; do") && s.contains("ct=/data/misc/keychain/ct") && s.contains("^vroom-ct $ct "));
+        assert!(s.contains("lowerdir=$add:$d") && s.contains("for d in /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts; do") && s.contains("ct=/data/misc/keychain/ct") && s.contains(" /vroom/no-ct $ct "));
         assert!(s.contains("nsenter -t \"${p#/proc/}\" -m -- sh /metadata/vroom/ca.sh"));
     }
 }
